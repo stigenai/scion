@@ -253,8 +253,7 @@ fn check_capture() {
     }
 
     let start = Instant::now();
-    let mut cmd = Command::new("sleep");
-    cmd.arg("600");
+    let mut cmd = fixture(&root, "exec sleep 600");
     let err = run_captured(&mut cmd, Duration::from_millis(300)).expect_err("hang is an error");
     assert!(err.contains("hangs") && err.contains("Ok(())"), "{err}");
     assert!(start.elapsed() < Duration::from_secs(3), "timeout is bounded");
@@ -279,8 +278,9 @@ fn check_wait_bound() {
 /// no survivor. A signal that does not stop the child gives a timeout inside the deadline, zero
 /// confirmed reaps, and the real signal then still cleans up.
 fn check_counter() {
+    let (_tmp, root) = short_root();
     for script in ["true & exit 0", "sleep 600 & exit 0"] {
-        let mut sh = Guard(Command::new("sh").args(["-c", script]).spawn().expect("sh"));
+        let mut sh = Guard(fixture(&root, script).spawn().expect("sh"));
         wait_within(&mut sh.0, Duration::from_secs(10)).expect("sh exits");
         let start = Instant::now();
         let s = reap_orphans(&[]);
@@ -288,10 +288,7 @@ fn check_counter() {
         assert!(start.elapsed() < Duration::from_secs(5), "{script}: bounded");
         assert!(children().is_empty(), "{script}: no survivor");
     }
-    let sh = Command::new("sh")
-        .args(["-c", "sleep 600 & exit 0"])
-        .spawn()
-        .expect("sh");
+    let sh = fixture(&root, "sleep 600 & exit 0").spawn().expect("sh");
     let mut sh = Guard(sh);
     wait_within(&mut sh.0, Duration::from_secs(10)).expect("sh exits");
     let pids = children();
@@ -308,7 +305,7 @@ fn check_counter() {
 
     // The guard boundary: a signal that does not stop the child gives an error inside the
     // deadline, and an independent kill then reaps the child.
-    let mut c = Command::new("sleep").arg("600").spawn().expect("sleep");
+    let mut c = fixture(&root, "exec sleep 600").spawn().expect("sleep");
     let start = Instant::now();
     let r = terminate(&mut c, rustix::process::Signal::CHILD, Duration::from_millis(300));
     assert!(start.elapsed() < Duration::from_secs(2), "terminate is bounded");
@@ -355,8 +352,8 @@ fn check_probes() {
         let (_holds, mut sleepers) = plant(&paths, fifo);
         for (i, path) in paths.iter().enumerate() {
             if fifo {
-                let reader = format!("cat '{}'", path.display());
-                let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
+                let reader = format!("exec cat '{}'", path.display());
+                let mut r = Guard(fixture(&root, &reader).spawn().expect("reader"));
                 std::thread::sleep(Duration::from_millis(300));
                 assert!(r.0.try_wait().expect("try_wait").is_none(), "{path:?}: read hangs");
             } else {
@@ -389,7 +386,9 @@ fn plant(paths: &[PathBuf], fifo: bool) -> (Vec<std::fs::File>, Vec<(PathBuf, Gu
             );
         } else {
             // guard first: the sleeper dies even when the write fails
-            let c = Command::new("sleep").arg("600").spawn().expect("sleep");
+            let c = fixture(p.parent().expect("private dir"), "exec sleep 600")
+                .spawn()
+                .expect("sleep");
             let id = c.id();
             sleepers.push((p.clone(), Guard(c)));
             std::fs::write(p, format!("{id}\n")).expect("pid");
