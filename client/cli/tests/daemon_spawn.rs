@@ -263,9 +263,10 @@ fn check_capture() {
 
 /// A stalled child gives a bounded error, and its guard then reaps it.
 fn check_wait_bound() {
+    let (_tmp, root) = short_root();
     let start = Instant::now();
     {
-        let mut g = Guard(Command::new("sleep").arg("600").spawn().expect("sleep"));
+        let mut g = Guard(fixture(&root, "exec sleep 600").spawn().expect("sleep"));
         let e = wait_within(&mut g.0, Duration::from_millis(300)).expect_err("stalled");
         assert!(e.contains("not exited"), "{e}");
         assert!(g.0.try_wait().expect("try_wait").is_none(), "left to the guard");
