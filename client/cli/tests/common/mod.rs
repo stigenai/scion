@@ -2,7 +2,8 @@
 #![allow(dead_code)]
 
 use std::io::Read;
-use std::process::{Child, Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,10 +52,30 @@ impl Drop for Guard {
 }
 
 /// Run `cmd` with null stdin and its output in two temporary files. Wait for the child alone, for
-/// at most `deadline`. A descendant that holds the files open cannot delay the return. Read each
-/// file through a new handle: the read has its own offset and never moves the writers. On a
-/// timeout, this function kills and reaps the child and returns `Err`.
+/// at most `deadline`. A descendant that holds the files open cannot delay the return. After the
+/// child exits, the function records both file lengths. It then reads each file through a new
+/// handle, up to its length. A later append never enters the result. On a timeout or a wait
+/// error, it kills and reaps the child and returns `Err`.
 pub fn run_captured(cmd: &mut Command, deadline: Duration) -> Result<Output, String> {
+    run_captured_with(
+        cmd,
+        deadline,
+        (Signal::KILL, Duration::from_secs(5)),
+        |c| c.try_wait(),
+        |_, _| {},
+    )
+}
+
+/// `run_captured` with a test seam. `wait` replaces `try_wait`. `before_read` gets both file
+/// paths after the lengths are known and before the reads. `cleanup` is the signal and deadline
+/// for a failed wait or a timeout. The `Err` text keeps the first error and the cleanup result.
+pub fn run_captured_with(
+    cmd: &mut Command,
+    deadline: Duration,
+    cleanup: (Signal, Duration),
+    mut wait: impl FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>>,
+    before_read: impl FnOnce(&Path, &Path),
+) -> Result<Output, String> {
     let out_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let err_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let mut child = cmd
@@ -65,27 +86,35 @@ pub fn run_captured(cmd: &mut Command, deadline: Duration) -> Result<Output, Str
         .map_err(|e| e.to_string())?;
     let end = Instant::now() + deadline;
     let status = loop {
-        match child.try_wait() {
+        match wait(&mut child) {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let r = terminate(&mut child, Signal::KILL, Duration::from_secs(5));
+                let r = terminate(&mut child, cleanup.0, cleanup.1);
                 return Err(format!("hangs after {deadline:?}; cleanup: {r:?}"));
             }
-            Err(e) => return Err(format!("wait: {e}")),
+            Err(e) => {
+                let r = terminate(&mut child, cleanup.0, cleanup.1);
+                return Err(format!("wait: {e}; cleanup: {r:?}"));
+            }
         }
     };
-    let read = |f: &tempfile::NamedTempFile| {
+    let len = |f: &tempfile::NamedTempFile| {
+        std::fs::metadata(f.path()).map(|m| m.len()).map_err(|e| e.to_string())
+    };
+    let (out_len, err_len) = (len(&out_f)?, len(&err_f)?);
+    before_read(out_f.path(), err_f.path());
+    let read = |f: &tempfile::NamedTempFile, n: u64| {
         let mut v = vec![];
         std::fs::File::open(f.path())
-            .and_then(|mut h| h.read_to_end(&mut v))
+            .and_then(|h| h.take(n).read_to_end(&mut v))
             .map(|_| v)
             .map_err(|e| e.to_string())
     };
     Ok(Output {
         status,
-        stdout: read(&out_f)?,
-        stderr: read(&err_f)?,
+        stdout: read(&out_f, out_len)?,
+        stderr: read(&err_f, err_len)?,
     })
 }
 

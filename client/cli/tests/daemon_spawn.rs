@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{Guard, run_captured, serve_mem, terminate};
+use common::{Guard, run_captured, run_captured_with, serve_mem, terminate};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -146,25 +146,111 @@ impl Drop for Sweep {
     }
 }
 
+/// A fixture command: `sh -c script` with a cleared environment in the private directory `cwd`.
+fn fixture(cwd: &Path, script: &str) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", script])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(cwd);
+    c
+}
+
+/// Wait up to 3 s for the fixture to write the PID of its descendant to `cwd/pid`.
+fn descendant_pid(cwd: &Path) -> i32 {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(t) = std::fs::read_to_string(cwd.join("pid"))
+            && let Some(n) = t.strip_suffix('\n')
+            && let Ok(pid) = n.parse()
+        {
+            return pid;
+        }
+        assert!(Instant::now() < end, "the fixture wrote no PID");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The capture helper. A child can exit while a descendant holds both output files open. The
-/// helper then returns at once with both streams read in full. The test owns the descendant, so
-/// the sweep confirms its exit. A child that hangs gives `Err` inside the deadline and no survivor.
+/// helper then returns at once. Each stream holds its exact bytes: a late append to either file,
+/// made after both lengths are known, stays out. A wait error cleans up the child while its
+/// descendant lives, and keeps the wait error and any cleanup error. A child that hangs gives
+/// `Err` inside the deadline. The test owns each descendant, so the sweep confirms its exit.
 fn check_capture() {
     let _sweep = Sweep;
+    let (_tmp, root) = short_root();
+
     let start = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", "sleep 600 & echo $!; echo err >&2; exit 0"]);
-    let out = run_captured(&mut cmd, Duration::from_secs(5)).expect("sh returns");
+    let mut cmd = fixture(&root, "sleep 600 & echo $!; echo err >&2; exit 0");
+    let appended = std::cell::Cell::new(false);
+    let out = run_captured_with(
+        &mut cmd,
+        Duration::from_secs(5),
+        (rustix::process::Signal::KILL, Duration::from_secs(5)),
+        |c| c.try_wait(),
+        |o, e| {
+            use std::io::Write;
+            for (p, t) in [(o, "late-out"), (e, "late-err")] {
+                let mut f = std::fs::OpenOptions::new().append(true).open(p).expect("append");
+                f.write_all(t.as_bytes()).expect("late append");
+            }
+            appended.set(true);
+        },
+    )
+    .expect("sh returns");
+    assert!(appended.get(), "the seam ran between the lengths and the reads");
     assert!(start.elapsed() < Duration::from_secs(3), "return is bounded");
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
-    let pid: i32 = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .expect("descendant pid");
-    assert_eq!(children(), vec![pid], "the test owns the descendant");
+    let pids = children();
+    assert_eq!(pids.len(), 1, "the test owns the descendant");
+    assert_eq!(out.stdout, format!("{}\n", pids[0]).into_bytes(), "exact stdout");
+    assert_eq!(out.stderr, b"err\n", "exact stderr");
     let s = reap_orphans(&[]);
     assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "descendant reaped");
+
+    // empty output is valid
+    let out = run_captured(&mut fixture(&root, "exit 0"), Duration::from_secs(5)).expect("empty");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
+    // one wait error while the child and its descendant live; the cleanup kills the child
+    for (sig, ok) in [
+        (rustix::process::Signal::KILL, true),
+        (rustix::process::Signal::CHILD, false),
+    ] {
+        let _ = std::fs::remove_file(root.join("pid"));
+        let mut cmd = fixture(&root, "sleep 600 & echo $! > pid; wait");
+        let mut fired = false;
+        let start = Instant::now();
+        let err = run_captured_with(
+            &mut cmd,
+            Duration::from_secs(10),
+            (sig, Duration::from_millis(300)),
+            |_| {
+                assert!(!fired, "one injected error only");
+                fired = true;
+                descendant_pid(&root);
+                Err(std::io::Error::other("injected"))
+            },
+            |_, _| {},
+        )
+        .expect_err("a wait error is an error");
+        assert!(start.elapsed() < Duration::from_secs(5), "cleanup is bounded");
+        assert!(err.contains("injected"), "keeps the wait error: {err}");
+        let desc = descendant_pid(&root);
+        if ok {
+            assert!(err.contains("cleanup: Ok(())"), "{err}");
+            assert_eq!(children(), vec![desc], "the child is reaped; its descendant is adopted");
+        } else {
+            assert!(err.contains("not confirmed"), "keeps the cleanup error: {err}");
+            assert_eq!(children().len(), 1, "the live child is still unreaped");
+            // independent teardown: kill the child, then its orphaned descendant
+            let s = reap_orphans(&[]);
+            assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "child reaped");
+        }
+        let s = reap_orphans(&[]);
+        assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "descendant reaped {desc}");
+        assert!(children().is_empty(), "the owned child set is empty");
+    }
 
     let start = Instant::now();
     let mut cmd = Command::new("sleep");
