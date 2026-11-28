@@ -1,7 +1,8 @@
 //! Shared by the daemon tests: a bounded, checked way to stop a child, and the server fixture.
 #![allow(dead_code)]
 
-use std::process::Child;
+use std::io::Read;
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,45 @@ impl Drop for Guard {
             }
         }
     }
+}
+
+/// Run `cmd` with null stdin and its output in two temporary files. Wait for the child alone, for
+/// at most `deadline`. A descendant that holds the files open cannot delay the return. Read each
+/// file through a new handle: the read has its own offset and never moves the writers. On a
+/// timeout, this function kills and reaps the child and returns `Err`.
+pub fn run_captured(cmd: &mut Command, deadline: Duration) -> Result<Output, String> {
+    let out_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let err_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(out_f.reopen().map_err(|e| e.to_string())?)
+        .stderr(err_f.reopen().map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let end = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let r = terminate(&mut child, Signal::KILL, Duration::from_secs(5));
+                return Err(format!("hangs after {deadline:?}; cleanup: {r:?}"));
+            }
+            Err(e) => return Err(format!("wait: {e}")),
+        }
+    };
+    let read = |f: &tempfile::NamedTempFile| {
+        let mut v = vec![];
+        std::fs::File::open(f.path())
+            .and_then(|mut h| h.read_to_end(&mut v))
+            .map(|_| v)
+            .map_err(|e| e.to_string())
+    };
+    Ok(Output {
+        status,
+        stdout: read(&out_f)?,
+        stderr: read(&err_f)?,
+    })
 }
 
 pub async fn serve_mem() -> String {

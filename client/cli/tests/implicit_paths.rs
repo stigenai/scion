@@ -2,73 +2,20 @@
 //!
 //! Every child runs with a cleared environment, a private cwd and a bounded wait.
 
-use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 mod common;
-use common::{Guard, serve_mem, terminate};
+use common::{Guard, run_captured, serve_mem};
 
 /// Run scn with only `env` set. After 15 s, kill and reap it, then fail.
 fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
-    // Files, not pipes: a descendant that keeps the output open cannot block the read.
-    let mut out_f = tempfile::tempfile().expect("stdout file");
-    let mut err_f = tempfile::tempfile().expect("stderr file");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .current_dir(cwd)
-        .args(args)
-        .env_clear()
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(out_f.try_clone().expect("clone stdout"))
-        .stderr(err_f.try_clone().expect("clone stderr"))
-        .spawn()
-        .expect("spawn scn");
-    let start = Instant::now();
-    while child.try_wait().expect("try_wait").is_none() {
-        if start.elapsed() > Duration::from_secs(15) {
-            let end = terminate(&mut child, rustix::process::Signal::KILL, Duration::from_secs(5));
-            panic!("scn hangs: {args:?}; cleanup: {end:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let status = child.wait().expect("wait scn");
-    let read = |f: &mut std::fs::File| {
-        let mut v = vec![];
-        f.seek(SeekFrom::Start(0)).expect("seek");
-        f.read_to_end(&mut v).expect("read output");
-        v
-    };
-    Output {
-        status,
-        stdout: read(&mut out_f),
-        stderr: read(&mut err_f),
-    }
-}
-
-/// A scn that exits while a descendant holds its output open still returns at once, and the test
-/// reaps the descendant.
-#[test]
-fn scn_returns_with_descendant_holding_output() {
-    let start = Instant::now();
-    let mut out_f = tempfile::tempfile().expect("stdout file");
-    let mut c = Command::new("sh")
-        .args(["-c", "sleep 600 & echo $!; exit 0"])
-        .stdin(Stdio::null())
-        .stdout(out_f.try_clone().expect("clone"))
-        .spawn()
-        .expect("sh");
-    c.wait().expect("sh exits");
-    let mut text = String::new();
-    out_f.seek(SeekFrom::Start(0)).expect("seek");
-    out_f.read_to_string(&mut text).expect("read");
-    let pid: i32 = text.trim().parse().expect("descendant pid");
-    assert!(start.elapsed() < Duration::from_secs(5), "read is bounded");
-    let pid = rustix::process::Pid::from_raw(pid).expect("pid");
-    rustix::process::kill_process(pid, rustix::process::Signal::KILL).expect("kill descendant");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
+    cmd.current_dir(cwd).args(args).env_clear().envs(env.iter().copied());
+    run_captured(&mut cmd, Duration::from_secs(15)).unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 fn names(dir: &Path) -> Vec<String> {

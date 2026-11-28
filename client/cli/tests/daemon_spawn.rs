@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{Guard, serve_mem, terminate};
+use common::{Guard, run_captured, serve_mem, terminate};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -146,6 +146,35 @@ impl Drop for Sweep {
     }
 }
 
+/// The capture helper. A child can exit while a descendant holds both output files open. The
+/// helper then returns at once with both streams read in full. The test owns the descendant, so
+/// the sweep confirms its exit. A child that hangs gives `Err` inside the deadline and no survivor.
+fn check_capture() {
+    let _sweep = Sweep;
+    let start = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 600 & echo $!; echo err >&2; exit 0"]);
+    let out = run_captured(&mut cmd, Duration::from_secs(5)).expect("sh returns");
+    assert!(start.elapsed() < Duration::from_secs(3), "return is bounded");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
+    let pid: i32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("descendant pid");
+    assert_eq!(children(), vec![pid], "the test owns the descendant");
+    let s = reap_orphans(&[]);
+    assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "descendant reaped");
+
+    let start = Instant::now();
+    let mut cmd = Command::new("sleep");
+    cmd.arg("600");
+    let err = run_captured(&mut cmd, Duration::from_millis(300)).expect_err("hang is an error");
+    assert!(err.contains("hangs") && err.contains("Ok(())"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(3), "timeout is bounded");
+    assert!(children().is_empty(), "no survivor");
+}
+
 /// The observer itself. A short-lived and a persistent orphan are each counted once and leave
 /// no survivor. A signal that does not stop the child gives a timeout inside the deadline, zero
 /// confirmed reaps, and the real signal then still cleans up.
@@ -276,6 +305,7 @@ async fn automatic_connect_spawns_only_with_paths() {
         rustix::process::set_child_subreaper(Some(rustix::process::getpid())).expect("subreaper");
         let _sweep = Sweep;
         check_probes();
+        check_capture();
         check_counter();
 
         // Positive control: complete paths and no daemon. scn starts one, and the test reaps it.
