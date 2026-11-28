@@ -193,6 +193,15 @@ fn check_counter() {
     terminate(&mut c, rustix::process::Signal::KILL, Duration::from_secs(1)).expect("already reaped");
 }
 
+/// A shell that reads the PID file and signals that PID only when it is `want`. Any other value
+/// makes it exit 3 before a signal.
+fn kill_reader(path: &Path, want: u32) -> String {
+    format!(
+        "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
+        path.display()
+    )
+}
+
 /// A file with a PID that is not the expected child makes the reader exit 3 and signal nothing.
 fn check_mismatch() {
     let (_tmp, root) = short_root();
@@ -200,10 +209,7 @@ fn check_mismatch() {
     let (_holds, sleepers) = plant(std::slice::from_ref(&path), false);
     std::fs::write(&path, "1\n").expect("wrong pid");
     let want = sleepers[0].1.0.id();
-    let reader = format!(
-        "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
-        path.display()
-    );
+    let reader = kill_reader(&path, want);
     let st = Command::new("sh").args(["-c", &reader]).status().expect("reader");
     assert_eq!(st.code(), Some(3), "a wrong PID is refused");
     let mut s = sleepers;
@@ -225,10 +231,7 @@ fn check_probes() {
             let reader = if fifo {
                 format!("cat '{}'", path.display())
             } else {
-                format!(
-                    "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
-                    path.display()
-                )
+                kill_reader(path, want)
             };
             let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
             std::thread::sleep(Duration::from_millis(300));
