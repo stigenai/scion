@@ -1,7 +1,7 @@
 //! Shared by the daemon tests: a bounded, checked way to stop a child, and the server fixture.
 #![allow(dead_code)]
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
@@ -96,13 +96,27 @@ pub fn run_captured_with(
     cmd: &mut Command,
     deadline: Duration,
     cleanup: (Signal, Duration),
+    wait: impl FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>>,
+    before_read: impl FnOnce(&Path, &Path),
+) -> Result<Output, String> {
+    capture(cmd, Stdio::null(), deadline, cleanup, wait, before_read)
+}
+
+/// The 30 s limit for one scn call in a test. It stops a hang. It is not a speed check.
+pub const SCN_DEADLINE: Duration = Duration::from_secs(30);
+
+fn capture(
+    cmd: &mut Command,
+    stdin: Stdio,
+    deadline: Duration,
+    cleanup: (Signal, Duration),
     mut wait: impl FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>>,
     before_read: impl FnOnce(&Path, &Path),
 ) -> Result<Output, String> {
     let out_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let err_f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(out_f.reopen().map_err(|e| e.to_string())?)
         .stderr(err_f.reopen().map_err(|e| e.to_string())?)
         .spawn()
@@ -139,8 +153,13 @@ pub fn run_captured_with(
     })
 }
 
-pub fn run_captured_input(_cmd: &mut Command, _input: &[u8], _deadline: Duration) -> Result<Output, String> {
-    Err("not implemented".into())
+/// `run_captured` with `input` on stdin, then EOF. The input comes from a temporary file that the
+/// child reads through its own handle, so a child that never reads cannot block the test.
+pub fn run_captured_input(cmd: &mut Command, input: &[u8], deadline: Duration) -> Result<Output, String> {
+    let mut f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    f.write_all(input).map_err(|e| e.to_string())?;
+    let stdin = Stdio::from(f.reopen().map_err(|e| e.to_string())?);
+    capture(cmd, stdin, deadline, (Signal::KILL, Duration::from_secs(5)), |c| c.try_wait(), |_, _| {})
 }
 
 pub async fn serve_mem() -> String {
