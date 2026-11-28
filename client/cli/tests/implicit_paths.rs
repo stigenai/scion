@@ -479,24 +479,42 @@ fn daemon_without_paths() {
             if with_sock {
                 spies.push(Spy::at(&sock));
             }
-            let pid_path = scion_daemon::pid_file(if with_sock { &sock } else { &planted });
-            let (mut child, _fifo) = match kind {
-                Pid::Fifo => {
-                    let st = Command::new("mkfifo").arg(&pid_path).status().expect("mkfifo");
-                    assert!(st.success());
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&pid_path)
-                        .expect("hold fifo");
-                    (None, Some(f))
+            // probe both PID locations: the implicit one and the one beside an explicit socket
+            let mut pid_paths = vec![scion_daemon::pid_file(&planted)];
+            if with_sock {
+                pid_paths.push(scion_daemon::pid_file(&sock));
+            }
+            let mut _holds = vec![];
+            let mut children: Vec<(PathBuf, Kill)> = vec![];
+            for pid_path in &pid_paths {
+                match kind {
+                    Pid::Fifo => {
+                        let st = Command::new("mkfifo").arg(pid_path).status().expect("mkfifo");
+                        assert!(st.success());
+                        _holds.push(
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(pid_path)
+                                .expect("hold fifo"),
+                        );
+                    }
+                    Pid::Child => {
+                        // guard first: the sleeper dies even when the write fails
+                        let c = Kill(Command::new("sleep").arg("600").spawn().expect("sleep"));
+                        let id = c.0.id();
+                        children.push((pid_path.clone(), c));
+                        std::fs::write(
+                            pid_path,
+                            format!(
+                                "{id}
+"
+                            ),
+                        )
+                        .expect("pid");
+                    }
                 }
-                Pid::Child => {
-                    let c = Kill(Command::new("sleep").arg("600").spawn().expect("sleep"));
-                    std::fs::write(&pid_path, format!("{}\n", c.0.id())).expect("pid");
-                    (Some(c), None)
-                }
-            };
+            }
             let before = names(&root);
             for args in [&["daemon", "run"][..], &["daemon", "status"], &["daemon", "stop"]] {
                 let out = scn(&cwd, &env, args);
@@ -511,13 +529,13 @@ fn daemon_without_paths() {
             for s in spies {
                 assert_eq!(s.finish(), 0, "{env:?}: no socket connection");
             }
-            if let Some(c) = child.as_mut() {
+            for (pid_path, c) in children.iter_mut() {
                 assert!(
                     c.0.try_wait().expect("try_wait").is_none(),
                     "{env:?}: child was signalled"
                 );
                 assert_eq!(
-                    std::fs::read_to_string(&pid_path).expect("pid"),
+                    std::fs::read_to_string(pid_path).expect("pid"),
                     format!("{}\n", c.0.id())
                 );
             }

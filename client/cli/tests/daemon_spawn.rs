@@ -37,13 +37,21 @@ async fn serve_mem() -> String {
     url
 }
 
-/// Kills and reaps its child on every exit, also on a failed assertion or a timeout.
+/// Kills its child on every exit, also on a failed assertion or a timeout, and reaps it within
+/// 5 s. It never panics, so it is safe during an unwind.
 struct Guard(std::process::Child);
 
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !matches!(self.0.try_wait(), Ok(Some(_)) | Err(_)) {
+            if Instant::now() >= end {
+                eprintln!("child {} not reaped", self.0.id());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -98,43 +106,162 @@ fn children() -> Vec<i32> {
     v
 }
 
-/// Stop and reap every child of the test that is not in `keep`, and count them. SIGKILL comes
-/// first, so the wait cannot block on a survivor. The listing does not rely on `waitpid(-1)`,
-/// which this sandbox answers with ECHILD for a reparented zombie.
-fn reap_orphans(keep: &[u32]) -> usize {
-    let mut n = 0;
-    for pid in children() {
-        if keep.contains(&(pid as u32)) {
-            continue;
-        }
-        n += 1;
-        let pid = rustix::process::Pid::from_raw(pid).expect("nonzero pid");
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-        let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
-    }
-    n
+/// What `stop` confirmed: `reaped` counts a child only after `waitpid` returned its status.
+#[derive(Debug, Default)]
+struct Stopped {
+    reaped: usize,
+    errors: Vec<String>,
 }
 
-/// Sweeps every orphan when the test ends, also after a failed assertion.
+/// Send `sig` to each PID, then poll each with a nonblocking `waitpid` until `deadline` ends.
+/// An interrupted call retries inside the deadline. A failed signal, an unexpected error, or a
+/// child that is not confirmed by then goes to `errors`. It never blocks and never panics.
+fn stop(pids: &[i32], sig: rustix::process::Signal, deadline: Duration) -> Stopped {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, WaitOptions, kill_process, waitpid};
+    let end = Instant::now() + deadline;
+    let mut out = Stopped::default();
+    let mut left: Vec<Pid> = vec![];
+    for &raw in pids {
+        let Some(pid) = Pid::from_raw(raw) else {
+            out.errors.push(format!("bad pid {raw}"));
+            continue;
+        };
+        if let Err(e) = kill_process(pid, sig) {
+            out.errors.push(format!("signal {raw}: {e}"));
+        }
+        left.push(pid);
+    }
+    while !left.is_empty() && Instant::now() < end {
+        left.retain(|&pid| match waitpid(Some(pid), WaitOptions::NOHANG) {
+            Ok(Some(_)) => {
+                out.reaped += 1;
+                false
+            }
+            Ok(None) => true,
+            Err(Errno::INTR) => true,
+            Err(e) => {
+                out.errors.push(format!("wait {}: {e}", pid.as_raw_nonzero()));
+                false
+            }
+        });
+        if !left.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    for pid in left {
+        out.errors.push(format!("not confirmed: {}", pid.as_raw_nonzero()));
+    }
+    out
+}
+
+/// Stop and reap with SIGKILL every child of the test that is not in `keep`.
+fn reap_orphans(keep: &[u32]) -> Stopped {
+    let pids: Vec<i32> = children()
+        .into_iter()
+        .filter(|p| !keep.contains(&(*p as u32)))
+        .collect();
+    stop(&pids, rustix::process::Signal::KILL, Duration::from_secs(5))
+}
+
+/// Sweeps every orphan when the test ends, also after a failed assertion. It only reports.
 struct Sweep;
 
 impl Drop for Sweep {
     fn drop(&mut self) {
-        reap_orphans(&[]);
+        let s = reap_orphans(&[]);
+        if !s.errors.is_empty() {
+            eprintln!("sweep: {:?}", s.errors);
+        }
     }
 }
 
-/// The counter itself: a short-lived orphan is counted, and a persistent one is counted,
-/// stopped and reaped with no survivor, within a bounded time.
+/// The observer itself. A short-lived and a persistent orphan are each counted once and leave
+/// no survivor. A signal that does not stop the child gives a timeout inside the deadline, zero
+/// confirmed reaps, and the real signal then still cleans up.
 fn check_counter() {
     for script in ["true & exit 0", "sleep 600 & exit 0"] {
         let mut sh = Command::new("sh").args(["-c", script]).spawn().expect("sh");
         sh.wait().expect("sh exits");
         let start = Instant::now();
-        assert_eq!(reap_orphans(&[]), 1, "{script}: orphan counted");
+        let s = reap_orphans(&[]);
+        assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "{script}: orphan counted");
         assert!(start.elapsed() < Duration::from_secs(5), "{script}: bounded");
         assert!(children().is_empty(), "{script}: no survivor");
     }
+    let sh = Command::new("sh")
+        .args(["-c", "sleep 600 & exit 0"])
+        .spawn()
+        .expect("sh");
+    let mut sh = Guard(sh);
+    sh.0.wait().expect("sh exits");
+    let pids = children();
+    assert_eq!(pids.len(), 1, "persistent orphan");
+    let start = Instant::now();
+    // SIGCHLD does nothing to `sleep`: the child lives, so no exit can be confirmed
+    let s = stop(&pids, rustix::process::Signal::CHILD, Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(2), "timeout is bounded");
+    assert_eq!(s.reaped, 0, "no false reap");
+    assert!(s.errors.iter().any(|e| e.starts_with("not confirmed")), "{s:?}");
+    let s = reap_orphans(&[]);
+    assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "teardown");
+    assert!(children().is_empty(), "no survivor after teardown");
+}
+
+/// A harmless local reader finds each PID location on its own. A reader of a held FIFO hangs. A
+/// reader that signals the PID in the file kills that sleeper and no other.
+fn check_probes() {
+    for fifo in [true, false] {
+        let (_tmp, root) = short_root();
+        let paths = [root.join("a.pid"), root.join("b.pid")];
+        let (_holds, mut sleepers) = plant(&paths, fifo);
+        for (i, path) in paths.iter().enumerate() {
+            let reader = if fifo {
+                format!("cat '{}'", path.display())
+            } else {
+                format!("kill -KILL \"$(cat '{}')\"", path.display())
+            };
+            let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
+            std::thread::sleep(Duration::from_millis(300));
+            if fifo {
+                assert!(r.0.try_wait().expect("try_wait").is_none(), "{path:?}: read hangs");
+            } else {
+                for (j, s) in sleepers.iter_mut().enumerate() {
+                    let end = Instant::now() + Duration::from_secs(2);
+                    while j == i && s.1.0.try_wait().expect("try_wait").is_none() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // earlier readers killed the earlier sleepers already
+                    let dead = s.1.0.try_wait().expect("try_wait").is_some();
+                    assert_eq!(dead, j <= i, "{path:?}: only its sleeper dies");
+                }
+            }
+        }
+    }
+}
+
+/// A PID file at each path: a held FIFO, or a file with the PID of a guarded test-owned sleeper.
+fn plant(paths: &[PathBuf], fifo: bool) -> (Vec<std::fs::File>, Vec<(PathBuf, Guard)>) {
+    let (mut holds, mut sleepers) = (vec![], vec![]);
+    for p in paths {
+        if fifo {
+            assert!(Command::new("mkfifo").arg(p).status().expect("mkfifo").success());
+            holds.push(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(p)
+                    .expect("hold fifo"),
+            );
+        } else {
+            // guard first: the sleeper dies even when the write fails
+            let c = Command::new("sleep").arg("600").spawn().expect("sleep");
+            let id = c.id();
+            sleepers.push((p.clone(), Guard(c)));
+            std::fs::write(p, format!("{id}\n")).expect("pid");
+        }
+    }
+    (holds, sleepers)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -143,6 +270,7 @@ async fn automatic_connect_spawns_only_with_paths() {
     tokio::task::spawn_blocking(move || {
         rustix::process::set_child_subreaper(Some(rustix::process::getpid())).expect("subreaper");
         let _sweep = Sweep;
+        check_probes();
         check_counter();
 
         // Positive control: complete paths and no daemon. scn starts one, and the test reaps it.
@@ -162,7 +290,8 @@ async fn automatic_connect_spawns_only_with_paths() {
             .parse()
             .expect("pid");
         assert!(children().contains(&pid), "the PID is an adopted child of the test");
-        assert_eq!(reap_orphans(&[]), 1, "positive control: one daemon spawned");
+        let s = reap_orphans(&[]);
+        assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "positive control: one daemon");
 
         // No complete path pair, or the daemon off: no spawn, no PID read, no signal.
         // (home, socket override, cache override, SCION_NO_DAEMON, daemon commands refuse)
@@ -172,6 +301,8 @@ async fn automatic_connect_spawns_only_with_paths() {
             (Some("."), false, false, false, true),
             (Some("rel"), true, false, false, true),
             (Some("rel"), false, true, false, true),
+            (Some("."), true, false, false, true),
+            (None, true, false, false, true),
             (Some("abs"), false, false, true, false),
         ];
         for (home, with_sock, with_cache, no_daemon, refuses) in cases {
@@ -201,31 +332,13 @@ async fn automatic_connect_spawns_only_with_paths() {
                 .join(".cache/scion/daemon.sock");
                 std::fs::create_dir_all(planted.parent().expect("parent")).expect("mkdir");
                 std::fs::create_dir_all(&over).expect("mkdir");
-                let pid_path = scion_daemon::pid_file(if with_sock { &sock } else { &planted });
-                let (mut _hold, mut _sleeper) = (None, None::<Guard>);
-                if fifo {
-                    assert!(
-                        Command::new("mkfifo")
-                            .arg(&pid_path)
-                            .status()
-                            .expect("mkfifo")
-                            .success()
-                    );
-                    _hold = Some(
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&pid_path)
-                            .expect("hold fifo"),
-                    );
-                } else {
-                    // guard first: the sleeper dies even when the write fails
-                    let c = Command::new("sleep").arg("600").spawn().expect("sleep");
-                    let id = c.id();
-                    _sleeper = Some(Guard(c));
-                    std::fs::write(&pid_path, format!("{id}\n")).expect("pid");
+                // probe both PID locations: the implicit one and the one beside an explicit socket
+                let mut pid_paths = vec![scion_daemon::pid_file(&planted)];
+                if with_sock {
+                    pid_paths.push(scion_daemon::pid_file(&sock));
                 }
-                let keep: Vec<u32> = _sleeper.iter().map(|s| s.0.id()).collect();
+                let (_holds, mut sleepers) = plant(&pid_paths, fifo);
+                let keep: Vec<u32> = sleepers.iter().map(|s| s.1.0.id()).collect();
                 let mut codes = vec![doctor(&cwd, &env, &url)];
                 if refuses {
                     for args in [&["daemon", "run"][..], &["daemon", "status"], &["daemon", "stop"]] {
@@ -238,16 +351,13 @@ async fn automatic_connect_spawns_only_with_paths() {
                 if refuses {
                     assert_eq!(&codes[1..], &[Some(2); 3], "{env:?}: daemon commands refuse");
                 }
-                assert_eq!(spawned, 0, "{env:?}: no daemon spawned");
-                if let Some(s) = _sleeper.as_mut() {
+                assert_eq!((spawned.reaped, &spawned.errors[..]), (0, &[][..]), "{env:?}: spawn");
+                for (path, s) in sleepers.iter_mut() {
                     assert!(
                         s.0.try_wait().expect("try_wait").is_none(),
                         "{env:?}: sleeper signalled"
                     );
-                    assert_eq!(
-                        std::fs::read_to_string(&pid_path).expect("pid"),
-                        format!("{}\n", s.0.id())
-                    );
+                    assert_eq!(std::fs::read_to_string(path).expect("pid"), format!("{}\n", s.0.id()));
                 }
             }
         }
