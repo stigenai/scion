@@ -139,6 +139,10 @@ pub fn run_captured_with(
     })
 }
 
+pub fn run_captured_input(_cmd: &mut Command, _input: &[u8], _deadline: Duration) -> Result<Output, String> {
+    Err("not implemented".into())
+}
+
 pub async fn serve_mem() -> String {
     let store = Arc::new(MemStore::new());
     store.create_repo("app").await.expect("repo");
