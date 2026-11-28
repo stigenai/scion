@@ -421,6 +421,18 @@ fn daemon_path_matrix() {
     }
 }
 
+/// Kills and reaps its child on every exit, also on a failed assertion.
+#[cfg(unix)]
+struct Kill(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// What stands where a daemon PID file would be.
 #[cfg(unix)]
 enum Pid {
@@ -480,8 +492,8 @@ fn daemon_without_paths() {
                     (None, Some(f))
                 }
                 Pid::Child => {
-                    let c = Command::new("sleep").arg("60").spawn().expect("sleep");
-                    std::fs::write(&pid_path, format!("{}\n", c.id())).expect("pid");
+                    let c = Kill(Command::new("sleep").arg("600").spawn().expect("sleep"));
+                    std::fs::write(&pid_path, format!("{}\n", c.0.id())).expect("pid");
                     (Some(c), None)
                 }
             };
@@ -501,15 +513,13 @@ fn daemon_without_paths() {
             }
             if let Some(c) = child.as_mut() {
                 assert!(
-                    c.try_wait().expect("try_wait").is_none(),
+                    c.0.try_wait().expect("try_wait").is_none(),
                     "{env:?}: child was signalled"
                 );
                 assert_eq!(
                     std::fs::read_to_string(&pid_path).expect("pid"),
-                    format!("{}\n", c.id())
+                    format!("{}\n", c.0.id())
                 );
-                c.kill().expect("kill");
-                c.wait().expect("reap");
             }
         }
     }

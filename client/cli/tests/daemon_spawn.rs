@@ -37,11 +37,22 @@ async fn serve_mem() -> String {
     url
 }
 
-/// Run `scn doctor` and wait for scn alone. Returns its exit code.
-fn doctor(cwd: &Path, env: &[(&str, &str)], url: &str) -> Option<i32> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
+/// Kills and reaps its child on every exit, also on a failed assertion or a timeout.
+struct Guard(std::process::Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run `scn <args>` and wait for scn alone, for at most 20 s. A scn that hangs is killed and
+/// reaped before the test fails. Returns its exit code.
+fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Option<i32> {
+    let child = Command::new(env!("CARGO_BIN_EXE_scn"))
         .current_dir(cwd)
-        .args(["doctor", "--json", "--endpoint", url])
+        .args(args)
         .env_clear()
         .envs(env.iter().copied())
         .stdin(Stdio::null())
@@ -49,21 +60,23 @@ fn doctor(cwd: &Path, env: &[(&str, &str)], url: &str) -> Option<i32> {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn scn");
+    let mut g = Guard(child);
     let start = Instant::now();
-    while child.try_wait().expect("try_wait").is_none() {
-        assert!(start.elapsed() < Duration::from_secs(20), "scn hangs");
+    while g.0.try_wait().expect("try_wait").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "scn hangs: {args:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    child.wait().expect("wait").code()
+    g.0.wait().expect("wait").code()
 }
 
-/// Reap every orphan that is a child of the test, and count them. A child of the test is a
-/// process whose `/proc/<pid>/stat` names the test as parent. Each one has exited or must
-/// be stopped by the caller: the wait blocks. The listing does not rely on `waitpid(-1)`, which
-/// this sandbox answers with ECHILD for a reparented zombie.
-fn reap_orphans() -> usize {
-    let me = std::process::id();
-    let mut n = 0;
+fn doctor(cwd: &Path, env: &[(&str, &str)], url: &str) -> Option<i32> {
+    scn(cwd, env, &["doctor", "--json", "--endpoint", url])
+}
+
+/// The PIDs of the processes that are children of the test, found in `/proc/<pid>/stat`.
+fn children() -> Vec<i32> {
+    let me = std::process::id().to_string();
+    let mut v = vec![];
     for e in std::fs::read_dir("/proc").expect("proc") {
         let Some(pid) = e
             .expect("entry")
@@ -78,22 +91,49 @@ fn reap_orphans() -> usize {
         };
         // "pid (comm) S ppid ...": comm can hold spaces, so split after its closing paren
         let ppid = stat.rsplit(')').next().and_then(|t| t.split_whitespace().nth(1));
-        if ppid == Some(me.to_string().as_str()) {
-            n += 1;
-            let pid = rustix::process::Pid::from_raw(pid).expect("nonzero pid");
-            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).expect("reap");
+        if ppid == Some(me.as_str()) {
+            v.push(pid);
         }
+    }
+    v
+}
+
+/// Stop and reap every child of the test that is not in `keep`, and count them. SIGKILL comes
+/// first, so the wait cannot block on a survivor. The listing does not rely on `waitpid(-1)`,
+/// which this sandbox answers with ECHILD for a reparented zombie.
+fn reap_orphans(keep: &[u32]) -> usize {
+    let mut n = 0;
+    for pid in children() {
+        if keep.contains(&(pid as u32)) {
+            continue;
+        }
+        n += 1;
+        let pid = rustix::process::Pid::from_raw(pid).expect("nonzero pid");
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
     }
     n
 }
 
-/// Reaps the test-owned `sleep` on every exit, also on a failed assertion.
-struct Sleeper(std::process::Child);
+/// Sweeps every orphan when the test ends, also after a failed assertion.
+struct Sweep;
 
-impl Drop for Sleeper {
+impl Drop for Sweep {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        reap_orphans(&[]);
+    }
+}
+
+/// The counter itself: a short-lived orphan is counted, and a persistent one is counted,
+/// stopped and reaped with no survivor, within a bounded time.
+fn check_counter() {
+    for script in ["true & exit 0", "sleep 600 & exit 0"] {
+        let mut sh = Command::new("sh").args(["-c", script]).spawn().expect("sh");
+        sh.wait().expect("sh exits");
+        let start = Instant::now();
+        assert_eq!(reap_orphans(&[]), 1, "{script}: orphan counted");
+        assert!(start.elapsed() < Duration::from_secs(5), "{script}: bounded");
+        assert!(children().is_empty(), "{script}: no survivor");
     }
 }
 
@@ -102,6 +142,8 @@ async fn automatic_connect_spawns_only_with_paths() {
     let url = serve_mem().await;
     tokio::task::spawn_blocking(move || {
         rustix::process::set_child_subreaper(Some(rustix::process::getpid())).expect("subreaper");
+        let _sweep = Sweep;
+        check_counter();
 
         // Positive control: complete paths and no daemon. scn starts one, and the test reaps it.
         let (_tmp, root) = short_root();
@@ -119,21 +161,48 @@ async fn automatic_connect_spawns_only_with_paths() {
             .trim()
             .parse()
             .expect("pid");
-        let pid = rustix::process::Pid::from_raw(pid).expect("nonzero pid");
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("stop daemon");
-        assert_eq!(reap_orphans(), 1, "positive control: one daemon spawned");
+        assert!(children().contains(&pid), "the PID is an adopted child of the test");
+        assert_eq!(reap_orphans(&[]), 1, "positive control: one daemon spawned");
 
-        // No complete path pair: no spawn, no PID read, no signal.
-        for home in [None, Some("rel"), Some(".")] {
+        // No complete path pair, or the daemon off: no spawn, no PID read, no signal.
+        // (home, socket override, cache override, SCION_NO_DAEMON, daemon commands refuse)
+        let cases = [
+            (None, false, false, false, true),
+            (Some("rel"), false, false, false, true),
+            (Some("."), false, false, false, true),
+            (Some("rel"), true, false, false, true),
+            (Some("rel"), false, true, false, true),
+            (Some("abs"), false, false, true, false),
+        ];
+        for (home, with_sock, with_cache, no_daemon, refuses) in cases {
             for fifo in [true, false] {
                 let (_tmp, root) = short_root();
                 let cwd = root.join("cwd");
                 std::fs::create_dir_all(&cwd).expect("cwd");
-                let rel = home.unwrap_or(".");
-                let planted = cwd.join(rel).join(".cache/scion/daemon.sock");
+                let abs_home = root.join("home").display().to_string();
+                let home = home.map(|h| if h == "abs" { abs_home.as_str() } else { h });
+                let over = root.join("over");
+                let (sock, cache) = (over.join("d.sock"), over.join("cache"));
+                let (sock_s, cache_s) = (sock.display().to_string(), cache.display().to_string());
+                let mut env: Vec<(&str, &str)> = home.map(|h| ("HOME", h)).into_iter().collect();
+                if with_sock {
+                    env.push(("SCION_DAEMON_SOCKET", &sock_s));
+                }
+                if with_cache {
+                    env.push(("SCION_DAEMON_CACHE_DIR", &cache_s));
+                }
+                if no_daemon {
+                    env.push(("SCION_NO_DAEMON", "1"));
+                }
+                let planted = match home {
+                    Some(h) if Path::new(h).is_absolute() => PathBuf::from(h),
+                    h => cwd.join(h.unwrap_or(".")),
+                }
+                .join(".cache/scion/daemon.sock");
                 std::fs::create_dir_all(planted.parent().expect("parent")).expect("mkdir");
-                let pid_path = scion_daemon::pid_file(&planted);
-                let (mut _hold, mut _sleeper) = (None, None::<Sleeper>);
+                std::fs::create_dir_all(&over).expect("mkdir");
+                let pid_path = scion_daemon::pid_file(if with_sock { &sock } else { &planted });
+                let (mut _hold, mut _sleeper) = (None, None::<Guard>);
                 if fifo {
                     assert!(
                         Command::new("mkfifo")
@@ -150,13 +219,26 @@ async fn automatic_connect_spawns_only_with_paths() {
                             .expect("hold fifo"),
                     );
                 } else {
-                    let c = Command::new("sleep").arg("60").spawn().expect("sleep");
-                    std::fs::write(&pid_path, format!("{}\n", c.id())).expect("pid");
-                    _sleeper = Some(Sleeper(c));
+                    // guard first: the sleeper dies even when the write fails
+                    let c = Command::new("sleep").arg("600").spawn().expect("sleep");
+                    let id = c.id();
+                    _sleeper = Some(Guard(c));
+                    std::fs::write(&pid_path, format!("{id}\n")).expect("pid");
                 }
-                // the sleeper is a child of the test: keep it out of the count
-                let env: Vec<(&str, &str)> = home.map(|h| ("HOME", h)).into_iter().collect();
-                assert_eq!(doctor(&cwd, &env, &url), Some(0), "{env:?}");
+                let keep: Vec<u32> = _sleeper.iter().map(|s| s.0.id()).collect();
+                let mut codes = vec![doctor(&cwd, &env, &url)];
+                if refuses {
+                    for args in [&["daemon", "run"][..], &["daemon", "status"], &["daemon", "stop"]] {
+                        codes.push(scn(&cwd, &env, args));
+                    }
+                }
+                // count and stop every unexpected child before any assertion
+                let spawned = reap_orphans(&keep);
+                assert_eq!(codes[0], Some(0), "{env:?}: doctor");
+                if refuses {
+                    assert_eq!(&codes[1..], &[Some(2); 3], "{env:?}: daemon commands refuse");
+                }
+                assert_eq!(spawned, 0, "{env:?}: no daemon spawned");
                 if let Some(s) = _sleeper.as_mut() {
                     assert!(
                         s.0.try_wait().expect("try_wait").is_none(),
@@ -167,8 +249,6 @@ async fn automatic_connect_spawns_only_with_paths() {
                         format!("{}\n", s.0.id())
                     );
                 }
-                drop(_sleeper);
-                assert_eq!(reap_orphans(), 0, "{env:?}: no daemon spawned");
             }
         }
     })
