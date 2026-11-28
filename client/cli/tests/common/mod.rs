@@ -159,7 +159,14 @@ pub fn run_captured_input(cmd: &mut Command, input: &[u8], deadline: Duration) -
     let mut f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     f.write_all(input).map_err(|e| e.to_string())?;
     let stdin = Stdio::from(f.reopen().map_err(|e| e.to_string())?);
-    capture(cmd, stdin, deadline, (Signal::KILL, Duration::from_secs(5)), |c| c.try_wait(), |_, _| {})
+    capture(
+        cmd,
+        stdin,
+        deadline,
+        (Signal::KILL, Duration::from_secs(5)),
+        |c| c.try_wait(),
+        |_, _| {},
+    )
 }
 
 pub async fn serve_mem() -> String {

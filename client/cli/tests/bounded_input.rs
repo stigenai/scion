@@ -27,5 +27,8 @@ fn stalled_child_is_killed() {
     assert!(start.elapsed() < Duration::from_secs(5), "{e}");
     assert!(e.contains("hangs") && e.contains("cleanup: Ok(())"), "{e}");
     let pid = std::fs::read_to_string(&pid_file).expect("pid").trim().to_string();
-    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "child {pid} still exists");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "child {pid} still exists"
+    );
 }
