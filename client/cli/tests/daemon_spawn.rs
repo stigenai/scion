@@ -6,7 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
@@ -193,31 +193,31 @@ fn check_counter() {
     terminate(&mut c, rustix::process::Signal::KILL, Duration::from_secs(1)).expect("already reaped");
 }
 
-/// A shell that reads the PID file and signals that PID only when it is `want`. Any other value
-/// makes it exit 3 before a signal.
-fn kill_reader(path: &Path, want: u32) -> String {
-    format!(
-        "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
-        path.display()
-    )
+/// Signal `child` through its saved handle, but only when the PID in the file is its own. Any
+/// other value gives `Err` before a signal, so a wrong PID can never reach another process.
+fn signal_if_owned(path: &Path, child: &mut Child) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path:?}: {e}"))?;
+    if text.trim() != child.id().to_string() {
+        return Err(format!("{path:?} holds {:?}, not {}", text.trim(), child.id()));
+    }
+    child.kill().map_err(|e| format!("kill {}: {e}", child.id()))
 }
 
-/// A file with a PID that is not the expected child makes the reader exit 3 and signal nothing.
+/// A file with the PID of another sleeper is refused. Both sleepers survive the refusal.
 fn check_mismatch() {
     let (_tmp, root) = short_root();
-    let path = root.join("a.pid");
-    let (_holds, sleepers) = plant(std::slice::from_ref(&path), false);
-    std::fs::write(&path, "1\n").expect("wrong pid");
-    let want = sleepers[0].1.0.id();
-    let reader = kill_reader(&path, want);
-    let st = Command::new("sh").args(["-c", &reader]).status().expect("reader");
-    assert_eq!(st.code(), Some(3), "a wrong PID is refused");
-    let mut s = sleepers;
-    assert!(s[0].1.0.try_wait().expect("try_wait").is_none(), "no signal sent");
+    let paths = [root.join("a.pid"), root.join("b.pid")];
+    let (_holds, mut sleepers) = plant(&paths, false);
+    std::fs::write(&paths[0], format!("{}\n", sleepers[1].1.0.id())).expect("other pid");
+    let r = signal_if_owned(&paths[0], &mut sleepers[0].1.0);
+    assert!(r.is_err(), "a wrong PID is refused");
+    for s in &mut sleepers {
+        assert!(s.1.0.try_wait().expect("try_wait").is_none(), "no signal sent");
+    }
 }
 
 /// A harmless local reader finds each PID location on its own. A reader of a held FIFO hangs. A
-/// reader that signals the PID in the file kills that sleeper and no other.
+/// matching PID file lets the test signal its own sleeper and no other.
 fn check_probes() {
     check_mismatch();
     for fifo in [true, false] {
@@ -225,25 +225,18 @@ fn check_probes() {
         let paths = [root.join("a.pid"), root.join("b.pid")];
         let (_holds, mut sleepers) = plant(&paths, fifo);
         for (i, path) in paths.iter().enumerate() {
-            // The reader signals only the PID of the sleeper that belongs to this file. Any
-            // other value in the file exits 3 before a signal.
-            let want = sleepers.get(i).map_or(0, |s| s.1.0.id());
-            let reader = if fifo {
-                format!("cat '{}'", path.display())
-            } else {
-                kill_reader(path, want)
-            };
-            let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
-            std::thread::sleep(Duration::from_millis(300));
             if fifo {
+                let reader = format!("cat '{}'", path.display());
+                let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
+                std::thread::sleep(Duration::from_millis(300));
                 assert!(r.0.try_wait().expect("try_wait").is_none(), "{path:?}: read hangs");
             } else {
+                signal_if_owned(path, &mut sleepers[i].1.0).expect("owned PID");
+                let end = Instant::now() + Duration::from_secs(2);
+                while sleepers[i].1.0.try_wait().expect("try_wait").is_none() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 for (j, s) in sleepers.iter_mut().enumerate() {
-                    let end = Instant::now() + Duration::from_secs(2);
-                    while j == i && s.1.0.try_wait().expect("try_wait").is_none() && Instant::now() < end {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    // earlier readers killed the earlier sleepers already
                     let dead = s.1.0.try_wait().expect("try_wait").is_some();
                     assert_eq!(dead, j <= i, "{path:?}: only its sleeper dies");
                 }
