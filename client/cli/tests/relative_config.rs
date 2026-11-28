@@ -2,13 +2,16 @@
 //! `XDG_CONFIG_HOME` is missing, empty or relative.
 
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use scion_api::{App, ServerConfig, serve};
 use scion_store::MemStore;
 use tokio::net::TcpListener;
+
+mod common;
+use common::{SCN_DEADLINE, run_captured_input};
 
 /// R1..R5: the environments that have no absolute config directory.
 const ROWS: [(&str, &[(&str, &str)]); 5] = [
@@ -46,34 +49,24 @@ async fn auth_server_with(toml: &str) -> (String, Arc<scion_api::scion_auth::Gua
     (url, guard)
 }
 
-fn spawn_scn(cwd: &Path, vars: &[(&str, &str)], args: &[&str], stdin: Option<&str>) -> std::process::Child {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .args(args)
+fn scn_cmd(cwd: &Path, vars: &[(&str, &str)], args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+    c.args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("SCION_NO_DAEMON", "1")
         .envs(vars.iter().copied())
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    if let Some(input) = stdin {
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(input.as_bytes())
-            .expect("write");
-    }
-    drop(child.stdin.take());
-    child
+        .current_dir(cwd);
+    c
 }
 
 fn scn(cwd: &Path, vars: &[(&str, &str)], args: &[&str], stdin: Option<&str>) -> Output {
-    spawn_scn(cwd, vars, args, stdin).wait_with_output().expect("wait")
+    run_captured_input(
+        &mut scn_cmd(cwd, vars, args),
+        stdin.unwrap_or("").as_bytes(),
+        SCN_DEADLINE,
+    )
+    .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 fn stderr(out: &Output) -> String {
@@ -206,22 +199,10 @@ async fn browser_login_without_an_absolute_config_dir_fails_first() {
     let (url, _) = auth_server_with(&toml).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let d = dir.path().to_path_buf();
-    let (out, timed_out) = blocking(move || {
-        let mut child = spawn_scn(&d, &[], &["login", &url], None);
-        let start = Instant::now();
-        let mut timed_out = false;
-        while child.try_wait().expect("try_wait").is_none() {
-            if start.elapsed() > Duration::from_secs(10) {
-                child.kill().expect("kill");
-                timed_out = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        (child.wait_with_output().expect("wait"), timed_out)
-    })
-    .await;
-    assert!(!timed_out, "scn kept polling: {}", stderr(&out));
+    let out =
+        blocking(move || run_captured_input(&mut scn_cmd(&d, &[], &["login", &url]), b"", Duration::from_secs(10)))
+            .await
+            .unwrap_or_else(|e| panic!("scn kept polling: {e}"));
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("SCION_CREDENTIALS_FILE"), "{}", stderr(&out));
     assert!(!stderr(&out).contains("ABCD-EFGH"), "{}", stderr(&out));
