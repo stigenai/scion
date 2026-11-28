@@ -454,8 +454,7 @@ fn daemon_without_paths_blocking(url: &str) {
             for pid_path in &pid_paths {
                 match kind {
                     Pid::Fifo => {
-                        let st = Command::new("mkfifo").arg(pid_path).status().expect("mkfifo");
-                        assert!(st.success());
+                        common::mkfifo(pid_path).expect("mkfifo");
                         _holds.push(
                             std::fs::OpenOptions::new()
                                 .read(true)

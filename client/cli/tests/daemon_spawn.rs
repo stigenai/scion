@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{Guard, run_captured, run_captured_with, serve_mem, terminate};
+use common::{Guard, run_captured, run_captured_with, serve_mem, terminate, wait_within};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -261,13 +261,26 @@ fn check_capture() {
     assert!(children().is_empty(), "no survivor");
 }
 
+/// A stalled child gives a bounded error, and its guard then reaps it.
+fn check_wait_bound() {
+    let start = Instant::now();
+    {
+        let mut g = Guard(Command::new("sleep").arg("600").spawn().expect("sleep"));
+        let e = wait_within(&mut g.0, Duration::from_millis(300)).expect_err("stalled");
+        assert!(e.contains("not exited"), "{e}");
+        assert!(g.0.try_wait().expect("try_wait").is_none(), "left to the guard");
+    }
+    assert!(start.elapsed() < Duration::from_secs(3), "bounded");
+    assert!(children().is_empty(), "guard reaped it");
+}
+
 /// The observer itself. A short-lived and a persistent orphan are each counted once and leave
 /// no survivor. A signal that does not stop the child gives a timeout inside the deadline, zero
 /// confirmed reaps, and the real signal then still cleans up.
 fn check_counter() {
     for script in ["true & exit 0", "sleep 600 & exit 0"] {
-        let mut sh = Command::new("sh").args(["-c", script]).spawn().expect("sh");
-        sh.wait().expect("sh exits");
+        let mut sh = Guard(Command::new("sh").args(["-c", script]).spawn().expect("sh"));
+        wait_within(&mut sh.0, Duration::from_secs(10)).expect("sh exits");
         let start = Instant::now();
         let s = reap_orphans(&[]);
         assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "{script}: orphan counted");
@@ -279,7 +292,7 @@ fn check_counter() {
         .spawn()
         .expect("sh");
     let mut sh = Guard(sh);
-    sh.0.wait().expect("sh exits");
+    wait_within(&mut sh.0, Duration::from_secs(10)).expect("sh exits");
     let pids = children();
     assert_eq!(pids.len(), 1, "persistent orphan");
     let start = Instant::now();
@@ -365,7 +378,7 @@ fn plant(paths: &[PathBuf], fifo: bool) -> (Vec<std::fs::File>, Vec<(PathBuf, Gu
     let (mut holds, mut sleepers) = (vec![], vec![]);
     for p in paths {
         if fifo {
-            assert!(Command::new("mkfifo").arg(p).status().expect("mkfifo").success());
+            common::mkfifo(p).expect("mkfifo");
             holds.push(
                 std::fs::OpenOptions::new()
                     .read(true)
@@ -392,6 +405,7 @@ async fn automatic_connect_spawns_only_with_paths() {
         let _sweep = Sweep;
         check_probes();
         check_capture();
+        check_wait_bound();
         check_counter();
 
         // Positive control: complete paths and no daemon. scn starts one, and the test reaps it.

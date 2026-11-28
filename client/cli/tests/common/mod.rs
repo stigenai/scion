@@ -51,6 +51,29 @@ impl Drop for Guard {
     }
 }
 
+/// Poll `try_wait` until `deadline` ends. A child that lives past it gives `Err` and stays
+/// alive, so the caller's `Guard` still owns its teardown.
+pub fn wait_within(child: &mut Child, deadline: Duration) -> Result<ExitStatus, String> {
+    let (id, end) = (child.id(), Instant::now() + deadline);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => return Err(format!("{id} not exited after {deadline:?}")),
+            Err(e) => return Err(format!("wait {id}: {e}")),
+        }
+    }
+}
+
+/// Run `mkfifo <path>` and wait for it, for at most 10 s. A stalled `mkfifo` is killed and reaped.
+pub fn mkfifo(path: &Path) -> Result<(), String> {
+    let mut g = Guard(Command::new("mkfifo").arg(path).spawn().map_err(|e| e.to_string())?);
+    let st = wait_within(&mut g.0, Duration::from_secs(10))?;
+    st.success()
+        .then_some(())
+        .ok_or_else(|| format!("mkfifo {path:?}: {st}"))
+}
+
 /// Run `cmd` with null stdin and its output in two temporary files. Wait for the child alone, for
 /// at most `deadline`. A descendant that holds the files open cannot delay the return. After the
 /// child exits, the function records both file lengths. It then reads each file through a new
