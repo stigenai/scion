@@ -6,14 +6,12 @@
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use scion_api::{App, ServerConfig, serve};
-use scion_store::{MemStore, MetaStore};
-use tokio::net::TcpListener;
+mod common;
+use common::{Guard, serve_mem, terminate};
 
-/// Run scn with only `env` set. Kill and reap it after 15 s.
+/// Run scn with only `env` set. After 15 s, kill and reap it, then fail.
 fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
         .current_dir(cwd)
@@ -26,14 +24,14 @@ fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
         .spawn()
         .expect("spawn scn");
     let start = Instant::now();
-    loop {
-        if child.try_wait().expect("try_wait").is_some() || start.elapsed() > Duration::from_secs(15) {
-            break;
+    while child.try_wait().expect("try_wait").is_none() {
+        if start.elapsed() > Duration::from_secs(15) {
+            let end = terminate(&mut child, rustix::process::Signal::KILL, Duration::from_secs(5));
+            panic!("scn hangs: {args:?}; cleanup: {end:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = child.kill();
-    child.wait_with_output().expect("reap scn")
+    child.wait_with_output().expect("collect scn")
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -158,20 +156,6 @@ fn no_settings_path_creates_nothing() {
             assert_eq!(names(&cwd), Vec::<String>::new(), "{env:?} {args:?}: cwd stays empty");
         }
     }
-}
-
-async fn serve_mem() -> String {
-    let store = Arc::new(MemStore::new());
-    store.create_repo("app").await.expect("repo");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let url = format!("http://{}", listener.local_addr().expect("addr"));
-    let app = App {
-        config: Arc::new(ServerConfig::default()),
-        meta: store.clone(),
-        blobs: store,
-    };
-    tokio::spawn(serve(listener, app, std::future::pending()));
-    url
 }
 
 /// A clone of the empty repo in `root/wc`, and the env for scn: git's identity is "Git User",
@@ -421,18 +405,6 @@ fn daemon_path_matrix() {
     }
 }
 
-/// Kills and reaps its child on every exit, also on a failed assertion.
-#[cfg(unix)]
-struct Kill(std::process::Child);
-
-#[cfg(unix)]
-impl Drop for Kill {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// What stands where a daemon PID file would be.
 #[cfg(unix)]
 enum Pid {
@@ -443,10 +415,19 @@ enum Pid {
 }
 
 /// AC4: with no complete path pair, daemon commands refuse and touch nothing: no connection to a
-/// socket, no read of the PID file, no signal, no spawn.
+/// socket, no read of the PID file, no signal, no spawn. Automatic `doctor` also answers direct
+/// with each PID probe, first FIFOs, then owned sleepers, and watches every distinct socket.
 #[cfg(unix)]
-#[test]
-fn daemon_without_paths() {
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_without_paths() {
+    let url = serve_mem().await;
+    tokio::task::spawn_blocking(move || daemon_without_paths_blocking(&url))
+        .await
+        .expect("join");
+}
+
+#[cfg(unix)]
+fn daemon_without_paths_blocking(url: &str) {
     // (HOME, socket override, cache override)
     let cases = [
         (None, false, false),
@@ -485,7 +466,7 @@ fn daemon_without_paths() {
                 pid_paths.push(scion_daemon::pid_file(&sock));
             }
             let mut _holds = vec![];
-            let mut children: Vec<(PathBuf, Kill)> = vec![];
+            let mut children: Vec<(PathBuf, Guard)> = vec![];
             for pid_path in &pid_paths {
                 match kind {
                     Pid::Fifo => {
@@ -501,7 +482,7 @@ fn daemon_without_paths() {
                     }
                     Pid::Child => {
                         // guard first: the sleeper dies even when the write fails
-                        let c = Kill(Command::new("sleep").arg("600").spawn().expect("sleep"));
+                        let c = Guard(Command::new("sleep").arg("600").spawn().expect("sleep"));
                         let id = c.0.id();
                         children.push((pid_path.clone(), c));
                         std::fs::write(
@@ -516,6 +497,10 @@ fn daemon_without_paths() {
                 }
             }
             let before = names(&root);
+            let out = scn(&cwd, &env, &["doctor", "--json", "--endpoint", url]);
+            assert_eq!(out.status.code(), Some(0), "{env:?}: doctor: {out:?}");
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+            assert_eq!(v["objects"], url, "{env:?}: doctor goes direct");
             for args in [&["daemon", "run"][..], &["daemon", "status"], &["daemon", "stop"]] {
                 let out = scn(&cwd, &env, args);
                 assert_eq!(out.status.code(), Some(2), "{env:?} {args:?}: {out:?}");

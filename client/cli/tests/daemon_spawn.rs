@@ -7,12 +7,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use scion_api::{App, ServerConfig, serve};
-use scion_store::{MemStore, MetaStore};
-use tokio::net::TcpListener;
+mod common;
+use common::{Guard, serve_mem, terminate};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -21,38 +19,6 @@ fn short_root() -> (tempfile::TempDir, PathBuf) {
         .expect("tempdir in /tmp");
     let root = tmp.path().canonicalize().expect("canonical");
     (tmp, root)
-}
-
-async fn serve_mem() -> String {
-    let store = Arc::new(MemStore::new());
-    store.create_repo("app").await.expect("repo");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let url = format!("http://{}", listener.local_addr().expect("addr"));
-    let app = App {
-        config: Arc::new(ServerConfig::default()),
-        meta: store.clone(),
-        blobs: store,
-    };
-    tokio::spawn(serve(listener, app, std::future::pending()));
-    url
-}
-
-/// Kills its child on every exit, also on a failed assertion or a timeout, and reaps it within
-/// 5 s. It never panics, so it is safe during an unwind.
-struct Guard(std::process::Child);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !matches!(self.0.try_wait(), Ok(Some(_)) | Err(_)) {
-            if Instant::now() >= end {
-                eprintln!("child {} not reaped", self.0.id());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 }
 
 /// Run `scn <args>` and wait for scn alone, for at most 20 s. A scn that hangs is killed and
@@ -164,14 +130,18 @@ fn reap_orphans(keep: &[u32]) -> Stopped {
     stop(&pids, rustix::process::Signal::KILL, Duration::from_secs(5))
 }
 
-/// Sweeps every orphan when the test ends, also after a failed assertion. It only reports.
+/// Sweeps every orphan when the test ends. A failed sweep panics, unless the test already unwinds.
 struct Sweep;
 
 impl Drop for Sweep {
     fn drop(&mut self) {
         let s = reap_orphans(&[]);
         if !s.errors.is_empty() {
-            eprintln!("sweep: {:?}", s.errors);
+            if std::thread::panicking() {
+                eprintln!("sweep: {:?}", s.errors);
+            } else {
+                panic!("sweep: {:?}", s.errors);
+            }
         }
     }
 }
@@ -206,20 +176,59 @@ fn check_counter() {
     let s = reap_orphans(&[]);
     assert_eq!((s.reaped, &s.errors[..]), (1, &[][..]), "teardown");
     assert!(children().is_empty(), "no survivor after teardown");
+
+    // The guard boundary: a signal that does not stop the child gives an error inside the
+    // deadline, and an independent kill then reaps the child.
+    let mut c = Command::new("sleep").arg("600").spawn().expect("sleep");
+    let start = Instant::now();
+    let r = terminate(&mut c, rustix::process::Signal::CHILD, Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(2), "terminate is bounded");
+    assert!(
+        r.is_err_and(|e| e.starts_with("not confirmed")),
+        "ineffective signal fails"
+    );
+    assert!(c.try_wait().expect("try_wait").is_none(), "still alive");
+    terminate(&mut c, rustix::process::Signal::KILL, Duration::from_secs(5)).expect("teardown");
+    // a reaped child is a success
+    terminate(&mut c, rustix::process::Signal::KILL, Duration::from_secs(1)).expect("already reaped");
+}
+
+/// A file with a PID that is not the expected child makes the reader exit 3 and signal nothing.
+fn check_mismatch() {
+    let (_tmp, root) = short_root();
+    let path = root.join("a.pid");
+    let (_holds, sleepers) = plant(std::slice::from_ref(&path), false);
+    std::fs::write(&path, "1\n").expect("wrong pid");
+    let want = sleepers[0].1.0.id();
+    let reader = format!(
+        "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
+        path.display()
+    );
+    let st = Command::new("sh").args(["-c", &reader]).status().expect("reader");
+    assert_eq!(st.code(), Some(3), "a wrong PID is refused");
+    let mut s = sleepers;
+    assert!(s[0].1.0.try_wait().expect("try_wait").is_none(), "no signal sent");
 }
 
 /// A harmless local reader finds each PID location on its own. A reader of a held FIFO hangs. A
 /// reader that signals the PID in the file kills that sleeper and no other.
 fn check_probes() {
+    check_mismatch();
     for fifo in [true, false] {
         let (_tmp, root) = short_root();
         let paths = [root.join("a.pid"), root.join("b.pid")];
         let (_holds, mut sleepers) = plant(&paths, fifo);
         for (i, path) in paths.iter().enumerate() {
+            // The reader signals only the PID of the sleeper that belongs to this file. Any
+            // other value in the file exits 3 before a signal.
+            let want = sleepers.get(i).map_or(0, |s| s.1.0.id());
             let reader = if fifo {
                 format!("cat '{}'", path.display())
             } else {
-                format!("kill -KILL \"$(cat '{}')\"", path.display())
+                format!(
+                    "p=\"$(cat '{}')\"; [ \"$p\" = {want} ] || exit 3; kill -KILL \"$p\"",
+                    path.display()
+                )
             };
             let mut r = Guard(Command::new("sh").args(["-c", &reader]).spawn().expect("reader"));
             std::thread::sleep(Duration::from_millis(300));
