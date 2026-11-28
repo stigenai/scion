@@ -175,19 +175,17 @@ async fn serve_mem() -> String {
 }
 
 /// A clone of the empty repo in `root/wc`, and the env for scn: git's identity is "Git User",
-/// no daemon, and `extra`. The cwd settings hold the identity "Planted".
-fn clone_with_planted_settings(url: &str, root: &Path, extra: &[(&str, &str)]) -> (PathBuf, Vec<(String, String)>) {
+/// no daemon. The cwd settings hold the identity "Planted".
+fn clone_with_planted_settings(url: &str, root: &Path) -> (PathBuf, Vec<(String, String)>) {
     let git = root.join("gitconfig");
     std::fs::write(&git, "[user]\n\tname = Git User\n\temail = git@example.com\n").expect("gitconfig");
-    let mut env = vec![
+    let env = vec![
         ("PATH".to_string(), std::env::var("PATH").expect("PATH")),
         ("SCION_NO_DAEMON".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), git.display().to_string()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
     ];
-    env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    let e: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let out = scn(root, &e, &["clone", &format!("{url}/app"), "wc", "--json"]);
+    let out = scn(root, &pairs(&env), &["clone", &format!("{url}/app"), "wc", "--json"]);
     assert!(out.status.success(), "{out:?}");
     let wc = root.join("wc");
     std::fs::create_dir_all(wc.join(".config/scion")).expect("plant");
@@ -211,7 +209,7 @@ async fn author_without_settings() {
     tokio::task::spawn_blocking(move || {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().canonicalize().expect("canonical");
-        let (wc, env) = clone_with_planted_settings(&url, &root, &[]);
+        let (wc, env) = clone_with_planted_settings(&url, &root);
         let env = pairs(&env);
         std::fs::write(wc.join("a.txt"), "1").expect("write");
         let out = scn(&wc, &env, &["commit", "-m", "one", "--json"]);
@@ -242,18 +240,16 @@ async fn malformed_settings_keep_each_lookup() {
         std::fs::write(&bad, "{").expect("bad");
         let bad_s = bad.display().to_string();
         // the clone itself already reads the settings, so the bad file comes after it
-        let (wc, mut env) = clone_with_planted_settings(&url, &root, &[]);
-        env.push(("SCION_CONFIG_FILE".into(), bad_s));
+        let (wc, mut env) = clone_with_planted_settings(&url, &root);
+        env.push(("SCION_CONFIG_FILE".into(), bad_s.clone()));
         let env = pairs(&env);
         std::fs::write(wc.join("a.txt"), "1").expect("write");
         let out = scn(&wc, &env, &["commit", "-m", "one", "--json"]);
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains("not valid JSON"),
-            "{out:?}"
-        );
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert!(shown.contains("not valid JSON") && shown.contains(&bad_s), "{out:?}");
         assert_eq!(std::fs::read(&bad).expect("bad"), b"{");
-        // own_author drops the error: the tag is made, and its tagger is not the git identity
+        // own_author drops the error: the tag is made and the server names the tagger
         let out = scn(
             &wc,
             &env,
@@ -263,12 +259,25 @@ async fn malformed_settings_keep_each_lookup() {
         let out = scn(&wc, &env, &["tag", "-a", "v1", "-m", "release", "--json"]);
         assert!(out.status.success(), "{out:?}");
         let out = scn(&wc, &env, &["show", "v1", "--json"]);
+        assert!(out.status.success(), "{out:?}");
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-        assert_ne!(v["tag"]["tagger"], "Git User <git@example.com>", "{v}");
-        assert_ne!(v["tag"]["tagger"], "Planted <planted@example.com>", "{v}");
+        assert_eq!(v["tag"]["tagger"], "anonymous <>", "{v}");
     })
     .await
     .expect("join");
+}
+
+/// A private root with a short path. A Darwin `sun_path` holds 104 bytes, and the native socket
+/// suffix under a cwd adds 41, so a long `TMPDIR` must not decide the root.
+#[cfg(unix)]
+fn short_root() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .expect("tempdir in /tmp");
+    let root = tmp.path().canonicalize().expect("canonical");
+    assert!(root.as_os_str().len() <= 24, "{root:?}");
+    (tmp, root)
 }
 
 /// Listens on a socket and counts connections. Nothing is read from them.
@@ -288,10 +297,14 @@ impl Spy {
     /// a connection that scn made is queued by then.
     fn finish(self) -> usize {
         let mut n = 0;
-        while self.0.accept().is_ok() {
-            n += 1;
+        loop {
+            match self.0.accept() {
+                Ok(_) => n += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return n,
+                Err(e) => panic!("accept failed: {e}"),
+            }
         }
-        n
     }
 }
 
@@ -299,8 +312,8 @@ impl Spy {
 #[cfg(unix)]
 #[test]
 fn spy_counts_connections() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let sock = tmp.path().join("s.sock");
+    let (_tmp, root) = short_root();
+    let sock = root.join("s.sock");
     assert_eq!(Spy::at(&sock).finish(), 0);
     std::fs::remove_file(&sock).expect("rm");
     let spy = Spy::at(&sock);
@@ -432,8 +445,7 @@ fn daemon_without_paths() {
     ];
     for (home, with_sock, with_cache) in cases {
         for kind in [Pid::Fifo, Pid::Child] {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            let root = tmp.path().canonicalize().expect("canonical");
+            let (_tmp, root) = short_root();
             let cwd = root.join("cwd");
             std::fs::create_dir_all(&cwd).expect("cwd");
             let over = root.join("over");
@@ -510,8 +522,7 @@ fn daemon_without_paths() {
 async fn client_skips_daemon_without_paths() {
     let url = serve_mem().await;
     tokio::task::spawn_blocking(move || {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().canonicalize().expect("canonical");
+        let (_tmp, root) = short_root();
         let cwd = root.join("cwd");
         std::fs::create_dir_all(&cwd).expect("cwd");
         let home = root.join("home");

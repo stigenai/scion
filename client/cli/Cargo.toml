@@ -39,3 +39,4 @@ tempfile.workspace = true
 scion-api.workspace = true
 scion-store.workspace = true
 scion-auth = { workspace = true, features = ["testing"] }
+rustix = { version = "1", features = ["process"] }

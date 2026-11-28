@@ -3031,6 +3031,7 @@ dependencies = [
  "hyper-util",
  "keyring",
  "regex",
+ "rustix",
  "scion-api",
  "scion-auth",
  "scion-client",
