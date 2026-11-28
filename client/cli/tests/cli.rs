@@ -7,15 +7,20 @@ use scion_api::{App, ServerConfig, serve};
 use scion_store::MemStore;
 use tokio::net::TcpListener;
 
+mod common;
+use common::{Guard, SCN_DEADLINE, run_captured, run_captured_input, wait_within};
+
 fn scn(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_scn"))
-        .args(args)
-        .env_remove("SCION_ENDPOINT")
-        .env_remove("SCION_TOKEN")
-        // daemon 有专门的测试；其余测试直连，不在机器上留下后台进程
-        .env("SCION_NO_DAEMON", "1")
-        .output()
-        .expect("run scn")
+    run_captured(
+        Command::new(env!("CARGO_BIN_EXE_scn"))
+            .args(args)
+            .env_remove("SCION_ENDPOINT")
+            .env_remove("SCION_TOKEN")
+            // daemon 有专门的测试；其余测试直连，不在机器上留下后台进程
+            .env("SCION_NO_DAEMON", "1"),
+        SCN_DEADLINE,
+    )
+    .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 #[test]
@@ -100,16 +105,18 @@ fn head_now(wc: &std::path::Path) -> String {
 
 /// 在指定目录运行 scn。
 fn scn_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_scn"))
-        .current_dir(dir)
-        .args(args)
-        .env_remove("SCION_ENDPOINT")
-        .env_remove("SCION_TOKEN")
-        .env_remove("SCION_REPO")
-        .env_remove("SCION_AUTHOR")
-        .env("SCION_NO_DAEMON", "1")
-        .output()
-        .expect("run scn")
+    run_captured(
+        Command::new(env!("CARGO_BIN_EXE_scn"))
+            .current_dir(dir)
+            .args(args)
+            .env_remove("SCION_ENDPOINT")
+            .env_remove("SCION_TOKEN")
+            .env_remove("SCION_REPO")
+            .env_remove("SCION_AUTHOR")
+            .env("SCION_NO_DAEMON", "1"),
+        SCN_DEADLINE,
+    )
+    .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 fn json_of(out: &std::process::Output) -> serde_json::Value {
@@ -150,18 +157,28 @@ async fn watch_prints_commits_as_they_land() {
             head_now(&wc)
         };
         let first = land("a");
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_scn"))
-            .current_dir(&wc)
-            .args(["watch", "main", "--count", "2"])
-            .env("SCION_NO_DAEMON", "1")
-            .env_remove("SCION_TOKEN")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("watch");
+        let mut g = Guard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_scn"))
+                .current_dir(&wc)
+                .args(["watch", "main", "--count", "2"])
+                .env("SCION_NO_DAEMON", "1")
+                .env_remove("SCION_TOKEN")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("watch"),
+        );
+        let child = &mut g.0;
         let mut err = std::io::BufReader::new(child.stderr.take().expect("stderr"));
-        let mut line = String::new();
-        err.read_line(&mut line).expect("read");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let err_reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = err.read_line(&mut line);
+            let _ = tx.send(line);
+            // Keep reading to EOF, so a later write by scn cannot get EPIPE.
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+        });
+        let line = rx.recv_timeout(SCN_DEADLINE).expect("first stderr line");
         assert_eq!(line, format!("Watching main at {}; Ctrl-C stops\n", &first[..12]));
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = std::io::BufReader::new(child.stdout.take().expect("stdout"));
@@ -184,8 +201,12 @@ async fn watch_prints_commits_as_they_land() {
         wait_for(1);
         let c = land("c");
         wait_for(2);
-        assert!(child.wait().expect("wait").success(), "stops after --count moves");
+        assert!(
+            wait_within(child, SCN_DEADLINE).expect("watch exits").success(),
+            "stops after --count moves"
+        );
         reader.join().expect("reader");
+        err_reader.join().expect("err reader");
         assert_eq!(
             *lines.lock().expect("lock"),
             [
@@ -492,13 +513,15 @@ async fn cherry_pick_applies_a_commit_from_another_branch() {
         // On the release branch: the fix arrives with its message and author, not main's other change
         json_of(&run(&["switch", "release", "--json"]));
         // SCION_AUTHOR, an agent's own identity, does not replace the original author
-        let out = Command::new(env!("CARGO_BIN_EXE_scn"))
-            .current_dir(&wc)
-            .args(["cherry-pick", &fix, "--json"])
-            .env("SCION_AUTHOR", me)
-            .env("SCION_NO_DAEMON", "1")
-            .output()
-            .expect("run scn");
+        let out = run_captured(
+            Command::new(env!("CARGO_BIN_EXE_scn"))
+                .current_dir(&wc)
+                .args(["cherry-pick", &fix, "--json"])
+                .env("SCION_AUTHOR", me)
+                .env("SCION_NO_DAEMON", "1"),
+            SCN_DEADLINE,
+        )
+        .unwrap_or_else(|e| panic!("scn cherry-pick: {e}"));
         let v = json_of(&out);
         assert_eq!(v["commit"].as_str(), Some(fix.as_str()));
         assert_eq!(read(), "1\n2\nthree\n");
@@ -1185,16 +1208,18 @@ async fn annotated_tags_carry_a_message_and_a_tagger() {
     tokio::task::spawn_blocking(move || {
         let wc = root.join("app");
         let as_ada = |args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_scn"))
-                .current_dir(&wc)
-                .args(args)
-                .env_remove("SCION_ENDPOINT")
-                .env_remove("SCION_TOKEN")
-                .env_remove("SCION_REPO")
-                .env("SCION_AUTHOR", "Ada <ada@example.com>")
-                .env("SCION_NO_DAEMON", "1")
-                .output()
-                .expect("run scn")
+            run_captured(
+                Command::new(env!("CARGO_BIN_EXE_scn"))
+                    .current_dir(&wc)
+                    .args(args)
+                    .env_remove("SCION_ENDPOINT")
+                    .env_remove("SCION_TOKEN")
+                    .env_remove("SCION_REPO")
+                    .env("SCION_AUTHOR", "Ada <ada@example.com>")
+                    .env("SCION_NO_DAEMON", "1"),
+                SCN_DEADLINE,
+            )
+            .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
         };
         let text = |o: std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
         json_of(&scn_in(&root, &["clone", &format!("{url}/app"), "--json"]));
@@ -1322,11 +1347,8 @@ async fn clone_commit_land_sync_workflow() {
         ));
         assert_eq!(v["schema"], "scion.cli.archive/v1");
         assert!(v["bytes"].as_u64().expect("bytes") > 0);
-        let listed = std::process::Command::new("tar")
-            .arg("-tzf")
-            .arg(&tgz)
-            .output()
-            .expect("tar");
+        let listed = run_captured(std::process::Command::new("tar").arg("-tzf").arg(&tgz), SCN_DEADLINE)
+            .unwrap_or_else(|e| panic!("tar: {e}"));
         assert_eq!(
             String::from_utf8_lossy(&listed.stdout),
             "app-main/src/\napp-main/src/lib.rs\n"
@@ -1344,11 +1366,8 @@ async fn clone_commit_land_sync_workflow() {
             ],
         );
         assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
-        let listed = std::process::Command::new("unzip")
-            .arg("-Z1")
-            .arg(&zip)
-            .output()
-            .expect("unzip");
+        let listed = run_captured(std::process::Command::new("unzip").arg("-Z1").arg(&zip), SCN_DEADLINE)
+            .unwrap_or_else(|e| panic!("unzip: {e}"));
         assert_eq!(String::from_utf8_lossy(&listed.stdout), "src/lib.rs\n");
         let out = scn_in(&wc, &["archive", "--format", "tar"]);
         assert_eq!(out.status.code(), Some(0));
@@ -1370,7 +1389,7 @@ async fn clone_commit_land_sync_workflow() {
                     "GIT_CONFIG_GLOBAL",
                     root.join(if with_git { "gitconfig" } else { "none" }),
                 );
-            c.output().expect("run scn")
+            run_captured(&mut c, SCN_DEADLINE).unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
         };
         std::fs::write(
             root.join("gitconfig"),
@@ -1799,17 +1818,19 @@ async fn import_git_repository() {
     let u = url.clone();
     tokio::task::spawn_blocking(move || {
         let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(root.join("src-repo"))
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "A")
-                .env("GIT_AUTHOR_EMAIL", "a@x")
-                .env("GIT_COMMITTER_NAME", "A")
-                .env("GIT_COMMITTER_EMAIL", "a@x")
-                .output()
-                .expect("git");
+            let out = run_captured(
+                Command::new("git")
+                    .current_dir(root.join("src-repo"))
+                    .args(args)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_AUTHOR_NAME", "A")
+                    .env("GIT_AUTHOR_EMAIL", "a@x")
+                    .env("GIT_COMMITTER_NAME", "A")
+                    .env("GIT_COMMITTER_EMAIL", "a@x"),
+                SCN_DEADLINE,
+            )
+            .unwrap_or_else(|e| panic!("git: {e}"));
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         };
         std::fs::create_dir(root.join("src-repo")).expect("mkdir");
@@ -2019,15 +2040,17 @@ async fn daemon_is_started_on_demand_and_can_be_stopped() {
         let cache = dir.path().join("cache");
         let url = url.clone();
         std::thread::spawn(move || {
-            Command::new(env!("CARGO_BIN_EXE_scn"))
-                .args(&args)
-                .env("SCION_ENDPOINT", &url)
-                .env("SCION_DAEMON_SOCKET", &socket)
-                .env("SCION_DAEMON_CACHE_DIR", &cache)
-                .env_remove("SCION_NO_DAEMON")
-                .env_remove("SCION_TOKEN")
-                .output()
-                .expect("run scn")
+            run_captured(
+                Command::new(env!("CARGO_BIN_EXE_scn"))
+                    .args(&args)
+                    .env("SCION_ENDPOINT", &url)
+                    .env("SCION_DAEMON_SOCKET", &socket)
+                    .env("SCION_DAEMON_CACHE_DIR", &cache)
+                    .env_remove("SCION_NO_DAEMON")
+                    .env_remove("SCION_TOKEN"),
+                SCN_DEADLINE,
+            )
+            .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
         })
         .join()
         .expect("thread")
@@ -2095,28 +2118,14 @@ async fn auth_server_with(toml: &str) -> (String, Arc<scion_api::scion_auth::Gua
 }
 
 fn scn_auth(url: &str, creds: &std::path::Path, args: &[&str], stdin: Option<&str>) -> std::process::Output {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
+    cmd.args(args)
         .env("SCION_ENDPOINT", url)
         .env("SCION_CREDENTIALS_FILE", creds)
         .env("SCION_NO_DAEMON", "1")
-        .env_remove("SCION_TOKEN")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    if let Some(input) = stdin {
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(input.as_bytes())
-            .expect("write");
-    }
-    drop(child.stdin.take());
-    child.wait_with_output().expect("wait")
+        .env_remove("SCION_TOKEN");
+    run_captured_input(&mut cmd, stdin.unwrap_or("").as_bytes(), SCN_DEADLINE)
+        .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2556,13 +2565,15 @@ async fn organizations_from_the_command_line() {
     let u = url.clone();
     tokio::task::spawn_blocking(move || {
         let scn = |token: &str, args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_scn"))
-                .args(args)
-                .env("SCION_ENDPOINT", &u)
-                .env("SCION_TOKEN", token)
-                .env("SCION_NO_DAEMON", "1")
-                .output()
-                .expect("run scn")
+            run_captured(
+                Command::new(env!("CARGO_BIN_EXE_scn"))
+                    .args(args)
+                    .env("SCION_ENDPOINT", &u)
+                    .env("SCION_TOKEN", token)
+                    .env("SCION_NO_DAEMON", "1"),
+                SCN_DEADLINE,
+            )
+            .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
         };
         let text = |token: &str, args: &[&str]| {
             let out = scn(token, args);
@@ -2625,13 +2636,15 @@ async fn organizations_from_the_command_line() {
         .await
         .expect("pat")
         .0;
-    let out = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .args(["org", "ls"])
-        .env("SCION_ENDPOINT", &url)
-        .env("SCION_TOKEN", &t)
-        .env("SCION_NO_DAEMON", "1")
-        .output()
-        .expect("run scn");
+    let out = run_captured(
+        Command::new(env!("CARGO_BIN_EXE_scn"))
+            .args(["org", "ls"])
+            .env("SCION_ENDPOINT", &url)
+            .env("SCION_TOKEN", &t)
+            .env("SCION_NO_DAEMON", "1"),
+        SCN_DEADLINE,
+    )
+    .unwrap_or_else(|e| panic!("scn org ls: {e}"));
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("[authorization] chain"),
