@@ -99,9 +99,7 @@ pub fn run_captured_with(
             }
         }
     };
-    let len = |f: &tempfile::NamedTempFile| {
-        std::fs::metadata(f.path()).map(|m| m.len()).map_err(|e| e.to_string())
-    };
+    let len = |f: &tempfile::NamedTempFile| std::fs::metadata(f.path()).map(|m| m.len()).map_err(|e| e.to_string());
     let (out_len, err_len) = (len(&out_f)?, len(&err_f)?);
     before_read(out_f.path(), err_f.path());
     let read = |f: &tempfile::NamedTempFile, n: u64| {
