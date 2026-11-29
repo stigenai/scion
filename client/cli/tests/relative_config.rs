@@ -150,7 +150,20 @@ async fn login_with_an_explicit_relative_file_is_allowed() {
     .await;
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(dir.path().join("c.json").is_file());
-    assert_eq!(entries(dir.path()), 1);
+    let mut n: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    n.sort();
+    assert_eq!(
+        n,
+        [
+            "c.json",
+            "c.json.endpoint",
+            "c.json.endpoint.scion-lock",
+            "c.json.scion-lock"
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
