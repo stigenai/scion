@@ -128,8 +128,7 @@ async fn ignores_relative_config_as_a_default_endpoint() {
             unexpected.push(case);
         }
         let after = snapshot(root);
-        let names = |m: &BTreeMap<PathBuf, Vec<u8>>| m.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(names(&after), names(&before), "{case}: profile entries changed");
+        assert!(after.keys().eq(before.keys()), "{case}: profile entries changed");
         assert!(after == before, "{case}: profile file bytes changed");
         let result = json(
             command
