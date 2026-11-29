@@ -68,17 +68,70 @@ pub fn wait_within(child: &mut Child, deadline: Duration) -> Result<ExitStatus, 
 /// The only `PATH` a fixture child gets. The caller's `PATH` never reaches it.
 pub const SYS_PATH: &str = "/usr/bin:/bin";
 
-/// A fixture command for a system tool: a cleared environment but `PATH=SYS_PATH`, the private
-/// directory `cwd`, and null streams. A caller sets its own streams and variables after this.
-pub fn tool(cwd: &Path, program: &str) -> Command {
-    let mut c = Command::new(program);
+/// Give `c` the fixture setup: a cleared environment but `PATH=SYS_PATH`, the private directory
+/// `cwd`, and null streams. A caller sets its own streams and variables after this.
+pub fn isolate<'a>(c: &'a mut Command, cwd: &Path) -> &'a mut Command {
     c.env_clear()
         .env("PATH", SYS_PATH)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+}
+
+/// A fixture command for a system tool, set up by `isolate`.
+pub fn tool(cwd: &Path, program: &str) -> Command {
+    let mut c = Command::new(program);
+    isolate(&mut c, cwd);
     c
+}
+
+/// A `scn` command set up by `isolate`, then with `env` applied.
+pub fn scn_cmd(cwd: &Path, env: &[(&str, &str)]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+    isolate(&mut c, cwd).envs(env.iter().copied());
+    c
+}
+
+/// Probe each fixture constructor with a child that prints its `PATH`, a variable only the
+/// caller has (`CARGO_MANIFEST_DIR`) and its cwd. Also pass a path with a space and a quote as
+/// one argument.
+pub fn check_isolation() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "the caller has the sentinel"
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix("p")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical");
+    let dir = root.join("a b'c");
+    std::fs::create_dir(&dir).expect("dir");
+    let probe = r#"printf '%s\n%s\n%s\n' "$PATH" "${CARGO_MANIFEST_DIR-absent}" "$PWD""#;
+    let want = format!("{SYS_PATH}\nabsent\n{}\n", dir.display());
+    let mut shell = Command::new("/bin/sh");
+    isolate(&mut shell, &dir);
+    shell.args(["-c", probe]);
+    let mut made = [fixture(&dir, probe), tool(&dir, "/bin/sh"), shell];
+    made[1].args(["-c", probe]);
+    for c in &mut made {
+        let out = run_captured(c, Duration::from_secs(5)).expect("probe");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+    let file = dir.join("it's here");
+    std::fs::write(&file, "ok").expect("file");
+    let mut cat = fixture(&dir, r#"exec cat "$0""#);
+    let out = run_captured(cat.arg(&file), Duration::from_secs(5)).expect("cat");
+    assert_eq!(out.stdout, b"ok");
+    // scn gets the same setup: `--version` needs nothing from the environment
+    let mut scn = scn_cmd(&dir, &[("SCION_NO_DAEMON", "1")]);
+    assert!(
+        run_captured(scn.arg("--version"), Duration::from_secs(15))
+            .expect("scn")
+            .status
+            .success()
+    );
 }
 
 /// A fixture command: `sh -c script` through `tool`.

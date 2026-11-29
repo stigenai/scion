@@ -6,11 +6,11 @@
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{Guard, fixture, run_captured, run_captured_with, serve_mem, terminate, wait_within};
+use common::{Guard, fixture, run_captured, run_captured_with, scn_cmd, serve_mem, terminate, wait_within};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -24,16 +24,7 @@ fn short_root() -> (tempfile::TempDir, PathBuf) {
 /// Run `scn <args>` and wait for scn alone, for at most 20 s. A scn that hangs is killed and
 /// reaped before the test fails. Returns its exit code.
 fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Option<i32> {
-    let child = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .current_dir(cwd)
-        .args(args)
-        .env_clear()
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn scn");
+    let child = scn_cmd(cwd, env).args(args).spawn().expect("spawn scn");
     let mut g = Guard(child);
     let start = Instant::now();
     while g.0.try_wait().expect("try_wait").is_none() {
@@ -346,6 +337,7 @@ fn check_mismatch() {
 /// A harmless local reader finds each PID location on its own. A reader of a held FIFO hangs. A
 /// matching PID file lets the test signal its own sleeper and no other.
 fn check_probes() {
+    common::check_isolation();
     check_mismatch();
     for fifo in [true, false] {
         let (_tmp, root) = short_root();
@@ -353,8 +345,7 @@ fn check_probes() {
         let (_holds, mut sleepers) = plant(&paths, fifo);
         for (i, path) in paths.iter().enumerate() {
             if fifo {
-                let reader = format!("exec cat '{}'", path.display());
-                let mut r = Guard(fixture(&root, &reader).spawn().expect("reader"));
+                let mut r = Guard(fixture(&root, r#"exec cat "$0""#).arg(path).spawn().expect("reader"));
                 std::thread::sleep(Duration::from_millis(300));
                 assert!(r.0.try_wait().expect("try_wait").is_none(), "{path:?}: read hangs");
             } else {

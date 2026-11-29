@@ -5,17 +5,22 @@
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
 
 mod common;
-use common::{Guard, SYS_PATH, run_captured, serve_mem, tool};
+use common::{Guard, SYS_PATH, run_captured, scn_cmd, serve_mem, tool};
 
 /// Run scn with only `env` set. After 15 s, kill and reap it, then fail.
 fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
-    cmd.current_dir(cwd).args(args).env_clear().envs(env.iter().copied());
+    let mut cmd = scn_cmd(cwd, env);
+    cmd.args(args);
     run_captured(&mut cmd, Duration::from_secs(15)).unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
+}
+
+#[test]
+fn fixtures_are_isolated() {
+    common::check_isolation();
 }
 
 fn names(dir: &Path) -> Vec<String> {
