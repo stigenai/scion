@@ -151,8 +151,8 @@ async fn login_with_an_explicit_relative_file_is_allowed() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(dir.path().join("c.json").is_file());
     let mut n: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .expect("read dir")
+        .map(|e| e.expect("dir entry").file_name())
         .collect();
     n.sort();
     assert_eq!(
