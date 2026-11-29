@@ -65,9 +65,34 @@ pub fn wait_within(child: &mut Child, deadline: Duration) -> Result<ExitStatus, 
     }
 }
 
-/// Run `mkfifo <path>` and wait for it, for at most 10 s. A stalled `mkfifo` is killed and reaped.
+/// The only `PATH` a fixture child gets. The caller's `PATH` never reaches it.
+pub const SYS_PATH: &str = "/usr/bin:/bin";
+
+/// A fixture command for a system tool: a cleared environment but `PATH=SYS_PATH`, the private
+/// directory `cwd`, and null streams. A caller sets its own streams and variables after this.
+pub fn tool(cwd: &Path, program: &str) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear()
+        .env("PATH", SYS_PATH)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
+/// A fixture command: `sh -c script` through `tool`.
+pub fn fixture(cwd: &Path, script: &str) -> Command {
+    let mut c = tool(cwd, "/bin/sh");
+    c.args(["-c", script]);
+    c
+}
+
+/// Run `mkfifo <path>` in the private directory of `path` and wait for it, for at most 10 s. A
+/// stalled `mkfifo` is killed and reaped.
 pub fn mkfifo(path: &Path) -> Result<(), String> {
-    let mut g = Guard(Command::new("mkfifo").arg(path).spawn().map_err(|e| e.to_string())?);
+    let dir = path.parent().ok_or("no parent directory")?;
+    let mut g = Guard(tool(dir, "mkfifo").arg(path).spawn().map_err(|e| e.to_string())?);
     let st = wait_within(&mut g.0, Duration::from_secs(10))?;
     st.success()
         .then_some(())

@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 mod common;
-use common::{Guard, run_captured, serve_mem};
+use common::{Guard, SYS_PATH, run_captured, serve_mem, tool};
 
 /// Run scn with only `env` set. After 15 s, kill and reap it, then fail.
 fn scn(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
@@ -148,7 +148,7 @@ fn clone_with_planted_settings(url: &str, root: &Path) -> (PathBuf, Vec<(String,
     let git = root.join("gitconfig");
     std::fs::write(&git, "[user]\n\tname = Git User\n\temail = git@example.com\n").expect("gitconfig");
     let env = vec![
-        ("PATH".to_string(), std::env::var("PATH").expect("PATH")),
+        ("PATH".to_string(), SYS_PATH.to_string()),
         ("SCION_NO_DAEMON".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), git.display().to_string()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -465,7 +465,12 @@ fn daemon_without_paths_blocking(url: &str) {
                     }
                     Pid::Child => {
                         // guard first: the sleeper dies even when the write fails
-                        let c = Guard(Command::new("sleep").arg("600").spawn().expect("sleep"));
+                        let c = Guard(
+                            tool(pid_path.parent().expect("private dir"), "sleep")
+                                .arg("600")
+                                .spawn()
+                                .expect("sleep"),
+                        );
                         let id = c.0.id();
                         children.push((pid_path.clone(), c));
                         std::fs::write(

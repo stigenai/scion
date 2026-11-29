@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{Guard, run_captured, run_captured_with, serve_mem, terminate, wait_within};
+use common::{Guard, fixture, run_captured, run_captured_with, serve_mem, terminate, wait_within};
 
 fn short_root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new()
@@ -144,16 +144,6 @@ impl Drop for Sweep {
             }
         }
     }
-}
-
-/// A fixture command: `sh -c script` with a cleared environment in the private directory `cwd`.
-fn fixture(cwd: &Path, script: &str) -> Command {
-    let mut c = Command::new("/bin/sh");
-    c.args(["-c", script])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(cwd);
-    c
 }
 
 /// Wait up to 3 s for the fixture to write the PID of its descendant to `cwd/pid`.
