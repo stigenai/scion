@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
@@ -105,6 +106,7 @@ async fn ignores_relative_config_as_a_default_endpoint() {
             std::fs::write(profile.join("credentials.json.endpoint"), &url).expect("preference");
         }
 
+        let before = snapshot(root);
         let mut command = scn(root, root);
         command
             .env("SCION_CREDENTIALS", "file")
@@ -125,6 +127,9 @@ async fn ignores_relative_config_as_a_default_endpoint() {
         if !selected_loopback {
             unexpected.push(case);
         }
+        let after = snapshot(root);
+        assert!(after.keys().eq(before.keys()), "{case}: profile entries changed");
+        assert!(after == before, "{case}: profile file bytes changed");
         let result = json(
             command
                 .env("XDG_CONFIG_HOME", &config)
@@ -145,6 +150,25 @@ async fn ignores_relative_config_as_a_default_endpoint() {
         unexpected.is_empty(),
         "relative config selected an endpoint: {unexpected:?}"
     );
+}
+
+/// Every entry under the root, by relative path, with file bytes (empty for a directory).
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            let rel = path.strip_prefix(root).expect("relative").to_path_buf();
+            if path.is_dir() {
+                out.insert(rel, Vec::new());
+                walk(root, &path, out);
+            } else {
+                out.insert(rel, std::fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
