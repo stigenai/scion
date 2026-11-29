@@ -130,12 +130,7 @@ fn endpoint_path(b: &Backend) -> PathBuf {
 }
 
 pub fn saved_endpoint_from_env(env: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let profile = backend(&env);
-    if credential_path(&profile).is_absolute() || env("SCION_CREDENTIALS_FILE").is_some_and(|path| !path.is_empty()) {
-        saved_endpoint(&profile)
-    } else {
-        None
-    }
+    saved_endpoint(&backend(&env).ok()?)
 }
 
 fn saved_endpoint(b: &Backend) -> Option<String> {
