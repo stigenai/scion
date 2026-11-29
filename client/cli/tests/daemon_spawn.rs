@@ -242,25 +242,36 @@ fn check_capture() {
         assert!(children().is_empty(), "the owned child set is empty");
     }
 
-    let start = Instant::now();
     let mut cmd = fixture(&root, "exec sleep 600");
-    let err = run_captured(&mut cmd, Duration::from_millis(300)).expect_err("hang is an error");
+    let start = Instant::now();
+    let res = run_captured(&mut cmd, Duration::from_millis(300));
+    let took = start.elapsed();
+    let err = res.expect_err("hang is an error");
     assert!(err.contains("hangs") && err.contains("Ok(())"), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(3), "timeout is bounded");
+    assert_in_window(took, "capture timeout");
     assert!(children().is_empty(), "no survivor");
+}
+
+/// A stalled child must give its error after the 300 ms deadline and before 3 s. A premature
+/// expiry fails the lower bound.
+fn assert_in_window(took: Duration, what: &str) {
+    assert!(took >= Duration::from_millis(300), "{what}: expired early: {took:?}");
+    assert!(took < Duration::from_secs(3), "{what}: not bounded: {took:?}");
 }
 
 /// A stalled child gives a bounded error, and its guard then reaps it.
 fn check_wait_bound() {
     let (_tmp, root) = short_root();
-    let start = Instant::now();
     {
         let mut g = Guard(fixture(&root, "exec sleep 600").spawn().expect("sleep"));
-        let e = wait_within(&mut g.0, Duration::from_millis(300)).expect_err("stalled");
+        let start = Instant::now();
+        let res = wait_within(&mut g.0, Duration::from_millis(300));
+        let took = start.elapsed();
+        let e = res.expect_err("stalled");
         assert!(e.contains("not exited"), "{e}");
+        assert_in_window(took, "wait timeout");
         assert!(g.0.try_wait().expect("try_wait").is_none(), "left to the guard");
     }
-    assert!(start.elapsed() < Duration::from_secs(3), "bounded");
     assert!(children().is_empty(), "guard reaped it");
 }
 
