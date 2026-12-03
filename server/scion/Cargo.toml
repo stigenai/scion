@@ -11,6 +11,7 @@ name = "scion"
 path = "src/main.rs"
 
 [dependencies]
+rustls.workspace = true
 scion-obs.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -31,6 +32,7 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 bytes.workspace = true
 tempfile.workspace = true
 scion-client.workspace = true

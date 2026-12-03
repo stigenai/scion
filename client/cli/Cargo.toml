@@ -11,6 +11,7 @@ name = "scn"
 path = "src/main.rs"
 
 [dependencies]
+rustls.workspace = true
 clap.workspace = true
 bytes.workspace = true
 scion-client.workspace = true
