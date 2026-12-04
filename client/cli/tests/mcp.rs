@@ -1,13 +1,15 @@
 //! `scn mcp`: the MCP server an agent talks to over stdio, against a real server.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 use scion_api::{App, ServerConfig, serve};
 use scion_store::{MemStore, MetaStore};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+mod common;
+use common::{SCN_DEADLINE, run_captured_input};
 
 async fn server(repo: &str) -> String {
     let store = Arc::new(MemStore::new());
@@ -25,24 +27,19 @@ async fn server(repo: &str) -> String {
 
 /// Sends `messages` to one `scn mcp` and returns its replies, in order.
 fn session(args: &[&str], author: &str, messages: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
-        .arg("mcp")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
+    cmd.arg("mcp")
         .args(args)
         .env_remove("SCION_ENDPOINT")
         .env_remove("SCION_TOKEN")
         .env("SCION_NO_DAEMON", "1")
-        .env("SCION_AUTHOR", author)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("run scn mcp");
-    let mut stdin = child.stdin.take().expect("stdin");
+        .env("SCION_AUTHOR", author);
+    let mut input = String::new();
     for m in messages {
-        writeln!(stdin, "{m}").expect("write");
+        input.push_str(&format!("{m}\n"));
     }
-    writeln!(stdin, "not json").expect("write");
-    drop(stdin);
-    let out = child.wait_with_output().expect("wait");
+    input.push_str("not json\n");
+    let out = run_captured_input(&mut cmd, input.as_bytes(), SCN_DEADLINE).unwrap_or_else(|e| panic!("scn mcp: {e}"));
     assert!(out.status.success(), "{out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
