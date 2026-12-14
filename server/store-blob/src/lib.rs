@@ -147,6 +147,10 @@ struct Packs {
     /// Blocks of large packs: a commit's objects, and the versions of a delta chain, are mostly
     /// close together, so one block read serves many objects.
     blocks: Cache<([u8; 32], u64), Bytes>,
+    /// Coalesces concurrent reads of the same pack block into one object-store request.
+    block_flight: scion_flight::Group<([u8; 32], u64), Result<Option<Bytes>>>,
+    /// Coalesces concurrent reads of the same pack trailer into one object-store request.
+    trailer_flight: scion_flight::Group<[u8; 32], Result<()>>,
 }
 
 /// A delta base in the cache: by id, or by where it is in a pack.
@@ -396,6 +400,8 @@ impl ObjectBlobStore {
                 .max_capacity(BLOCK_CACHE)
                 .weigher(|_, b: &Bytes| u32::try_from(b.len()).unwrap_or(u32::MAX))
                 .build(),
+            block_flight: scion_flight::Group::new(),
+            trailer_flight: scion_flight::Group::new(),
         });
         self
     }
@@ -572,31 +578,41 @@ impl ObjectBlobStore {
 
     /// Reads a pack's trailer into the location cache, keeping the whole pack when it is small.
     async fn learn(&self, p: &Packs, name: &[u8; 32]) -> Result<()> {
-        let path = self.pack_path(name);
-        let suffix = |n: u64| object_store::GetOptions {
-            range: Some(object_store::GetRange::Suffix(n)),
-            ..Default::default()
-        };
-        let res = match self.store.get_opts(&path, suffix(PACK_TAIL_READ)).await {
-            Ok(r) => r,
-            Err(object_store::Error::NotFound { .. }) => return Ok(()),
-            Err(e) => return Err(backend("get pack trailer", e)),
-        };
-        let (total, whole) = (res.meta.size, res.range.start == 0);
-        let mut tail = res.bytes().await.map_err(|e| backend("read pack trailer", e))?;
-        let bad = || Error::Backend(format!("pack {} has a damaged trailer", pack::pack_key(name)));
-        let need = pack::trailer_len(&tail).ok_or_else(bad)?;
-        if need > tail.len() {
-            let res = self
-                .store
-                .get_opts(&path, suffix(need as u64))
-                .await
-                .map_err(|e| backend("get pack trailer", e))?;
-            tail = res.bytes().await.map_err(|e| backend("read pack trailer", e))?;
+        if p.learned.contains_key(name) {
+            return Ok(());
         }
-        let entries = pack::parse_tail(&tail, total).ok_or_else(bad)?;
-        self.remember_pack(p, name, &entries, whole.then_some(tail));
-        Ok(())
+        p.trailer_flight
+            .run(*name, || async move {
+                if p.learned.contains_key(name) {
+                    return Ok(());
+                }
+                let path = self.pack_path(name);
+                let suffix = |n: u64| object_store::GetOptions {
+                    range: Some(object_store::GetRange::Suffix(n)),
+                    ..Default::default()
+                };
+                let res = match self.store.get_opts(&path, suffix(PACK_TAIL_READ)).await {
+                    Ok(r) => r,
+                    Err(object_store::Error::NotFound { .. }) => return Ok(()),
+                    Err(e) => return Err(backend("get pack trailer", e)),
+                };
+                let (total, whole) = (res.meta.size, res.range.start == 0);
+                let mut tail = res.bytes().await.map_err(|e| backend("read pack trailer", e))?;
+                let bad = || Error::Backend(format!("pack {} has a damaged trailer", pack::pack_key(name)));
+                let need = pack::trailer_len(&tail).ok_or_else(bad)?;
+                if need > tail.len() {
+                    let res = self
+                        .store
+                        .get_opts(&path, suffix(need as u64))
+                        .await
+                        .map_err(|e| backend("get pack trailer", e))?;
+                    tail = res.bytes().await.map_err(|e| backend("read pack trailer", e))?;
+                }
+                let entries = pack::parse_tail(&tail, total).ok_or_else(bad)?;
+                self.remember_pack(p, name, &entries, whole.then_some(tail));
+                Ok(())
+            })
+            .await
     }
 
     fn remember_pack(&self, p: &Packs, name: &[u8; 32], entries: &[PackedObject], whole: Option<Bytes>) {
@@ -744,6 +760,39 @@ impl ObjectBlobStore {
         })
     }
 
+    /// One [`PACK_BLOCK`]-sized slice of a pack, through the block cache and single-flight group.
+    async fn pack_block(&self, p: &Packs, name: &[u8; 32], block: u64) -> Result<Option<Bytes>> {
+        let key = (*name, block);
+        if let Some(x) = p.blocks.get(&key) {
+            return Ok(Some(x));
+        }
+        let path = self.pack_path(name);
+        p.block_flight
+            .run(key, || {
+                let path = path.clone();
+                async move {
+                    if let Some(x) = p.blocks.get(&key) {
+                        return Ok(Some(x));
+                    }
+                    // The last block may be short: a bounded range past the end returns the rest
+                    let opts = object_store::GetOptions {
+                        range: Some(object_store::GetRange::Bounded(
+                            block * PACK_BLOCK..(block + 1) * PACK_BLOCK,
+                        )),
+                        ..Default::default()
+                    };
+                    let x = match self.store.get_opts(&path, opts).await {
+                        Ok(r) => r.bytes().await.map_err(|e| backend("read pack block", e))?,
+                        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                        Err(e) => return Err(backend("get packed object", e)),
+                    };
+                    p.blocks.insert(key, x.clone());
+                    Ok(Some(x))
+                }
+            })
+            .await
+    }
+
     /// Bytes `start..end` of a pack, through the block cache. None when the pack is gone.
     async fn pack_range(&self, name: &[u8; 32], start: u64, end: u64) -> Result<Option<Bytes>> {
         let path = self.pack_path(name);
@@ -764,21 +813,8 @@ impl ObjectBlobStore {
         }
         let mut out = bytes::BytesMut::with_capacity((end - start) as usize);
         for b in first..=last {
-            let block = match p.blocks.get(&(*name, b)) {
-                Some(x) => x,
-                None => {
-                    // The last block may be short: a bounded range past the end returns the rest
-                    let opts = object_store::GetOptions {
-                        range: Some(object_store::GetRange::Bounded(b * PACK_BLOCK..(b + 1) * PACK_BLOCK)),
-                        ..Default::default()
-                    };
-                    let x = match self.store.get_opts(&path, opts).await {
-                        Ok(r) => r.bytes().await.map_err(|e| backend("read pack block", e))?,
-                        Err(e) => return direct(e),
-                    };
-                    p.blocks.insert((*name, b), x.clone());
-                    x
-                }
+            let Some(block) = self.pack_block(p, name, b).await? else {
+                return Ok(None);
             };
             let lo = start.max(b * PACK_BLOCK) - b * PACK_BLOCK;
             let hi = end.min((b + 1) * PACK_BLOCK) - b * PACK_BLOCK;
@@ -2035,6 +2071,8 @@ mod tests {
     struct CountingObjects {
         inner: Arc<dyn ObjectStore>,
         trailers: Arc<std::sync::atomic::AtomicUsize>,
+        blocks: Arc<std::sync::atomic::AtomicUsize>,
+        delay: std::time::Duration,
     }
 
     impl std::fmt::Display for CountingObjects {
@@ -2065,8 +2103,17 @@ mod tests {
             location: &Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
-            if matches!(options.range, Some(object_store::GetRange::Suffix(_))) {
-                self.trailers.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            match options.range {
+                Some(object_store::GetRange::Suffix(_)) => {
+                    self.trailers.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(object_store::GetRange::Bounded(_)) => {
+                    self.blocks.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
             }
             self.inner.get_opts(location, options).await
         }
@@ -2123,6 +2170,8 @@ mod tests {
         fresh.store = Arc::new(CountingObjects {
             inner: fresh.store.clone(),
             trailers: trailers.clone(),
+            blocks: Default::default(),
+            delay: std::time::Duration::ZERO,
         });
         let ids: Vec<ObjectId> = all.iter().map(|(id, _)| *id).collect();
         fresh.prefetch(&ids).await.expect("prefetch");
@@ -2140,6 +2189,65 @@ mod tests {
         assert!(
             lookups <= 4 && trailers <= 4,
             "{lookups} lookups, {trailers} trailer reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_in_same_pack_block_fetch_block_and_trailer_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (s, index) = packed(dir.path());
+        // Total pack size > PACK_TAIL_READ (64 KiB) so it is NOT held whole in `bytes`,
+        // while all 20 objects live in block 0 (0..1 MiB).
+        let objects: Vec<(ObjectId, Bytes)> = (0..20usize)
+            .map(|i| {
+                let d = noise(5_000 + i * 17);
+                (ObjectId::of_blob(&d), d)
+            })
+            .collect();
+        s.put_many(&objects).await.expect("pack");
+
+        let trailers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fresh = ObjectBlobStore::local(dir.path()).expect("open").with_packs(index);
+        fresh.store = Arc::new(CountingObjects {
+            inner: fresh.store.clone(),
+            trailers: trailers.clone(),
+            blocks: blocks.clone(),
+            delay: std::time::Duration::from_millis(20),
+        });
+        let ids: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+        let fresh = Arc::new(fresh);
+
+        // Concurrent prefetches of disjoint object subsets in the same pack coalesce into
+        // a single trailer read (matching parallel GetObjects batches during clone).
+        let prefetches = ids.chunks(2).map(|batch| {
+            let f = fresh.clone();
+            let batch = batch.to_vec();
+            async move { f.prefetch(&batch).await }
+        });
+        for r in futures::future::join_all(prefetches).await {
+            r.expect("prefetch");
+        }
+        assert_eq!(
+            trailers.load(Ordering::SeqCst),
+            1,
+            "concurrent prefetches must read the pack trailer once"
+        );
+
+        // Concurrent reads of 20 distinct objects in block 0 coalesce into a single block read.
+        let reads = ids.iter().map(|id| {
+            let f = fresh.clone();
+            let id = *id;
+            async move { f.get(&id).await }
+        });
+        let got = futures::future::join_all(reads).await;
+        for ((_, expected), res) in objects.iter().zip(got) {
+            assert_eq!(res.expect("get").as_ref(), Some(expected));
+        }
+        assert_eq!(
+            blocks.load(Ordering::SeqCst),
+            1,
+            "concurrent reads in block 0 must read the pack block once"
         );
     }
 
