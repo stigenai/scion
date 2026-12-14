@@ -3278,6 +3278,7 @@ dependencies = [
  "moka",
  "object_store",
  "reqwest",
+ "scion-flight",
  "scion-object",
  "scion-store",
  "tempfile",
