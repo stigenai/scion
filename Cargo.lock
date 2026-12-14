@@ -2935,6 +2935,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "bytes",
+ "futures",
  "h2",
  "hex",
  "hmac 0.12.1",

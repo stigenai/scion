@@ -233,3 +233,93 @@ async fn repo_write_rate_limit() {
     let _ = tx.send(());
     server.await.expect("join").expect("serve");
 }
+
+#[tokio::test]
+async fn get_objects_streams_past_server_request_deadline() {
+    use std::time::Duration;
+
+    struct SlowBlobs {
+        inner: Arc<MemStore>,
+        delay: Duration,
+    }
+
+    #[tonic::async_trait]
+    impl BlobStore for SlowBlobs {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get(id).await
+        }
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    let store = Arc::new(MemStore::new());
+    store.create_repo("mono").await.expect("repo");
+    let payloads: Vec<Bytes> = (0..4u8).map(|i| Bytes::from(vec![i + 1; 64])).collect();
+    let mut wants = Vec::new();
+    for data in &payloads {
+        let id = ObjectId::of_blob(data);
+        store.put(id, data.clone()).await.expect("put");
+        store
+            .index_objects(
+                "mono",
+                &[IndexedObject {
+                    id,
+                    size: data.len() as u64,
+                }],
+            )
+            .await
+            .expect("index");
+        wants.push(ObjectWant {
+            id: Bytes::copy_from_slice(&id.to_bytes()),
+            offset: 0,
+        });
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = oneshot::channel::<()>();
+    let cfg = ServerConfig {
+        max_request_timeout: Some(Duration::from_millis(120)),
+        ..ServerConfig::default()
+    };
+    let app = App {
+        config: Arc::new(cfg),
+        meta: store.clone(),
+        blobs: Arc::new(SlowBlobs {
+            inner: store,
+            delay: Duration::from_millis(250),
+        }),
+    };
+    let server = tokio::spawn(serve(listener, app, async {
+        let _ = rx.await;
+    }));
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("url")
+        .connect()
+        .await
+        .expect("connect");
+    let mut objects = ObjectServiceClient::new(channel);
+    let mut stream = objects
+        .get_objects(GetObjectsRequest {
+            repo: "mono".into(),
+            wants,
+            accept_encodings: vec![],
+        })
+        .await
+        .expect("GetObjects must return headers before DeadlineLayer expires")
+        .into_inner();
+    let mut got = Vec::new();
+    while let Some(part) = stream.message().await.expect("chunk") {
+        got.push(part.data);
+    }
+    assert_eq!(got, payloads);
+
+    let _ = tx.send(());
+    server.await.expect("join").expect("serve");
+}
