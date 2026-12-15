@@ -55,12 +55,25 @@ impl ChangesetWriter {
     /// do not depend on the batch size, except one record read for each parent that is not in
     /// the batch. The result has one [`Built`] for each changeset, with the trees it made.
     pub async fn create_many(&self, repo: &str, files: &[(ObjectId, Bytes)], css: &[Changeset]) -> Result<Vec<Built>> {
+        self.create_many_with_trees(repo, files, css, Arc::new(HashMap::new()))
+            .await
+    }
+
+    /// Like [`ChangesetWriter::create_many`], with pre-loaded trees (e.g. from earlier windows
+    /// of the same push) checked before reading from the blob store.
+    pub async fn create_many_with_trees(
+        &self,
+        repo: &str,
+        files: &[(ObjectId, Bytes)],
+        css: &[Changeset],
+        known_trees: Arc<HashMap<ObjectId, Bytes>>,
+    ) -> Result<Vec<Built>> {
         if !self.meta.repo_exists(repo).await? {
             return Err(LandError::RepoNotFound(repo.to_owned()));
         }
         self.check_blobs(repo, files, css).await?;
         let meta = self.meta.as_ref();
-        let mut pending = Pending::new(self.blobs.clone());
+        let mut pending = Pending::with_known(self.blobs.clone(), known_trees);
         let mut built = Vec::with_capacity(css.len());
         for cs in css {
             let mut base = None;

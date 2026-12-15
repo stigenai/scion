@@ -2,6 +2,7 @@
 //! and ref updates through the same services as `scn`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use scion_auth::Principal;
@@ -67,14 +68,17 @@ pub trait PushBackend: Send + Sync {
     /// Creates a commit the gateway has built (it may carry `git.sha1` and `git.commit`).
     async fn create(&self, p: &Principal, repo: &str, cs: &Changeset) -> std::result::Result<ChangesetRecord, String>;
     /// Stores `files` and creates the commits `css` (parents first) in one batch. A parent can be
-    /// an earlier commit of the batch. The paths of each commit are checked as for `create`, and
-    /// the rate limiter admits the batch one time. The result has one entry for each commit.
+    /// an earlier commit of the batch. `known_trees` holds Scion trees carried from earlier
+    /// windows of the push so tree building need not re-read them from object storage. The paths
+    /// of each commit are checked as for `create`, and the rate limiter admits the batch one time.
+    /// The result has one entry for each commit.
     async fn create_many(
         &self,
         p: &Principal,
         repo: &str,
         files: Vec<(ObjectId, Bytes)>,
         css: &[Changeset],
+        known_trees: Arc<HashMap<ObjectId, Bytes>>,
     ) -> std::result::Result<Vec<Created>, String>;
     /// Updates one ref; the error is the reason git prints after `ng`.
     /// The request credential is retained only for a leader to reauthenticate a forwarded land.
@@ -294,6 +298,17 @@ const WINDOW_COMMITS: usize = 500;
 /// A window also closes when the new files it gathered reach this many bytes.
 const WINDOW_BYTES: usize = 64 << 20;
 
+/// Upper bound on encoded Scion trees retained across push windows. Trees beyond this cap fall
+/// back to the blob store.
+const MAX_LIVE_TREE_BYTES: usize = 128 << 20;
+
+/// Git metadata of a commit queued in a push window.
+struct PushedCommit {
+    sha: [u8; 20],
+    tree: [u8; 20],
+    first_parent: Option<[u8; 20]>,
+}
+
 /// The commits that one `create_many` call writes.
 #[derive(Default)]
 struct Window {
@@ -302,12 +317,147 @@ struct Window {
     bytes: usize,
     /// The changesets, parents first.
     css: Vec<Changeset>,
-    /// For each changeset: its git commit SHA and the git tree SHA that was pushed.
-    pushed: Vec<([u8; 20], [u8; 20])>,
+    /// For each changeset: its git commit SHA, pushed git tree SHA, and first parent git SHA.
+    pushed: Vec<PushedCommit>,
     /// The Scion id of each changeset (it has no record yet) → its first parent.
     ids: HashMap<ObjectId, Option<ObjectId>>,
     /// (file, git SHA) of the files in `files`.
     blob_shas: Vec<(ObjectId, [u8; 20])>,
+}
+
+/// Live Scion trees carried across windows of one `convert` call so `create_many` does not
+/// re-read trees that earlier windows built.
+///
+/// After each window, only trees reachable from commits that still have unconverted first-parent
+/// children are retained, keeping memory proportional to active working trees rather than history.
+struct LiveTrees {
+    /// Tree id → encoded Scion tree bytes, shared read-only with `create_many`.
+    bytes: Arc<HashMap<ObjectId, Bytes>>,
+    /// Tree id → child directory ids for reachability sweeps.
+    children: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Encoded bytes currently retained in `bytes`.
+    total_bytes: usize,
+    /// Hard cap on `total_bytes`.
+    max_bytes: usize,
+    /// Remaining unconverted commits in this `convert` call that name each git commit as first parent.
+    fp_uses: HashMap<[u8; 20], usize>,
+    /// Converted git commit SHA → Scion root tree id while `fp_uses > 0`.
+    active_roots: HashMap<[u8; 20], ObjectId>,
+}
+
+impl LiveTrees {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Arc::new(HashMap::new()),
+            children: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            fp_uses: HashMap::new(),
+            active_roots: HashMap::new(),
+        }
+    }
+
+    fn reset(&mut self, fp_uses: HashMap<[u8; 20], usize>, max_bytes: usize) {
+        self.clear();
+        self.fp_uses = fp_uses;
+        self.max_bytes = max_bytes;
+    }
+
+    fn clear(&mut self) {
+        Arc::make_mut(&mut self.bytes).clear();
+        self.children.clear();
+        self.total_bytes = 0;
+        self.fp_uses.clear();
+        self.active_roots.clear();
+    }
+
+    fn get(&self, id: &ObjectId) -> Option<Bytes> {
+        self.bytes.get(id).cloned()
+    }
+
+    fn insert(&mut self, id: ObjectId, raw: Bytes, tree: &Tree) {
+        let map = Arc::make_mut(&mut self.bytes);
+        if map.contains_key(&id) || self.total_bytes.saturating_add(raw.len()) > self.max_bytes {
+            return;
+        }
+        self.total_bytes += raw.len();
+        map.insert(id, raw);
+        let kids = tree
+            .entries()
+            .iter()
+            .filter(|e| e.mode == EntryMode::Tree)
+            .map(|e| e.id)
+            .collect();
+        self.children.insert(id, kids);
+    }
+
+    fn snapshot(&self) -> Arc<HashMap<ObjectId, Bytes>> {
+        Arc::clone(&self.bytes)
+    }
+
+    /// Updates active first-parent roots for a completed window and sweeps trees no longer
+    /// reachable from any active root.
+    fn absorb(&mut self, pushed: &[PushedCommit], created: &[Created], new: &HashMap<ObjectId, Tree>) {
+        for (p, c) in pushed.iter().zip(created) {
+            if let Some(fp) = &p.first_parent
+                && let Some(left) = self.fp_uses.get_mut(fp)
+            {
+                *left -= 1;
+                if *left == 0 {
+                    self.fp_uses.remove(fp);
+                    self.active_roots.remove(fp);
+                }
+            }
+            if self.fp_uses.contains_key(&p.sha) {
+                self.active_roots.insert(p.sha, c.record.root_tree);
+            }
+        }
+        let map = Arc::make_mut(&mut self.bytes);
+        if self.active_roots.is_empty() {
+            map.clear();
+            self.children.clear();
+            self.total_bytes = 0;
+            return;
+        }
+        let mut keep = HashSet::new();
+        let mut stack: Vec<ObjectId> = self.active_roots.values().copied().collect();
+        while let Some(id) = stack.pop() {
+            if !keep.insert(id) {
+                continue;
+            }
+            if let Some(tree) = new.get(&id) {
+                for e in tree.entries() {
+                    if e.mode == EntryMode::Tree {
+                        stack.push(e.id);
+                    }
+                }
+            } else if let Some(kids) = self.children.get(&id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        map.retain(|id, _| keep.contains(id));
+        self.children.retain(|id, _| keep.contains(id));
+        self.total_bytes = map.values().map(Bytes::len).sum();
+        for (id, raw) in created.iter().flat_map(|c| &c.trees) {
+            if !keep.contains(id) || map.contains_key(id) {
+                continue;
+            }
+            if self.total_bytes.saturating_add(raw.len()) > self.max_bytes {
+                continue;
+            }
+            self.total_bytes += raw.len();
+            map.insert(*id, raw.clone());
+            if let Some(tree) = new.get(id) {
+                let kids = tree
+                    .entries()
+                    .iter()
+                    .filter(|e| e.mode == EntryMode::Tree)
+                    .map(|e| e.id)
+                    .collect();
+                self.children.insert(*id, kids);
+            }
+        }
+    }
 }
 
 /// Turns the pushed commits into Scion commits, parents first.
@@ -325,6 +475,10 @@ pub struct Converter<'a> {
     pub(crate) max_commits: usize,
     /// A window closes when its new files reach this many bytes.
     pub(crate) max_bytes: usize,
+    /// Hard cap on live Scion tree bytes carried across windows.
+    pub(crate) max_live_tree_bytes: usize,
+    /// Live Scion trees retained across windows of the active `convert` call.
+    live: LiveTrees,
     stored: HashSet<ObjectId>,
     /// File id → git SHA, for the files this push knows.
     blob_shas: HashMap<ObjectId, [u8; 20]>,
@@ -348,6 +502,8 @@ impl<'a> Converter<'a> {
             win: Window::default(),
             max_commits: WINDOW_COMMITS,
             max_bytes: WINDOW_BYTES,
+            max_live_tree_bytes: MAX_LIVE_TREE_BYTES,
+            live: LiveTrees::new(MAX_LIVE_TREE_BYTES),
             stored: HashSet::new(),
             blob_shas: HashMap::new(),
             tree_shas: HashMap::new(),
@@ -476,8 +632,22 @@ impl<'a> Converter<'a> {
     /// Makes the Scion commits for `tip` and returns its Scion commit. The commits are written
     /// in windows, one `create_many` call for each.
     pub async fn convert(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
+        let res = self.convert_inner(p, backend, tip).await;
+        self.live.clear();
+        res
+    }
+
+    async fn convert_inner(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
         // `order` also resolves `tip`: it gives no commits when the repository has it
-        for sha in scion_store::timed("order", self.order(tip)).await? {
+        let ordered = scion_store::timed("order", self.order(tip)).await?;
+        let mut fp_uses: HashMap<[u8; 20], usize> = HashMap::new();
+        for sha in &ordered {
+            if let Some(fp) = self.git_commit(sha)?.parents.first() {
+                *fp_uses.entry(*fp).or_default() += 1;
+            }
+        }
+        self.live.reset(fp_uses, self.max_live_tree_bytes);
+        for sha in ordered {
             self.add_commit(sha).await?;
             if self.win.css.len() >= self.max_commits || self.win.bytes >= self.max_bytes {
                 self.close_window(p, backend).await?;
@@ -522,7 +692,11 @@ impl<'a> Converter<'a> {
         self.commits.insert(sha, id);
         self.trees.insert(sha, c.tree);
         self.win.ids.insert(id, cs.parents.first().copied());
-        self.win.pushed.push((sha, c.tree));
+        self.win.pushed.push(PushedCommit {
+            sha,
+            tree: c.tree,
+            first_parent: c.parents.first().copied(),
+        });
         self.win.css.push(cs);
         Ok(())
     }
@@ -534,9 +708,12 @@ impl<'a> Converter<'a> {
         if win.css.is_empty() {
             return Ok(());
         }
-        let created = scion_store::timed("create_many", backend.create_many(p, self.repo, win.files, &win.css))
-            .await
-            .map_err(Error::Unservable)?;
+        let created = scion_store::timed(
+            "create_many",
+            backend.create_many(p, self.repo, win.files, &win.css, self.live.snapshot()),
+        )
+        .await
+        .map_err(Error::Unservable)?;
         if created.len() != win.css.len() || created.iter().zip(&win.css).any(|(c, cs)| c.record.id != cs.id()) {
             return Err(Error::Internal("create_many made other commits than asked".into()));
         }
@@ -544,15 +721,17 @@ impl<'a> Converter<'a> {
         let roots: Vec<ObjectId> = created.iter().map(|c| c.record.root_tree).collect();
         scion_store::timed("tree_shas", self.tree_shas_of(&new, &roots)).await?;
         // The SHA git sees must be the SHA of what Scion stores
-        for ((sha, pushed), c) in win.pushed.iter().zip(&created) {
-            if self.tree_shas.get(&c.record.root_tree) != Some(pushed) {
+        for (pushed, c) in win.pushed.iter().zip(&created) {
+            if self.tree_shas.get(&c.record.root_tree) != Some(&pushed.tree) {
                 return Err(Error::Unsupported(format!(
                     "commit {}: its tree cannot be stored exactly (an unusual entry order or mode)",
-                    hex::encode(sha)
+                    hex::encode(pushed.sha)
                 )));
             }
         }
-        scion_store::timed("write_maps", self.write_maps(&win.blob_shas, new.keys())).await
+        scion_store::timed("write_maps", self.write_maps(&win.blob_shas, new.keys())).await?;
+        self.live.absorb(&win.pushed, &created, &new);
+        Ok(())
     }
 
     /// Writes the git SHA maps (both ways) of the new files and trees, one call for each map.
@@ -654,13 +833,18 @@ impl<'a> Converter<'a> {
             .ok_or_else(|| Error::Internal(format!("commit {id} has no record")))
     }
 
-    async fn load(&self, id: ObjectId) -> Result<Tree> {
+    async fn load(&mut self, id: ObjectId) -> Result<Tree> {
+        if let Some(bytes) = self.live.get(&id) {
+            return Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")));
+        }
         let bytes = self
             .blobs
             .get(&id)
             .await?
             .ok_or_else(|| Error::Internal(format!("tree {id} is missing")))?;
-        Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))
+        let tree = Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))?;
+        self.live.insert(id, bytes, &tree);
+        Ok(tree)
     }
 
     /// A git tree's entries: from the pack, or rebuilt from a Scion directory with that SHA.
@@ -1249,8 +1433,13 @@ mod tests {
             repo: &str,
             files: Vec<(ObjectId, Bytes)>,
             css: &[Changeset],
+            known_trees: Arc<HashMap<ObjectId, Bytes>>,
         ) -> std::result::Result<Vec<Created>, String> {
-            let built = self.0.create_many(repo, &files, css).await.map_err(|e| e.to_string())?;
+            let built = self
+                .0
+                .create_many_with_trees(repo, &files, css, known_trees)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(built
                 .into_iter()
                 .map(|b| Created {
@@ -1756,5 +1945,170 @@ mod tests {
             matches!(&e, Error::Unsupported(m) if m.contains("cannot be stored exactly")),
             "{e}"
         );
+    }
+
+    /// A bulk push spanning many windows with branches, merges, empty commits, reverts and
+    /// long-untouched directories builds every tree from its in-memory frontier without reading
+    /// back previously written trees from the blob store.
+    #[tokio::test]
+    async fn bulk_push_across_windows_makes_zero_blob_gets() {
+        let mut h = History::default();
+        let mut main = BTreeMap::from([
+            ("keep/inner/k.txt".to_string(), b"keep\n".to_vec()),
+            ("old/deep/nested/file.txt".to_string(), b"initial\n".to_vec()),
+            ("a/b/c/f.txt".to_string(), b"v0\n".to_vec()),
+            ("d/e/g.txt".to_string(), b"g0\n".to_vec()),
+        ]);
+        let mut tip = h.snapshot(&main, &[], 0);
+        let mut side_base = tip;
+        for i in 1..=25 {
+            main.insert("a/b/c/f.txt".into(), format!("v{i}\n").into_bytes());
+            if i % 3 == 0 {
+                main.insert("d/e/g.txt".into(), format!("g{i}\n").into_bytes());
+            }
+            // Every 7th commit is an empty (no-op tree) commit
+            if i % 7 == 0 {
+                tip = h.snapshot(&main, &[tip], i);
+                continue;
+            }
+            // Revert a/b/c/f.txt to an earlier content once
+            if i == 15 {
+                main.insert("a/b/c/f.txt".into(), b"v0\n".to_vec());
+            }
+            tip = h.snapshot(&main, &[tip], i);
+            if i == 5 {
+                side_base = tip;
+            }
+        }
+        // A side branch starting from commit 5 (several windows earlier), merged into main
+        let mut side = BTreeMap::from([
+            ("keep/inner/k.txt".to_string(), b"keep\n".to_vec()),
+            ("old/deep/nested/file.txt".to_string(), b"initial\n".to_vec()),
+            ("a/b/c/f.txt".to_string(), b"v5\n".to_vec()),
+            ("d/e/g.txt".to_string(), b"g3\n".to_vec()),
+        ]);
+        let mut side_tip = side_base;
+        for j in 0..10 {
+            side.insert("side/work/s.txt".into(), format!("side {j}\n").into_bytes());
+            side_tip = h.snapshot(&side, &[side_tip], 30 + j);
+        }
+        main.insert("side/work/s.txt".into(), b"side 9\n".to_vec());
+        tip = h.snapshot(&main, &[tip, side_tip], 50);
+        // More commits, then finally touch the directory untouched since commit 0
+        for k in 1..=20 {
+            main.insert("a/b/c/f.txt".into(), format!("post-{k}\n").into_bytes());
+            if k == 18 {
+                main.insert("old/deep/nested/file.txt".into(), b"touched late\n".to_vec());
+            }
+            tip = h.snapshot(&main, &[tip], 50 + k);
+        }
+
+        let pack = h.pack_from(0);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let counting = Arc::new(Counting::new(mem.clone()));
+        let counted_blobs: Arc<dyn BlobStore> = Arc::new(scion_store::CountedBlobs(counting.clone()));
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), counted_blobs.clone()));
+        let stats = Arc::new(scion_store::PushStats::default());
+        let id = scion_store::push_scope(stats.clone(), async {
+            let mut conv = Converter::new(mem.as_ref(), counted_blobs.as_ref(), "r", &pack);
+            conv.max_commits = 8;
+            conv.convert(&Principal::anonymous(), &backend, tip).await
+        })
+        .await
+        .expect("convert");
+
+        let [blob_gets, _, _] = stats.counts();
+        assert_eq!(
+            blob_gets, 0,
+            "bulk push to empty repo should make 0 blob_get calls across windows, got {blob_gets}"
+        );
+        assert_eq!(counting.reads()[2], 0, "underlying BlobStore::get count");
+        let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), tip).await;
+        assert_eq!(wants, vec![id]);
+        assert_same_objects(&h, &cloned);
+    }
+
+    /// An incremental bulk push across many windows reads each pre-existing touched directory at
+    /// most once from the blob store, never re-reading trees created in earlier windows.
+    #[tokio::test]
+    async fn incremental_bulk_push_reads_each_preexisting_touched_tree_once() {
+        let mut h = History::default();
+        let mut files = BTreeMap::from([
+            ("keep/inner/k.txt".to_string(), b"keep\n".to_vec()),
+            ("a/b/f.txt".to_string(), b"init\n".to_vec()),
+            ("c/d/g.txt".to_string(), b"init\n".to_vec()),
+        ]);
+        let mut tip = h.snapshot(&files, &[], 0);
+        for i in 1..=5 {
+            files.insert("a/b/f.txt".into(), format!("base {i}\n").into_bytes());
+            tip = h.snapshot(&files, &[tip], i);
+        }
+        let first_pack = h.pack_from(0);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let setup_backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), mem.clone()));
+        let mut conv = Converter::new(mem.as_ref(), mem.as_ref(), "r", &first_pack);
+        conv.convert(&Principal::anonymous(), &setup_backend, tip)
+            .await
+            .expect("initial push");
+
+        // Second push: 40 commits across 5 windows, touching a/b in every window and c/d in window 4.
+        let start = h.objects.len();
+        for i in 1..=40 {
+            files.insert("a/b/f.txt".into(), format!("inc {i}\n").into_bytes());
+            if i == 28 {
+                files.insert("c/d/g.txt".into(), b"inc g\n".to_vec());
+            }
+            tip = h.snapshot(&files, &[tip], 100 + i);
+        }
+        let second_pack = h.pack_from(start);
+        let counting = Arc::new(Counting::new(mem.clone()));
+        let counted_blobs: Arc<dyn BlobStore> = Arc::new(scion_store::CountedBlobs(counting.clone()));
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), counted_blobs.clone()));
+        let stats = Arc::new(scion_store::PushStats::default());
+        let id = scion_store::push_scope(stats.clone(), async {
+            let mut conv = Converter::new(mem.as_ref(), counted_blobs.as_ref(), "r", &second_pack);
+            conv.max_commits = 8;
+            conv.convert(&Principal::anonymous(), &backend, tip).await
+        })
+        .await
+        .expect("incremental convert");
+
+        // Pre-existing trees touched: root, a, a/b, c, c/d (5 trees total).
+        let [blob_gets, _, _] = stats.counts();
+        assert!(
+            blob_gets <= 5,
+            "incremental push across 5 windows should read at most the 5 pre-existing touched trees, got {blob_gets}"
+        );
+        let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), tip).await;
+        assert_eq!(wants, vec![id]);
+        assert_same_objects(&h, &cloned);
+    }
+
+    /// When the live-tree byte cap is zero, `convert` falls back to the blob store and still
+    /// produces the exact same repository state, leaving no retained trees afterwards.
+    #[tokio::test]
+    async fn live_trees_cap_falls_back_to_blob_store() {
+        let (pack, commits) = chain(30);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let counting = Arc::new(Counting::new(mem.clone()));
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), counting.clone()));
+        let mut conv = Converter::new(mem.as_ref(), counting.as_ref(), "r", &pack);
+        conv.max_commits = 6;
+        conv.max_live_tree_bytes = 0;
+        let tip = conv
+            .convert(&Principal::anonymous(), &backend, commits[29])
+            .await
+            .expect("convert");
+        assert!(conv.live.bytes.is_empty(), "live trees cleared after convert");
+        assert!(
+            counting.reads()[2] > 0,
+            "zero byte cap must exercise the blob store fallback"
+        );
+        let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), commits[29]).await;
+        assert_eq!(wants, vec![tip]);
+        assert_eq!(cloned.len(), pack.len());
     }
 }

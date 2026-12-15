@@ -20,6 +20,8 @@ pub(crate) struct Pending {
     blobs: Arc<dyn BlobStore>,
     /// 批内新产生、尚未写入的对象。
     created: Mutex<HashMap<ObjectId, Bytes>>,
+    /// Pre-loaded trees carried from earlier windows of the same bulk push (read-only).
+    known: Arc<HashMap<ObjectId, Bytes>>,
     /// 从存储读到的对象。
     fetched: Mutex<HashMap<ObjectId, Bytes>>,
     /// 批内新产生、尚未写入的提交记录。
@@ -30,9 +32,14 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub(crate) fn new(blobs: Arc<dyn BlobStore>) -> Self {
+        Self::with_known(blobs, Arc::new(HashMap::new()))
+    }
+
+    pub(crate) fn with_known(blobs: Arc<dyn BlobStore>, known: Arc<HashMap<ObjectId, Bytes>>) -> Self {
         Self {
             blobs,
             created: Mutex::new(HashMap::new()),
+            known,
             fetched: Mutex::new(HashMap::new()),
             records: HashMap::new(),
             stored: Mutex::new(HashMap::new()),
@@ -104,6 +111,9 @@ impl Pending {
     fn cached(&self, id: &ObjectId) -> Option<Bytes> {
         if let Some(d) = self.created.lock().ok().and_then(|c| c.get(id).cloned()) {
             return Some(d);
+        }
+        if let Some(d) = self.known.get(id).filter(|d| id.verify(d)) {
+            return Some(d.clone());
         }
         self.fetched.lock().ok().and_then(|f| f.get(id).cloned())
     }
@@ -218,5 +228,25 @@ mod tests {
         p.add_record(rec.clone());
         assert!(p.is_pending(&id));
         assert_eq!(p.record(store.as_ref(), "r", id).await, Ok(rec));
+    }
+
+    #[tokio::test]
+    async fn known_objects_served_without_store_read_and_corrupt_entries_ignored() {
+        let store = Arc::new(MemStore::new());
+        let good = Bytes::from_static(b"good");
+        let good_id = ObjectId::of_blob(&good);
+        let fallback = Bytes::from_static(b"from-store");
+        let fallback_id = ObjectId::of_blob(&fallback);
+        store.put(fallback_id, fallback.clone()).await.expect("put");
+
+        let mut known = HashMap::new();
+        // Only in `known` (never written to `store`): proves `known` avoids reading `store`.
+        known.insert(good_id, good.clone());
+        // Corrupt bytes for `fallback_id`: must be ignored so `store` supplies the real bytes.
+        known.insert(fallback_id, Bytes::from_static(b"tampered"));
+
+        let p = Pending::with_known(store.clone(), Arc::new(known));
+        assert_eq!(p.get(&good_id).await, Ok(Some(good)));
+        assert_eq!(p.get(&fallback_id).await, Ok(Some(fallback)));
     }
 }

@@ -1,6 +1,6 @@
 //! WriteService：上传文件内容、创建提交。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -187,6 +187,7 @@ impl WriteSvc {
     /// Stores `files` and creates the commits `css` (parents first) that the git gateway built
     /// for `p`, in one batch. The paths of each commit are checked as for [`WriteSvc::create_as`].
     /// The rate limiter admits the batch one time, and the writer checks the repo one time.
+    #[cfg(test)]
     pub(crate) async fn create_many_as(
         &self,
         p: &scion_auth::Principal,
@@ -194,10 +195,23 @@ impl WriteSvc {
         files: &[(ObjectId, Bytes)],
         css: &[Changeset],
     ) -> Result<Vec<scion_land::Built>, Status> {
+        self.create_many_with_trees_as(p, repo, files, css, Arc::new(HashMap::new()))
+            .await
+    }
+
+    /// Like [`WriteSvc::create_many_as`], with pre-loaded trees from earlier windows of the push.
+    pub(crate) async fn create_many_with_trees_as(
+        &self,
+        p: &scion_auth::Principal,
+        repo: &str,
+        files: &[(ObjectId, Bytes)],
+        css: &[Changeset],
+        known_trees: Arc<HashMap<ObjectId, Bytes>>,
+    ) -> Result<Vec<scion_land::Built>, Status> {
         self.authorize_paths(p, repo, css).await?;
         RateLimiter::admit(self.limiter.as_deref(), repo)?;
         self.writer
-            .create_many(repo, files, css)
+            .create_many_with_trees(repo, files, css, known_trees)
             .await
             .map_err(status::from_land)
     }
