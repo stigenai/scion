@@ -1,15 +1,17 @@
 //! Agent metadata on commits: trailers (`--trailer`, SCION_TRAILERS, the MCP commit tool) and
 //! finding the commits by them (`log --grep`, `--author`).
 
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 use scion_api::{App, ServerConfig, serve};
 use scion_store::{MemStore, MetaStore};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+mod common;
+use common::{SCN_DEADLINE, run_captured, run_captured_input};
 
 fn scn_in(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
@@ -24,7 +26,7 @@ fn scn_in(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> std::process::Out
     for (k, v) in envs {
         c.env(k, v);
     }
-    c.output().expect("run scn")
+    run_captured(&mut c, SCN_DEADLINE).unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 fn ok(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> String {
@@ -91,17 +93,13 @@ async fn trailers_mark_an_agents_commits_and_log_finds_them() {
         }
 
         // The same through MCP: trailers on the commit tool, grep on the log tool
-        let mut child = Command::new(env!("CARGO_BIN_EXE_scn"))
-            .args(["mcp", "--repo", &repo])
+        let mut mcp = Command::new(env!("CARGO_BIN_EXE_scn"));
+        mcp.args(["mcp", "--repo", &repo])
             .env("SCION_NO_DAEMON", "1")
             .env("SCION_AUTHOR", "Mcp Agent <mcp@agents>")
             .env("SCION_TRAILERS", "Agent: mcp")
-            .env_remove("SCION_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("mcp");
-        let mut stdin = child.stdin.take().expect("stdin");
+            .env_remove("SCION_TOKEN");
+        let mut input = String::new();
         for (id, name, args) in [
             (1, "commit", json!({"message": "via mcp", "land": true, "trailers": {"Agent-Session": "m-1"},
                 "files": [{"path": "e", "content": "e"}]})),
@@ -109,14 +107,14 @@ async fn trailers_mark_an_agents_commits_and_log_finds_them() {
             (3, "log", json!({"author": "MCP AGENT", "ignore_case": true})),
         ] {
             let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
-            writeln!(stdin, "{msg}").expect("write");
+            input.push_str(&format!("{msg}\n"));
         }
-        drop(stdin);
-        let out = child.wait_with_output().expect("wait");
+        let out = run_captured_input(&mut mcp, input.as_bytes(), SCN_DEADLINE).unwrap_or_else(|e| panic!("scn mcp: {e}"));
         let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .map(|l| serde_json::from_str(l).expect("json"))
             .collect();
+        assert_eq!(replies.len(), 3, "{out:?}");
         let result = |i: usize| -> Value {
             serde_json::from_str(replies[i]["result"]["content"][0]["text"].as_str().expect("text")).expect("json")
         };

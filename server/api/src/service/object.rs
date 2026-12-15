@@ -1,7 +1,9 @@
 //! ObjectService：按 id 读取对象、FindMissing。
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use scion_object::ObjectId;
@@ -24,8 +26,92 @@ use scion_auth::{Action, Guard, Request as AuthRequest};
 /// `ListRedactedObjects` 默认与最大的每页条数。
 const REDACTIONS_PAGE: u32 = 1_000;
 const MAX_REDACTIONS_PAGE: u32 = 10_000;
+/// Concurrent blob reads inside one `GetObjects` stream, preserving request order.
+const GET_OBJECTS_CONCURRENCY: usize = 16;
 
 pub type GetObjectsStream = Pin<Box<dyn Stream<Item = Result<GetObjectsResponse, Status>> + Send>>;
+
+/// Stops polling the inner stream after the first `Err`, dropping it so in-flight reads cancel.
+struct StopOnErr<S> {
+    inner: Option<S>,
+}
+
+impl<T, E, S> Stream for StopOnErr<S>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+{
+    type Item = Result<T, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match Pin::new(inner).poll_next(cx) {
+            Poll::Ready(Some(Err(e))) => {
+                self.inner = None;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                self.inner = None;
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+}
+
+fn stream_objects(
+    blobs: Arc<dyn BlobStore>,
+    repo: String,
+    wants: Vec<(ObjectId, u64)>,
+    chunk: usize,
+) -> GetObjectsStream {
+    use futures::{FutureExt as _, StreamExt as _};
+
+    if wants.is_empty() {
+        return Box::pin(tokio_stream::empty());
+    }
+    let ids: Vec<ObjectId> = wants.iter().map(|(id, _)| *id).collect();
+    let stream = async move {
+        if let Err(e) = blobs.prefetch(&ids).await {
+            return futures::stream::once(async move { Err(status::from_store(e)) }).left_stream();
+        }
+        futures::stream::iter(wants)
+            .map(move |(id, offset)| {
+                let blobs = blobs.clone();
+                let repo = repo.clone();
+                async move {
+                    let data = match blobs.get(&id).await.map_err(status::from_store)? {
+                        Some(data) => data,
+                        // 索引里有但字节不在：违反写入顺序不变式，属于数据损坏，需要运维介入
+                        None => {
+                            tracing::error!(%id, %repo, "indexed object missing from blob store");
+                            return Err(Status::internal(format!(
+                                "object {id} is indexed but its bytes are missing"
+                            )));
+                        }
+                    };
+                    if offset > data.len() as u64 {
+                        return Err(Status::out_of_range(format!(
+                            "offset {offset} beyond size {} of {id}",
+                            data.len()
+                        )));
+                    }
+                    Ok(chunk_object(id, data, offset as usize, chunk))
+                }
+            })
+            .buffered(GET_OBJECTS_CONCURRENCY)
+            .flat_map(|res| match res {
+                Ok(chunks) => futures::stream::iter(chunks.into_iter().map(Ok)).left_stream(),
+                Err(e) => futures::stream::once(async move { Err(e) }).right_stream(),
+            })
+            .right_stream()
+    }
+    .flatten_stream();
+    Box::pin(StopOnErr {
+        inner: Some(Box::pin(stream)),
+    })
+}
 
 pub struct ObjectSvc {
     config: Arc<ServerConfig>,
@@ -122,16 +208,22 @@ impl ObjectService for ObjectSvc {
             .iter()
             .map(|w| parse_id(&w.id))
             .collect::<Result<Vec<_>, _>>()?;
-        // 先按仓库的对象索引确认全部可见，再开始发送：要么完整成功，要么一开始就报 OBJECT_MISSING
-        let missing = self
+        // 先按仓库的对象索引确认全部可见与大小，再开始流式发送：缺失、redact 与越界偏移一开始就报错
+        let sizes = self
             .meta
-            .missing_objects(&req.repo, &ids)
+            .object_sizes(&req.repo, &ids)
             .await
             .map_err(status::from_store)?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        let missing: Vec<ObjectId> = ids
+            .iter()
+            .filter(|id| !sizes.contains_key(id) && seen.insert(**id))
+            .copied()
+            .collect();
         if !missing.is_empty() {
             return Err(status::object_missing(&missing));
         }
-        // redact 过的 blob：整个请求失败（与缺失对象相同，要么完整成功，要么一开始就报错）
+        // redact 过的 blob：整个请求失败（先于 offset 校验，避免泄露被 redact 对象的大小）
         let blobs: Vec<ObjectId> = ids.iter().filter(|id| redactable(id)).copied().collect();
         if !blobs.is_empty() {
             let redacted: Vec<(ObjectId, String)> = self
@@ -147,37 +239,22 @@ impl ObjectService for ObjectSvc {
                 return Err(status::redacted(&redacted));
             }
         }
-        let mut found = Vec::with_capacity(ids.len());
+        let mut wants = Vec::with_capacity(ids.len());
         for (id, want) in ids.into_iter().zip(&req.wants) {
-            match self.blobs.get(&id).await.map_err(status::from_store)? {
-                Some(data) => found.push((id, data, want.offset)),
-                // 索引里有但字节不在：违反写入顺序不变式，属于数据损坏，需要运维介入
-                None => {
-                    tracing::error!(%id, repo = %req.repo, "indexed object missing from blob store");
-                    return Err(Status::internal(format!(
-                        "object {id} is indexed but its bytes are missing"
-                    )));
-                }
-            }
-        }
-        for (id, data, offset) in &found {
-            if *offset > data.len() as u64 {
+            let size = sizes.get(&id).copied().unwrap_or(0);
+            if want.offset > size {
                 return Err(Status::out_of_range(format!(
-                    "offset {offset} beyond size {} of {id}",
-                    data.len()
+                    "offset {} beyond size {size} of {id}",
+                    want.offset
                 )));
             }
+            wants.push((id, want.offset));
         }
 
         let chunk = usize::try_from(self.config.limits.max_chunk_bytes)
             .unwrap_or(usize::MAX)
             .max(1);
-        let stream = tokio_stream::iter(
-            found
-                .into_iter()
-                .flat_map(move |(id, data, offset)| chunk_object(id, data, offset as usize, chunk))
-                .map(Ok),
-        );
+        let stream = stream_objects(self.blobs.clone(), req.repo, wants, chunk);
         Ok(Response::new(Box::pin(self.streams.bound(ticket, stream))))
     }
 
@@ -676,5 +753,261 @@ mod tests {
             ),
             Err(Code::InvalidArgument)
         );
+    }
+
+    struct ProbeBlobs {
+        inner: Arc<MemStore>,
+        gets: Arc<std::sync::atomic::AtomicUsize>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        prefetched: Arc<std::sync::Mutex<Vec<Vec<ObjectId>>>>,
+        delay: std::time::Duration,
+        gate: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>,
+    }
+
+    impl ProbeBlobs {
+        fn new(inner: Arc<MemStore>) -> Self {
+            Self {
+                inner,
+                gets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                prefetched: Arc::new(std::sync::Mutex::new(Vec::new())),
+                delay: std::time::Duration::ZERO,
+                gate: None,
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl BlobStore for ProbeBlobs {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            use std::sync::atomic::Ordering;
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            if let Some((open, notify)) = &self.gate {
+                while !open.load(Ordering::SeqCst) {
+                    let notified = notify.notified();
+                    if open.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let res = self.inner.get(id).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+
+        async fn prefetch(&self, ids: &[ObjectId]) -> scion_store::Result<()> {
+            self.prefetched.lock().expect("lock").push(ids.to_vec());
+            Ok(())
+        }
+
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn get_objects_returns_stream_headers_before_reading_blobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = Arc::new(MemStore::new());
+        store.create_repo(REPO).await.expect("repo");
+        let blobs_data: Vec<Vec<u8>> = (0..4u8).map(|i| vec![b'a' + i; 16]).collect();
+        for b in &blobs_data {
+            let id = ObjectId::of_blob(b);
+            store.put(id, Bytes::copy_from_slice(b)).await.expect("put");
+            store
+                .index_objects(
+                    REPO,
+                    &[IndexedObject {
+                        id,
+                        size: b.len() as u64,
+                    }],
+                )
+                .await
+                .expect("index");
+        }
+        let open = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut probe = ProbeBlobs::new(store.clone());
+        probe.gate = Some((open.clone(), notify.clone()));
+        let gets = probe.gets.clone();
+        let svc = ObjectSvc::new(Arc::new(ServerConfig::default()), store, Arc::new(probe));
+        let req = GetObjectsRequest {
+            repo: REPO.into(),
+            wants: blobs_data.iter().map(|b| want(b, 0)).collect(),
+            accept_encodings: vec![],
+        };
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            svc.get_objects(Request::new(req)),
+        )
+        .await
+        .expect("headers must return before blob reads finish")
+        .expect("ok");
+        assert_eq!(gets.load(Ordering::SeqCst), 0, "no blob read before headers");
+        open.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        let parts: Vec<GetObjectsResponse> = resp.into_inner().collect::<Result<Vec<_>, _>>().await.expect("stream");
+        let joined: Vec<u8> = parts.iter().flat_map(|p| p.data.to_vec()).collect();
+        let expected: Vec<u8> = blobs_data.into_iter().flatten().collect();
+        assert_eq!(joined, expected);
+    }
+
+    #[tokio::test]
+    async fn get_objects_prefetches_and_fetches_blobs_concurrently_in_order() {
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(MemStore::new());
+        store.create_repo(REPO).await.expect("repo");
+        let blobs_data: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 32]).collect();
+        let mut expected_ids = Vec::new();
+        for b in &blobs_data {
+            let id = ObjectId::of_blob(b);
+            expected_ids.push(id);
+            store.put(id, Bytes::copy_from_slice(b)).await.expect("put");
+            store
+                .index_objects(
+                    REPO,
+                    &[IndexedObject {
+                        id,
+                        size: b.len() as u64,
+                    }],
+                )
+                .await
+                .expect("index");
+        }
+        let mut probe = ProbeBlobs::new(store.clone());
+        probe.delay = std::time::Duration::from_millis(20);
+        let max_in_flight = probe.max_in_flight.clone();
+        let prefetched = probe.prefetched.clone();
+        let svc = ObjectSvc::new(Arc::new(ServerConfig::default()), store, Arc::new(probe));
+        let req = GetObjectsRequest {
+            repo: REPO.into(),
+            wants: blobs_data.iter().map(|b| want(b, 0)).collect(),
+            accept_encodings: vec![],
+        };
+        let parts = collect(&svc, req).await.expect("ok");
+        assert_eq!(parts.len(), blobs_data.len());
+        for (part, expected) in parts.iter().zip(&blobs_data) {
+            assert_eq!(part.data.as_ref(), expected.as_slice());
+        }
+        let calls = prefetched.lock().expect("lock").clone();
+        assert_eq!(calls.len(), 1, "prefetch called once for the batch");
+        assert_eq!(calls[0], expected_ids);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected concurrent blob reads, got max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_objects_validates_offset_before_reading_blobs() {
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(MemStore::new());
+        store.create_repo(REPO).await.expect("repo");
+        for b in [b"hello".as_slice(), b"secret".as_slice()] {
+            let id = ObjectId::of_blob(b);
+            store.put(id, Bytes::copy_from_slice(b)).await.expect("put");
+            store
+                .index_objects(
+                    REPO,
+                    &[IndexedObject {
+                        id,
+                        size: b.len() as u64,
+                    }],
+                )
+                .await
+                .expect("index");
+        }
+        let secret = ObjectId::of_blob(b"secret");
+        store
+            .put_redactions(&[redaction(secret, "rd1", true)])
+            .await
+            .expect("redact");
+        let probe = ProbeBlobs::new(store.clone());
+        let gets = probe.gets.clone();
+        let svc = ObjectSvc::new(Arc::new(ServerConfig::default()), store, Arc::new(probe));
+
+        let err = svc
+            .get_objects(Request::new(GetObjectsRequest {
+                repo: REPO.into(),
+                wants: vec![want(b"hello", 6)],
+                accept_encodings: vec![],
+            }))
+            .await
+            .err()
+            .expect("out of range");
+        assert_eq!(err.code(), Code::OutOfRange);
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            0,
+            "offset checked from index without reading blob"
+        );
+
+        let err = svc
+            .get_objects(Request::new(GetObjectsRequest {
+                repo: REPO.into(),
+                wants: vec![want(b"secret", 999)],
+                accept_encodings: vec![],
+            }))
+            .await
+            .err()
+            .expect("redacted");
+        assert_eq!(err.code(), Code::NotFound);
+        let info = err.get_error_details().error_info().cloned().expect("info");
+        assert_eq!(info.reason, "REDACTED");
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn get_objects_stops_stream_after_first_missing_blob_error() {
+        let store = Arc::new(MemStore::new());
+        store.create_repo(REPO).await.expect("repo");
+        let a = b"first";
+        let lost = b"lost";
+        let c = b"third";
+        for b in [a.as_slice(), c.as_slice()] {
+            store
+                .put(ObjectId::of_blob(b), Bytes::copy_from_slice(b))
+                .await
+                .expect("put");
+        }
+        for b in [a.as_slice(), lost.as_slice(), c.as_slice()] {
+            store
+                .index_objects(
+                    REPO,
+                    &[IndexedObject {
+                        id: ObjectId::of_blob(b),
+                        size: b.len() as u64,
+                    }],
+                )
+                .await
+                .expect("index");
+        }
+        let svc = ObjectSvc::new(Arc::new(ServerConfig::default()), store.clone(), store);
+        let req = GetObjectsRequest {
+            repo: REPO.into(),
+            wants: vec![want(a, 0), want(lost, 0), want(c, 0)],
+            accept_encodings: vec![],
+        };
+        let mut stream = svc.get_objects(Request::new(req)).await.expect("stream").into_inner();
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+        assert_eq!(items.len(), 2, "must stop after error, not send third object");
+        assert_eq!(items[0].as_ref().expect("first").data.as_ref(), a);
+        assert_eq!(items[1].as_ref().expect_err("second").code(), Code::Internal);
     }
 }

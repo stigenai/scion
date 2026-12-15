@@ -1,6 +1,7 @@
 //! Sends git's smart HTTP requests to the git gateway before the gRPC layers see them, so one
 //! listener and one repository URL serve both `scn` and git.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -123,8 +124,13 @@ impl scion_git::receive::PushBackend for PushBackend {
         repo: &str,
         files: Vec<(scion_object::ObjectId, Bytes)>,
         css: &[scion_object::Changeset],
+        known_trees: Arc<HashMap<scion_object::ObjectId, Bytes>>,
     ) -> Result<Vec<scion_git::receive::Created>, String> {
-        let built = self.write.create_many_as(p, repo, &files, css).await.map_err(reason)?;
+        let built = self
+            .write
+            .create_many_with_trees_as(p, repo, &files, css, known_trees)
+            .await
+            .map_err(reason)?;
         Ok(built
             .into_iter()
             .map(|b| scion_git::receive::Created {

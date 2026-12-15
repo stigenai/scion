@@ -15,6 +15,7 @@ hex.workspace = true
 moka.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
+scion-flight.workspace = true
 scion-object.workspace = true
 scion-store.workspace = true
 tokio.workspace = true

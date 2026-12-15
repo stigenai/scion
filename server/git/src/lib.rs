@@ -1148,10 +1148,11 @@ mod tests {
             repo: &str,
             files: Vec<(ObjectId, Bytes)>,
             css: &[scion_object::Changeset],
+            known_trees: Arc<std::collections::HashMap<ObjectId, Bytes>>,
         ) -> std::result::Result<Vec<receive::Created>, String> {
             let built = self
                 .writer
-                .create_many(repo, &files, css)
+                .create_many_with_trees(repo, &files, css, known_trees)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(built

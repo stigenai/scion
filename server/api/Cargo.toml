@@ -16,6 +16,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 scion-obs.workspace = true
 bytes.workspace = true
+futures.workspace = true
 scion-object.workspace = true
 scion-proto.workspace = true
 scion-store.workspace = true

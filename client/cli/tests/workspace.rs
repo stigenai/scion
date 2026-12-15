@@ -8,17 +8,22 @@ use scion_api::{App, ServerConfig, serve};
 use scion_store::{MemStore, MetaStore};
 use tokio::net::TcpListener;
 
+mod common;
+use common::{SCN_DEADLINE, run_captured};
+
 fn scn_in(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_scn"))
-        .current_dir(dir)
-        .args(args)
-        .env_remove("SCION_ENDPOINT")
-        .env_remove("SCION_TOKEN")
-        .env_remove("SCION_REPO")
-        .env("SCION_AUTHOR", "Ada <ada@x>")
-        .env("SCION_NO_DAEMON", "1")
-        .output()
-        .expect("run scn")
+    run_captured(
+        Command::new(env!("CARGO_BIN_EXE_scn"))
+            .current_dir(dir)
+            .args(args)
+            .env_remove("SCION_ENDPOINT")
+            .env_remove("SCION_TOKEN")
+            .env_remove("SCION_REPO")
+            .env("SCION_AUTHOR", "Ada <ada@x>")
+            .env("SCION_NO_DAEMON", "1"),
+        SCN_DEADLINE,
+    )
+    .unwrap_or_else(|e| panic!("scn {args:?}: {e}"))
 }
 
 fn json_of(out: &std::process::Output) -> serde_json::Value {
