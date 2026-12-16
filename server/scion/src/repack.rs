@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use scion_object::{EntryMode, ObjectId, Tree};
@@ -67,14 +68,16 @@ impl RepackReport {
 /// For an incremental repack: the objects of `new` in order, walking only the commits among them
 /// (newest first, with their parents' trees to pair versions); objects of `new` they do not
 /// reach follow without a base. A tree that is not new has no new objects below it.
-pub async fn plan_new(
+async fn plan_new_with_progress(
     meta: &dyn MetaStore,
     blobs: &dyn BlobStore,
     repos: &[String],
     new: &HashSet<ObjectId>,
+    progress: Option<&AtomicU64>,
 ) -> anyhow::Result<(Vec<RepackItem>, usize)> {
     let mut walk = Walk {
         only: Some(new.clone()),
+        progress,
         ..Walk::default()
     };
     let mut changesets = 0;
@@ -87,6 +90,7 @@ pub async fn plan_new(
         records.sort_by(|a, b| b.generation.cmp(&a.generation).then(a.id.cmp(&b.id)));
         for rec in &records {
             changesets += 1;
+            walk.tick();
             walk.emit(rec.id);
             let mut parents = Vec::new();
             for p in &rec.parents {
@@ -110,12 +114,25 @@ pub async fn plan_new(
 
 /// The objects to repack, in order: each repository's commits newest first, each object with the
 /// next newer version of the same path as its base.
+#[cfg(test)]
 pub async fn plan(
     meta: &dyn MetaStore,
     blobs: &dyn BlobStore,
     repos: &[String],
 ) -> anyhow::Result<(Vec<RepackItem>, usize)> {
-    let mut walk = Walk::default();
+    plan_with_progress(meta, blobs, repos, None).await
+}
+
+async fn plan_with_progress(
+    meta: &dyn MetaStore,
+    blobs: &dyn BlobStore,
+    repos: &[String],
+    progress: Option<&AtomicU64>,
+) -> anyhow::Result<(Vec<RepackItem>, usize)> {
+    let mut walk = Walk {
+        progress,
+        ..Walk::default()
+    };
     let mut changesets = 0;
     for repo in repos {
         let mut records = scion_query::all_records(meta, repo, 4096).await?;
@@ -123,6 +140,7 @@ pub async fn plan(
         let roots: HashMap<ObjectId, ObjectId> = records.iter().map(|r| (r.id, r.root_tree)).collect();
         for rec in &records {
             changesets += 1;
+            walk.tick();
             walk.emit(rec.id);
             let parent = rec.first_parent().and_then(|p| roots.get(&p).copied());
             walk.trees(blobs, rec.root_tree, parent).await?;
@@ -139,7 +157,7 @@ pub async fn plan(
 }
 
 #[derive(Default)]
-struct Walk {
+struct Walk<'a> {
     items: Vec<RepackItem>,
     emitted: HashSet<ObjectId>,
     /// Older version → the newer version it is stored against.
@@ -149,9 +167,17 @@ struct Walk {
     compared: HashSet<(ObjectId, Option<ObjectId>)>,
     /// Incremental: only these objects are emitted, and trees outside them are not entered.
     only: Option<HashSet<ObjectId>>,
+    /// Progress heartbeat ticked as commits and trees are visited.
+    progress: Option<&'a AtomicU64>,
 }
 
-impl Walk {
+impl Walk<'_> {
+    fn tick(&self) {
+        if let Some(p) = self.progress {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn emit(&mut self, id: ObjectId) -> bool {
         if self.only.as_ref().is_some_and(|o| !o.contains(&id)) || !self.emitted.insert(id) {
             return false;
@@ -191,6 +217,7 @@ impl Walk {
                 continue;
             }
             let new_tree = load(blobs, &new).await?;
+            self.tick();
             let old_tree = match old {
                 Some(o) => load(blobs, &o).await?,
                 None => Tree::default(),
@@ -228,19 +255,35 @@ pub async fn repack(
     objects: &ObjectBlobStore,
     opts: &RepackOptions,
 ) -> anyhow::Result<RepackReport> {
+    repack_with_progress(meta, objects, opts, None).await
+}
+
+pub async fn repack_with_progress(
+    meta: &Arc<dyn MetaStore>,
+    objects: &ObjectBlobStore,
+    opts: &RepackOptions,
+    progress: Option<&AtomicU64>,
+) -> anyhow::Result<RepackReport> {
+    let tick = || {
+        if let Some(p) = progress {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     let repos = if opts.repos.is_empty() {
         meta.list_repos().await?
     } else {
         opts.repos.clone()
     };
+    tick();
     let started = std::time::SystemTime::now();
     let last = objects.last_repack().await?;
     let (items, changesets) = if opts.incremental {
         let new: HashSet<ObjectId> = objects.new_objects(last.as_ref()).await?.into_iter().collect();
-        plan_new(meta.as_ref(), objects, &repos, &new).await?
+        plan_new_with_progress(meta.as_ref(), objects, &repos, &new, progress).await?
     } else {
-        plan(meta.as_ref(), objects, &repos).await?
+        plan_with_progress(meta.as_ref(), objects, &repos, progress).await?
     };
+    tick();
     let mut report = RepackReport {
         repos: repos.len(),
         changesets,
@@ -251,10 +294,19 @@ pub async fn repack(
     if opts.dry_run {
         return Ok(report);
     }
-    report.repack = objects.repack(&items).await?;
-    report.prune = objects.prune(opts.prune_after).await?;
+    report.repack = match progress {
+        Some(p) => objects.repack_with_progress(&items, p).await?,
+        None => objects.repack(&items).await?,
+    };
+    tick();
+    report.prune = match progress {
+        Some(p) => objects.prune_with_progress(opts.prune_after, p).await?,
+        None => objects.prune(opts.prune_after).await?,
+    };
+    tick();
     if !opts.incremental {
         meta.compact_after_repack().await?;
+        tick();
     }
     // What the next repack measures new writes from
     let full = if opts.incremental {
@@ -269,6 +321,7 @@ pub async fn repack(
             packs: report.repack.written.iter().copied().collect(),
         })
         .await?;
+    tick();
     Ok(report)
 }
 
