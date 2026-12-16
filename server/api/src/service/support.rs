@@ -139,6 +139,9 @@ async fn resolve_exact(meta: &dyn MetaStore, repo: &str, revision: &str) -> Resu
 }
 
 #[cfg(test)]
+mod short_revision;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use scion_store::{MemStore, RefExpect};
