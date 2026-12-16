@@ -32,7 +32,7 @@ impl Default for BlobCacheConfig {
     fn default() -> Self {
         Self {
             capacity_bytes: 256 << 20,
-            max_object_bytes: 1 << 20,
+            max_object_bytes: 4 << 20,
             max_concurrent_reads: 256,
         }
     }

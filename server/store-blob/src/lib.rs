@@ -303,8 +303,10 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// Smaller objects are not worth compressing.
 const MIN_COMPRESS: usize = 128;
 const ZSTD_LEVEL: i32 = 3;
-/// Larger objects are (de)compressed on a blocking thread, off the async runtime.
-const BLOCKING_ABOVE: usize = 1 << 20;
+/// Larger objects (compressed or uncompressed) are (de)compressed and hashed on a blocking thread,
+/// off the async runtime. 64 KiB catches compressed multi-megabyte files (e.g. 2-15 MiB JSONL that
+/// zstd-compresses to ~300-800 KiB) so concurrent reads decode in parallel across CPU cores.
+const BLOCKING_ABOVE: usize = 64 << 10;
 /// Larger objects are stored loose: they gain little from sharing a file, and are read whole.
 const PACK_MAX_OBJECT: usize = 1 << 20;
 /// A pack is closed once it holds this many bytes of objects.
@@ -349,11 +351,25 @@ fn encode(data: &Bytes) -> Bytes {
     }
 }
 
+/// Maximum zstd frame size we pre-allocate from the header; larger frames fall back to streaming.
+const MAX_BULK_DECOMPRESS: usize = 256 << 20;
+
+fn decompress_zstd(stored: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(stored)
+        && let Ok(cap) = usize::try_from(size)
+        && cap <= MAX_BULK_DECOMPRESS
+        && let Ok(plain) = zstd::bulk::decompress(stored, cap)
+    {
+        return Some(plain);
+    }
+    zstd::stream::decode_all(stored).ok()
+}
+
 /// The object bytes from what was stored: the decompressed frame if it matches `id`, else the
 /// stored bytes if they do (uncompressed objects). None when neither matches.
 fn decode(id: &ObjectId, stored: Bytes) -> Option<Bytes> {
     if stored.starts_with(&ZSTD_MAGIC)
-        && let Ok(plain) = zstd::stream::decode_all(stored.as_ref())
+        && let Some(plain) = decompress_zstd(stored.as_ref())
         && id.verify(&plain)
     {
         return Some(Bytes::from(plain));
@@ -365,11 +381,22 @@ async fn off_runtime<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Sen
     if size <= BLOCKING_ABOVE {
         return f();
     }
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let sem = PERMITS.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        tokio::sync::Semaphore::new(n)
+    });
     match tokio::runtime::Handle::try_current() {
-        Ok(h) => match h.spawn_blocking(f).await {
-            Ok(v) => v,
-            Err(e) => std::panic::resume_unwind(e.into_panic()),
-        },
+        Ok(h) => {
+            let _permit = sem.acquire().await;
+            match h.spawn_blocking(f).await {
+                Ok(v) => v,
+                Err(e) => std::panic::resume_unwind(e.into_panic()),
+            }
+        }
         Err(_) => f(),
     }
 }
@@ -732,7 +759,7 @@ impl ObjectBlobStore {
             if !stored.starts_with(&ZSTD_MAGIC) {
                 return Ok(Some(stored));
             }
-            let data = off_runtime(stored.len(), move || zstd::stream::decode_all(stored.as_ref()).ok()).await;
+            let data = off_runtime(stored.len(), move || decompress_zstd(stored.as_ref())).await;
             Ok(data.map(Bytes::from))
         })
     }
