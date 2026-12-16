@@ -1,11 +1,10 @@
 //! Writing git packfiles (version 2): a header, whole zlib-compressed objects or deltas, and the
 //! SHA-1 of everything before the trailer.
 
-use std::io::Write;
+use std::cell::RefCell;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use sha1::{Digest, Sha1};
 
 /// git's object types, as numbered in pack entries.
@@ -28,10 +27,70 @@ impl Kind {
     }
 }
 
+/// Zlib-compresses `data` at fast level using a reusable per-thread deflate state so writing
+/// tens of thousands of small objects does not allocate and zero a compressor for each one.
+pub(crate) fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    thread_local! {
+        // Fast compression: a clone spends its time reading objects, and level 1 already
+        // shrinks source text to about a third.
+        static COMPRESS: RefCell<Compress> = RefCell::new(Compress::new(Compression::fast(), true));
+    }
+    COMPRESS.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.reset();
+        let mut out = Vec::with_capacity((data.len() / 2).max(64) + 32);
+        let mut offset = 0usize;
+        loop {
+            let before_out = out.len();
+            let status = c
+                .compress_vec(&data[offset..], &mut out, FlushCompress::Finish)
+                .expect("zlib into memory");
+            offset = c.total_in() as usize;
+            if status == Status::StreamEnd {
+                return out;
+            }
+            if out.capacity() - out.len() < 64 || out.len() == before_out {
+                out.reserve(out.capacity().max(64));
+            }
+        }
+    })
+}
+
+/// A pack entry whose delta (if any) and zlib payload were computed off the writer task.
+pub enum Prepared {
+    Whole {
+        kind: Kind,
+        uncompressed_len: usize,
+        compressed: Vec<u8>,
+    },
+    Delta {
+        uncompressed_len: usize,
+        compressed: Vec<u8>,
+    },
+}
+
+impl Prepared {
+    /// Computes a delta against `base` (when present and worthwhile) and zlib-compresses the
+    /// resulting pack payload. Safe to run in parallel across worker threads.
+    pub fn build(kind: Kind, content: &[u8], base: Option<&[u8]>) -> Self {
+        if let Some(d) = base.and_then(|b| crate::delta::delta(b, content)) {
+            Self::Delta {
+                uncompressed_len: d.len(),
+                compressed: zlib_compress(&d),
+            }
+        } else {
+            Self::Whole {
+                kind,
+                uncompressed_len: content.len(),
+                compressed: zlib_compress(content),
+            }
+        }
+    }
+}
+
 /// Writes a pack piece by piece, hashing as it goes.
 pub struct PackWriter {
     hash: Sha1,
-    level: Compression,
     /// Where the next entry starts.
     offset: u64,
 }
@@ -45,11 +104,8 @@ impl PackWriter {
         head.put_u32(count);
         let mut hash = Sha1::new();
         hash.update(&head);
-        // Fast compression: a clone spends its time reading objects, and level 1 already
-        // shrinks source text to about a third.
         let w = Self {
             hash,
-            level: Compression::fast(),
             offset: head.len() as u64,
         };
         (w, head.freeze())
@@ -67,16 +123,8 @@ impl PackWriter {
 
     /// A delta against the entry at `base` (an offset this writer returned earlier).
     pub fn ofs_delta(&mut self, base: u64, delta: &[u8]) -> Bytes {
-        let mut back = self.offset - base;
-        let mut enc = vec![(back & 0x7f) as u8];
-        back >>= 7;
-        while back > 0 {
-            back -= 1;
-            enc.push(0x80 | (back & 0x7f) as u8);
-            back >>= 7;
-        }
-        enc.reverse();
-        self.entry(6, &enc, delta)
+        let (buf, start) = encode_ofs(self.offset - base);
+        self.entry(6, &buf[start..], delta)
     }
 
     /// A delta against the object with this git SHA, in the pack or (in a thin pack) on the client.
@@ -84,9 +132,38 @@ impl PackWriter {
         self.entry(7, base, delta)
     }
 
+    /// Writes a pre-compressed entry produced by [`Prepared::build`]. For a delta, pass the base's
+    /// pack offset (ofs-delta) or its git SHA (ref-delta).
+    pub fn write_prepared(&mut self, prepared: &Prepared, ofs_base: Option<u64>, ref_sha: Option<&[u8; 20]>) -> Bytes {
+        match prepared {
+            Prepared::Whole {
+                kind,
+                uncompressed_len,
+                compressed,
+            } => self.entry_compressed(*kind as u8, &[], *uncompressed_len, compressed),
+            Prepared::Delta {
+                uncompressed_len,
+                compressed,
+            } => {
+                if let Some(base) = ofs_base {
+                    let (buf, start) = encode_ofs(self.offset - base);
+                    self.entry_compressed(6, &buf[start..], *uncompressed_len, compressed)
+                } else {
+                    let sha = ref_sha.expect("ref-delta prepared without base SHA");
+                    self.entry_compressed(7, sha, *uncompressed_len, compressed)
+                }
+            }
+        }
+    }
+
     fn entry(&mut self, kind: u8, extra: &[u8], data: &[u8]) -> Bytes {
-        let mut out = BytesMut::with_capacity(data.len() / 2 + 32);
-        let mut size = data.len() as u64;
+        let compressed = zlib_compress(data);
+        self.entry_compressed(kind, extra, data.len(), &compressed)
+    }
+
+    fn entry_compressed(&mut self, kind: u8, extra: &[u8], uncompressed_len: usize, compressed: &[u8]) -> Bytes {
+        let mut out = BytesMut::with_capacity(10 + extra.len() + compressed.len());
+        let mut size = uncompressed_len as u64;
         let mut byte = (kind << 4) | (size & 0x0f) as u8;
         size >>= 4;
         while size > 0 {
@@ -96,10 +173,7 @@ impl PackWriter {
         }
         out.put_u8(byte);
         out.put_slice(extra);
-        let mut z = ZlibEncoder::new((&mut out).writer(), self.level);
-        // Writing to memory cannot fail.
-        z.write_all(data).expect("zlib into memory");
-        z.finish().expect("zlib into memory");
+        out.put_slice(compressed);
         self.hash.update(&out);
         self.offset += out.len() as u64;
         out.freeze()
@@ -109,6 +183,20 @@ impl PackWriter {
     pub fn finish(self) -> Bytes {
         Bytes::copy_from_slice(&self.hash.finalize())
     }
+}
+
+fn encode_ofs(mut back: u64) -> ([u8; 10], usize) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len() - 1;
+    buf[pos] = (back & 0x7f) as u8;
+    back >>= 7;
+    while back > 0 {
+        back -= 1;
+        pos -= 1;
+        buf[pos] = 0x80 | (back & 0x7f) as u8;
+        back >>= 7;
+    }
+    (buf, pos)
 }
 
 #[cfg(test)]

@@ -118,6 +118,17 @@ impl<'a> Objects<'a> {
         Ok(sha)
     }
 
+    /// Whether `id`'s git commit SHA is already cached in memory.
+    pub fn has_commit_sha(&self, id: &ObjectId) -> bool {
+        self.commits.contains_key(id)
+    }
+
+    /// Records a commit's git SHA in memory (for example from a loaded changeset's `git.sha1`
+    /// extension) so subsequent commits referencing it as a parent need no metadata lookup.
+    pub fn insert_commit_sha(&mut self, id: ObjectId, sha: [u8; 20]) {
+        self.commits.insert(id, sha);
+    }
+
     /// A directory's git tree SHA, derived first if it was not yet.
     pub async fn tree_sha(&mut self, id: ObjectId) -> Result<[u8; 20]> {
         if let Some(sha) = self.trees.get(&id) {
@@ -131,13 +142,28 @@ impl<'a> Objects<'a> {
     /// A commit's git object.
     pub async fn commit(&mut self, rec: &ChangesetRecord) -> Result<Vec<u8>> {
         let cs = load_changeset(self.blobs, rec.id).await?;
-        let sha = self.commit_sha(rec.id).await?;
+        self.commit_of(rec, &cs).await
+    }
+
+    /// A commit's git object, given its loaded changeset: the part of [`Objects::commit`] that
+    /// reads no changeset, so a caller can read many of them at once.
+    pub async fn commit_of(&mut self, rec: &ChangesetRecord, cs: &Changeset) -> Result<Vec<u8>> {
+        let sha = match self.commits.get(&rec.id).copied() {
+            Some(sha) => sha,
+            None => match git_sha_of(cs) {
+                Some(sha) => {
+                    self.commits.insert(rec.id, sha);
+                    sha
+                }
+                None => self.commit_sha(rec.id).await?,
+            },
+        };
         let tree = self.tree_sha(rec.root_tree).await?;
         let mut parents = Vec::with_capacity(rec.parents.len());
         for p in &rec.parents {
             parents.push(self.commit_sha(*p).await?);
         }
-        commit_object(rec.id, &cs, sha, &tree, &parents)
+        commit_object(rec.id, cs, sha, &tree, &parents)
     }
 
     /// A directory's git tree object.
