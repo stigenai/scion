@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use scion_land::ChangesetWriter;
-use scion_object::{Changeset, EntryMode, FileChange, ObjectId, ObjectKind, Signature};
+use scion_land::{BulkContext, ChangesetWriter};
+use scion_object::{Changeset, EntryMode, FileChange, ObjectId, ObjectKind, Signature, Tree};
 use scion_proto::v1::write_service_server::WriteService;
 use scion_proto::v1::{
     self, ChangesetSpec, CreateChangesetRequest, CreateChangesetResponse, UploadBlobsRequest, UploadBlobsResponse,
     file_change,
 };
-use scion_store::{BlobStore, ChangesetRecord, MetaStore};
+use scion_store::{BlobStore, BlobWrite, ChangesetRecord, IndexedObject, MetaStore};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{authorize, authorize_any, principal, to_status};
@@ -212,6 +212,55 @@ impl WriteSvc {
         RateLimiter::admit(self.limiter.as_deref(), repo)?;
         self.writer
             .create_many_with_trees(repo, files, css, known_trees)
+            .await
+            .map_err(status::from_land)
+    }
+
+    /// Writes verified blobs to the global BlobStore with delta-base hints without indexing them
+    /// into `repo` yet; only authorized commits index their referenced blobs in `create_many_bulk_as`.
+    pub(crate) async fn store_blobs_unindexed_as(
+        &self,
+        p: &scion_auth::Principal,
+        repo: &str,
+        blobs: &[BlobWrite],
+    ) -> Result<(), Status> {
+        authorize_any(&self.guard, p, repo, Action::Write).await?;
+        check_repo(self.meta.as_ref(), repo).await?;
+        RateLimiter::admit(self.limiter.as_deref(), repo)?;
+        self.writer
+            .store_blobs_unindexed(blobs)
+            .await
+            .map_err(status::from_land)
+    }
+
+    /// Bulk-push variant of [`WriteSvc::create_many_with_trees_as`] reusing pre-stored blobs,
+    /// decoded trees, and earlier-window commit records.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_many_bulk_as(
+        &self,
+        p: &scion_auth::Principal,
+        repo: &str,
+        files: &[(ObjectId, Bytes)],
+        pre_stored: &[IndexedObject],
+        css: &[Changeset],
+        known_trees: Arc<HashMap<ObjectId, Bytes>>,
+        known_decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
+        known_records: Arc<HashMap<ObjectId, ChangesetRecord>>,
+    ) -> Result<Vec<scion_land::Built>, Status> {
+        self.authorize_paths(p, repo, css).await?;
+        RateLimiter::admit(self.limiter.as_deref(), repo)?;
+        self.writer
+            .create_many_bulk(
+                repo,
+                files,
+                css,
+                BulkContext {
+                    pre_stored,
+                    known_trees,
+                    known_decoded,
+                    known_records,
+                },
+            )
             .await
             .map_err(status::from_land)
     }

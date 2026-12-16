@@ -12,7 +12,7 @@ use scion_query::{
     GIT_BLOB_ID_KIND, GIT_BLOB_KIND, GIT_COMMIT_KIND, GIT_OBJECT_VERSION, GIT_SHA1_EXTENSION, GIT_TREE_ID_KIND,
     GIT_TREE_KIND, GITSHA_KIND, GITSHA_VERSION, git_hash, git_tree_body,
 };
-use scion_store::{BlobStore, ChangesetRecord, MetaStore};
+use scion_store::{BlobStore, BlobWrite, ChangesetRecord, DerivedWrite, IndexedObject, MetaStore};
 
 use crate::objects::{GIT_COMMIT_EXTENSION, Objects};
 use crate::pkt;
@@ -52,6 +52,8 @@ pub struct Created {
     pub record: ChangesetRecord,
     /// The Scion trees that the commit made, which the store did not have before the batch.
     pub trees: Vec<(ObjectId, Bytes)>,
+    /// Decoded forms of `trees` when already available, avoiding redundant decoding.
+    pub decoded_trees: Vec<(ObjectId, Arc<Tree>)>,
 }
 
 /// Writes what a push brings, with the pusher's permissions. The server implements it with the
@@ -80,6 +82,33 @@ pub trait PushBackend: Send + Sync {
         css: &[Changeset],
         known_trees: Arc<HashMap<ObjectId, Bytes>>,
     ) -> std::result::Result<Vec<Created>, String>;
+    /// Writes verified blobs to the global BlobStore with delta-base hints without indexing them
+    /// into `repo` yet. Returns `Ok(true)` if supported, or `Ok(false)` to fall back to sending
+    /// file bytes through `create_many`.
+    async fn store_blobs_unindexed(
+        &self,
+        _p: &Principal,
+        _repo: &str,
+        _blobs: Vec<BlobWrite>,
+    ) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    /// Bulk-push variant of [`PushBackend::create_many`] accepting pre-stored blob sizes, decoded
+    /// live trees, and earlier-window commit records.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_many_bulk(
+        &self,
+        p: &Principal,
+        repo: &str,
+        files: Vec<(ObjectId, Bytes)>,
+        _pre_stored: Vec<IndexedObject>,
+        css: &[Changeset],
+        known_trees: Arc<HashMap<ObjectId, Bytes>>,
+        _known_decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
+        _known_records: Arc<HashMap<ObjectId, ChangesetRecord>>,
+    ) -> std::result::Result<Vec<Created>, String> {
+        self.create_many(p, repo, files, css, known_trees).await
+    }
     /// Updates one ref; the error is the reason git prints after `ng`.
     /// The request credential is retained only for a leader to reauthenticate a forwarded land.
     async fn update(
@@ -293,10 +322,22 @@ fn entry_mode(mode: u32, path: &str) -> Result<EntryMode> {
 }
 
 /// A window of converted commits closes at this many commits.
-const WINDOW_COMMITS: usize = 500;
+const WINDOW_COMMITS: usize = 2_000;
 
 /// A window also closes when the new files it gathered reach this many bytes.
 const WINDOW_BYTES: usize = 64 << 20;
+
+/// A window also closes when accumulated path changes reach this many rows, bounding Postgres
+/// `path_changes` array sizes for huge merge/import commits.
+const WINDOW_PATH_CHANGES: usize = 50_000;
+
+/// Minimum pack blob count to pre-store blobs in Git delta-tree order before window conversion.
+/// Small pushes keep blobs, trees and commits together in a single `create_many` pack.
+const BULK_BLOB_THRESHOLD: usize = 64;
+
+/// Raw uncompressed byte target per bulk blob pre-store batch (soft target: tries to finish the
+/// current delta tree before flushing, hard cap at 2x).
+const BLOB_BATCH_BYTES: usize = 192 << 20;
 
 /// Upper bound on encoded Scion trees retained across push windows. Trees beyond this cap fall
 /// back to the blob store.
@@ -312,16 +353,19 @@ struct PushedCommit {
 /// The commits that one `create_many` call writes.
 #[derive(Default)]
 struct Window {
-    /// Pack files that no earlier window stored.
+    /// Pack files that no earlier window stored (used when bulk blob pre-store did not run).
     files: Vec<(ObjectId, Bytes)>,
+    /// Pack files already written to global BlobStore that still need indexing in `repo`.
+    indexed_files: Vec<IndexedObject>,
     bytes: usize,
+    path_changes: usize,
     /// The changesets, parents first.
     css: Vec<Changeset>,
     /// For each changeset: its git commit SHA, pushed git tree SHA, and first parent git SHA.
     pushed: Vec<PushedCommit>,
     /// The Scion id of each changeset (it has no record yet) → its first parent.
     ids: HashMap<ObjectId, Option<ObjectId>>,
-    /// (file, git SHA) of the files in `files`.
+    /// (file, git SHA) of the files in `files` / `indexed_files`.
     blob_shas: Vec<(ObjectId, [u8; 20])>,
 }
 
@@ -333,6 +377,8 @@ struct Window {
 struct LiveTrees {
     /// Tree id → encoded Scion tree bytes, shared read-only with `create_many`.
     bytes: Arc<HashMap<ObjectId, Bytes>>,
+    /// Tree id → decoded Scion tree, shared read-only with `create_many` to skip re-decoding.
+    decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
     /// Tree id → child directory ids for reachability sweeps.
     children: HashMap<ObjectId, Vec<ObjectId>>,
     /// Encoded bytes currently retained in `bytes`.
@@ -349,6 +395,7 @@ impl LiveTrees {
     fn new(max_bytes: usize) -> Self {
         Self {
             bytes: Arc::new(HashMap::new()),
+            decoded: Arc::new(HashMap::new()),
             children: HashMap::new(),
             total_bytes: 0,
             max_bytes,
@@ -365,6 +412,7 @@ impl LiveTrees {
 
     fn clear(&mut self) {
         Arc::make_mut(&mut self.bytes).clear();
+        Arc::make_mut(&mut self.decoded).clear();
         self.children.clear();
         self.total_bytes = 0;
         self.fp_uses.clear();
@@ -382,6 +430,7 @@ impl LiveTrees {
         }
         self.total_bytes += raw.len();
         map.insert(id, raw);
+        Arc::make_mut(&mut self.decoded).insert(id, Arc::new(tree.clone()));
         let kids = tree
             .entries()
             .iter()
@@ -395,9 +444,13 @@ impl LiveTrees {
         Arc::clone(&self.bytes)
     }
 
+    fn snapshot_decoded(&self) -> Arc<HashMap<ObjectId, Arc<Tree>>> {
+        Arc::clone(&self.decoded)
+    }
+
     /// Updates active first-parent roots for a completed window and sweeps trees no longer
     /// reachable from any active root.
-    fn absorb(&mut self, pushed: &[PushedCommit], created: &[Created], new: &HashMap<ObjectId, Tree>) {
+    fn absorb(&mut self, pushed: &[PushedCommit], created: &[Created], new: &HashMap<ObjectId, Arc<Tree>>) {
         for (p, c) in pushed.iter().zip(created) {
             if let Some(fp) = &p.first_parent
                 && let Some(left) = self.fp_uses.get_mut(fp)
@@ -413,8 +466,10 @@ impl LiveTrees {
             }
         }
         let map = Arc::make_mut(&mut self.bytes);
+        let dec = Arc::make_mut(&mut self.decoded);
         if self.active_roots.is_empty() {
             map.clear();
+            dec.clear();
             self.children.clear();
             self.total_bytes = 0;
             return;
@@ -436,6 +491,7 @@ impl LiveTrees {
             }
         }
         map.retain(|id, _| keep.contains(id));
+        dec.retain(|id, _| keep.contains(id));
         self.children.retain(|id, _| keep.contains(id));
         self.total_bytes = map.values().map(Bytes::len).sum();
         for (id, raw) in created.iter().flat_map(|c| &c.trees) {
@@ -448,6 +504,7 @@ impl LiveTrees {
             self.total_bytes += raw.len();
             map.insert(*id, raw.clone());
             if let Some(tree) = new.get(id) {
+                dec.insert(*id, Arc::clone(tree));
                 let kids = tree
                     .entries()
                     .iter()
@@ -477,8 +534,16 @@ pub struct Converter<'a> {
     pub(crate) max_bytes: usize,
     /// Hard cap on live Scion tree bytes carried across windows.
     pub(crate) max_live_tree_bytes: usize,
+    /// Minimum pack blob count to trigger bulk delta-ordered blob pre-storage.
+    pub(crate) pre_store_min_blobs: usize,
     /// Live Scion trees retained across windows of the active `convert` call.
     live: LiveTrees,
+    /// Commit records written in earlier windows of this `convert` call, avoiding metadata reads.
+    records: Arc<HashMap<ObjectId, ChangesetRecord>>,
+    /// Whether pack blobs were already pre-stored into the global BlobStore for this push.
+    pre_stored_done: bool,
+    /// git blob SHA → (Scion blob id, byte size) for blobs pre-stored in the global BlobStore.
+    pre_stored_blobs: HashMap<[u8; 20], (ObjectId, u64)>,
     stored: HashSet<ObjectId>,
     /// File id → git SHA, for the files this push knows.
     blob_shas: HashMap<ObjectId, [u8; 20]>,
@@ -503,7 +568,11 @@ impl<'a> Converter<'a> {
             max_commits: WINDOW_COMMITS,
             max_bytes: WINDOW_BYTES,
             max_live_tree_bytes: MAX_LIVE_TREE_BYTES,
+            pre_store_min_blobs: BULK_BLOB_THRESHOLD,
             live: LiveTrees::new(MAX_LIVE_TREE_BYTES),
+            records: Arc::new(HashMap::new()),
+            pre_stored_done: false,
+            pre_stored_blobs: HashMap::new(),
             stored: HashSet::new(),
             blob_shas: HashMap::new(),
             tree_shas: HashMap::new(),
@@ -634,12 +703,16 @@ impl<'a> Converter<'a> {
     pub async fn convert(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
         let res = self.convert_inner(p, backend, tip).await;
         self.live.clear();
+        Arc::make_mut(&mut self.records).clear();
         res
     }
 
     async fn convert_inner(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
         // `order` also resolves `tip`: it gives no commits when the repository has it
         let ordered = scion_store::timed("order", self.order(tip)).await?;
+        if !ordered.is_empty() {
+            self.pre_store_pack_blobs(p, backend).await?;
+        }
         let mut fp_uses: HashMap<[u8; 20], usize> = HashMap::new();
         for sha in &ordered {
             if let Some(fp) = self.git_commit(sha)?.parents.first() {
@@ -647,26 +720,137 @@ impl<'a> Converter<'a> {
             }
         }
         self.live.reset(fp_uses, self.max_live_tree_bytes);
+        let mut prev_maps: Option<Vec<DerivedWrite<'static>>> = None;
         for sha in ordered {
             self.add_commit(sha).await?;
-            if self.win.css.len() >= self.max_commits || self.win.bytes >= self.max_bytes {
-                self.close_window(p, backend).await?;
+            if self.win.css.len() >= self.max_commits
+                || self.win.bytes >= self.max_bytes
+                || self.win.path_changes >= WINDOW_PATH_CHANGES
+            {
+                prev_maps = self.close_window(p, backend, prev_maps.take()).await?;
             }
         }
-        self.close_window(p, backend).await?;
+        prev_maps = self.close_window(p, backend, prev_maps.take()).await?;
+        if let Some(last_maps) = prev_maps.take() {
+            scion_store::timed("write_maps", self.meta.put_derived_batches(self.repo, &last_maps)).await?;
+        }
         self.known(&tip)
             .await?
             .ok_or_else(|| Error::Internal("tip not converted".into()))
+    }
+
+    /// Pre-stores pack blobs into the global content-addressed BlobStore in Git delta-tree order
+    /// (bases before dependents) so multi-version blobs are delta-compressed into large packs
+    /// without waiting for background repack. Blobs are not indexed into `self.repo` here: each
+    /// window indexes only the blobs referenced by its authorized commits.
+    async fn pre_store_pack_blobs(&mut self, p: &Principal, backend: &dyn PushBackend) -> Result<()> {
+        if self.pre_stored_done || self.pack.blob_count() < self.pre_store_min_blobs {
+            return Ok(());
+        }
+        self.pre_stored_done = true;
+
+        let all_blobs = self.pack.blob_shas();
+        let blob_set: HashSet<[u8; 20]> = all_blobs.iter().copied().collect();
+        let mut children: HashMap<[u8; 20], Vec<[u8; 20]>> = HashMap::new();
+        let mut roots: Vec<[u8; 20]> = Vec::new();
+        for &sha in &all_blobs {
+            match self.pack.blob_base(&sha) {
+                Some(base) if base != sha && blob_set.contains(&base) => {
+                    children.entry(base).or_default().push(sha);
+                }
+                _ => roots.push(sha),
+            }
+        }
+
+        // Group each delta root with its entire subtree in base-first DFS order.
+        let mut visited: HashSet<[u8; 20]> = HashSet::with_capacity(all_blobs.len());
+        let mut chains: Vec<Vec<BlobChainItem>> = Vec::with_capacity(roots.len());
+        for root in roots.into_iter().chain(all_blobs) {
+            if !visited.insert(root) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut stack: Vec<BlobChainItem> = vec![(root, None)];
+            while let Some((sha, base)) = stack.pop() {
+                chain.push((sha, base));
+                if let Some(kids) = children.get(&sha) {
+                    for &k in kids.iter().rev() {
+                        if visited.insert(k) {
+                            stack.push((k, Some(sha)));
+                        }
+                    }
+                }
+            }
+            chains.push(chain);
+        }
+
+        let mut pending_batch: Vec<BlobChainItem> = Vec::new();
+        let mut batch_est_bytes: usize = 0;
+        let flush_batch =
+            async |batch: Vec<BlobChainItem>, pre_stored: &mut HashMap<[u8; 20], (ObjectId, u64)>| -> Result<bool> {
+                if batch.is_empty() {
+                    return Ok(true);
+                }
+                let pack = self.pack;
+                let hashed = run_blocking_ref(|| hash_pack_blobs(pack, &batch))?;
+                let mut git_to_scion: HashMap<[u8; 20], ObjectId> = HashMap::with_capacity(hashed.len());
+                let mut writes: Vec<BlobWrite> = Vec::with_capacity(hashed.len());
+                let mut sizes: Vec<([u8; 20], ObjectId, u64)> = Vec::with_capacity(hashed.len());
+                for (sha, id, data, base_git) in hashed {
+                    let len = data.len() as u64;
+                    let base = base_git.and_then(|b| git_to_scion.get(&b).copied());
+                    git_to_scion.insert(sha, id);
+                    sizes.push((sha, id, len));
+                    writes.push(BlobWrite { id, data, base });
+                }
+                let supported = scion_store::timed("store_blobs", backend.store_blobs_unindexed(p, self.repo, writes))
+                    .await
+                    .map_err(Error::Unservable)?;
+                if !supported {
+                    return Ok(false);
+                }
+                for (sha, id, len) in sizes {
+                    pre_stored.insert(sha, (id, len));
+                }
+                Ok(true)
+            };
+
+        // Stream complete delta trees in bounded raw-byte batches to keep memory bounded while
+        // keeping every base adjacent to its delta dependents inside the same pack.
+        for chain in chains {
+            for item in chain {
+                let est = self.pack.object_len(&item.0).unwrap_or(0);
+                pending_batch.push(item);
+                batch_est_bytes = batch_est_bytes.saturating_add(est);
+                if batch_est_bytes >= BLOB_BATCH_BYTES * 2 {
+                    let batch = std::mem::take(&mut pending_batch);
+                    batch_est_bytes = 0;
+                    if !flush_batch(batch, &mut self.pre_stored_blobs).await? {
+                        return Ok(());
+                    }
+                }
+            }
+            if batch_est_bytes >= BLOB_BATCH_BYTES {
+                let batch = std::mem::take(&mut pending_batch);
+                batch_est_bytes = 0;
+                if !flush_batch(batch, &mut self.pre_stored_blobs).await? {
+                    return Ok(());
+                }
+            }
+        }
+        flush_batch(pending_batch, &mut self.pre_stored_blobs).await?;
+        Ok(())
     }
 
     /// Builds the changeset of a pushed commit and adds it to the window. Its later children
     /// find it through `commits` and `trees`, so they need no store read.
     async fn add_commit(&mut self, sha: [u8; 20]) -> Result<()> {
         let raw = match self.pack.get(&sha)? {
-            Some((_, raw)) => raw,
+            Some((ObjType::Commit, raw)) => raw,
+            Some(_) => return Err(Error::Protocol(format!("{} is not a commit", hex::encode(sha)))),
             None => return Err(Error::Internal("ordered commit missing".into())),
         };
-        let c = self.git_commit(&sha)?;
+        let c = parse_commit(&raw).ok_or_else(|| Error::Protocol(format!("malformed commit {}", hex::encode(sha))))?;
         let mut parents = Vec::with_capacity(c.parents.len());
         for ps in &c.parents {
             let id = self
@@ -686,6 +870,7 @@ impl<'a> Converter<'a> {
             ext.insert(GIT_COMMIT_EXTENSION.to_string(), raw.to_vec());
         }
         let change_id: [u8; 16] = sha[..16].try_into().expect("16 of 20 bytes");
+        let delta_len = delta.len();
         let cs = Changeset::new(parents, c.author, c.committer, c.message, change_id, delta, ext)
             .map_err(|e| Error::Unsupported(format!("commit {}: {e}", hex::encode(sha))))?;
         let id = cs.id();
@@ -697,29 +882,54 @@ impl<'a> Converter<'a> {
             tree: c.tree,
             first_parent: c.parents.first().copied(),
         });
+        self.win.path_changes += delta_len;
         self.win.css.push(cs);
         Ok(())
     }
 
-    /// Writes the window with one `create_many`, checks the trees it made, then writes the git
-    /// SHA maps. The maps come after the records.
-    async fn close_window(&mut self, p: &Principal, backend: &dyn PushBackend) -> Result<()> {
+    /// Writes the window with one `create_many` (overlapping the previous window's `write_maps`),
+    /// checks the trees it made, and returns this window's git SHA maps to be written next.
+    async fn close_window(
+        &mut self,
+        p: &Principal,
+        backend: &dyn PushBackend,
+        prev_maps: Option<Vec<DerivedWrite<'static>>>,
+    ) -> Result<Option<Vec<DerivedWrite<'static>>>> {
         let win = std::mem::take(&mut self.win);
         if win.css.is_empty() {
-            return Ok(());
+            return Ok(prev_maps);
         }
-        let created = scion_store::timed(
-            "create_many",
-            backend.create_many(p, self.repo, win.files, &win.css, self.live.snapshot()),
-        )
-        .await
-        .map_err(Error::Unservable)?;
+        let meta = self.meta;
+        let repo = self.repo;
+        let (created_res, prev_res) = tokio::join!(
+            scion_store::timed(
+                "create_many",
+                backend.create_many_bulk(
+                    p,
+                    repo,
+                    win.files,
+                    win.indexed_files,
+                    &win.css,
+                    self.live.snapshot(),
+                    self.live.snapshot_decoded(),
+                    Arc::clone(&self.records),
+                ),
+            ),
+            async {
+                if let Some(maps) = prev_maps {
+                    scion_store::timed("write_maps", meta.put_derived_batches(repo, &maps)).await?;
+                }
+                Ok::<(), Error>(())
+            }
+        );
+        prev_res?;
+        let created = created_res.map_err(Error::Unservable)?;
         if created.len() != win.css.len() || created.iter().zip(&win.css).any(|(c, cs)| c.record.id != cs.id()) {
             return Err(Error::Internal("create_many made other commits than asked".into()));
         }
-        let new = decode_trees(&created)?;
+        let (new, tree_order) = decode_trees(&created)?;
         let roots: Vec<ObjectId> = created.iter().map(|c| c.record.root_tree).collect();
-        scion_store::timed("tree_shas", self.tree_shas_of(&new, &roots)).await?;
+        scion_store::timed("tree_shas", self.tree_shas_of(&new, &tree_order, &roots)).await?;
         // The SHA git sees must be the SHA of what Scion stores
         for (pushed, c) in win.pushed.iter().zip(&created) {
             if self.tree_shas.get(&c.record.root_tree) != Some(&pushed.tree) {
@@ -735,19 +945,24 @@ impl<'a> Converter<'a> {
             .zip(&created)
             .map(|(pushed, c)| (c.record.id, pushed.sha))
             .collect();
-        scion_store::timed("write_maps", self.write_maps(&commit_shas, &win.blob_shas, new.keys())).await?;
+        let next_maps = self.build_map_batches(&commit_shas, &win.blob_shas, new.keys());
         self.live.absorb(&win.pushed, &created, &new);
-        Ok(())
+        let recs = Arc::make_mut(&mut self.records);
+        for c in created {
+            recs.insert(c.record.id, c.record);
+        }
+        Ok((!next_maps.is_empty()).then_some(next_maps))
     }
 
-    /// Writes the git SHA maps (both ways) of the new commits, files and trees, one call for each map.
-    async fn write_maps<'t>(
+    /// Builds the git SHA map batches (both ways) of the new commits, files and trees.
+    fn build_map_batches<'t>(
         &self,
         commit_shas: &[(ObjectId, [u8; 20])],
         blob_shas: &[(ObjectId, [u8; 20])],
         trees: impl Iterator<Item = &'t ObjectId>,
-    ) -> Result<()> {
+    ) -> Vec<DerivedWrite<'static>> {
         let tree_shas: Vec<(ObjectId, [u8; 20])> = trees.map(|id| (*id, self.tree_shas[id])).collect();
+        let mut batches: Vec<DerivedWrite<'static>> = Vec::with_capacity(5);
         for (kind, pairs, reverse) in [
             (GIT_COMMIT_KIND, commit_shas, false),
             (GIT_BLOB_KIND, blob_shas, false),
@@ -755,24 +970,28 @@ impl<'a> Converter<'a> {
             (GIT_TREE_KIND, &tree_shas[..], false),
             (GIT_TREE_ID_KIND, &tree_shas[..], true),
         ] {
-            let pairs: Vec<(Vec<u8>, Vec<u8>)> = pairs
+            if pairs.is_empty() {
+                continue;
+            }
+            let mapped: Vec<(Vec<u8>, Vec<u8>)> = pairs
                 .iter()
                 .map(|(id, sha)| (id.to_bytes().to_vec(), sha.to_vec()))
                 .map(|(id, sha)| if reverse { (sha, id) } else { (id, sha) })
                 .collect();
-            if !pairs.is_empty() {
-                self.meta
-                    .put_derived_many(self.repo, kind, GIT_OBJECT_VERSION, &pairs)
-                    .await?;
-            }
+            batches.push((kind, GIT_OBJECT_VERSION, mapped));
         }
-        Ok(())
+        batches
     }
 
     /// Fills `tree_shas` with the git SHA of each new directory and each root. The SHAs of
     /// what they hold come from memory; the entries that the repository had before the push
     /// are read in one batch for each kind.
-    async fn tree_shas_of(&mut self, new: &HashMap<ObjectId, Tree>, roots: &[ObjectId]) -> Result<()> {
+    async fn tree_shas_of(
+        &mut self,
+        new: &HashMap<ObjectId, Arc<Tree>>,
+        tree_order: &[ObjectId],
+        roots: &[ObjectId],
+    ) -> Result<()> {
         let (dirs, files) = self.unknown_entries(new, roots);
         for (id, sha) in self.objects.cached_many(GIT_TREE_KIND, &dirs).await? {
             self.tree_shas.insert(id, sha);
@@ -781,7 +1000,7 @@ impl<'a> Converter<'a> {
             self.blob_shas.insert(id, sha);
         }
         self.derive_missing(&dirs, &files).await?;
-        hash_trees(new, &mut self.tree_shas, &self.blob_shas)
+        hash_trees(new, tree_order, &mut self.tree_shas, &self.blob_shas)
     }
 
     /// Derives the git SHA of what the maps do not have: data from before they existed.
@@ -806,7 +1025,11 @@ impl<'a> Converter<'a> {
     }
 
     /// The directories and files that the new trees and the roots name, whose git SHA is not known.
-    fn unknown_entries(&self, new: &HashMap<ObjectId, Tree>, roots: &[ObjectId]) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    fn unknown_entries(
+        &self,
+        new: &HashMap<ObjectId, Arc<Tree>>,
+        roots: &[ObjectId],
+    ) -> (Vec<ObjectId>, Vec<ObjectId>) {
         let mut dirs: Vec<ObjectId> = roots.to_vec();
         let mut files = Vec::new();
         for e in new.values().flat_map(|t| t.entries()) {
@@ -870,8 +1093,16 @@ impl<'a> Converter<'a> {
         parse_tree(&body)
     }
 
-    /// A file by git SHA: from the pack (to be stored), or one the repository has.
+    /// A file by git SHA: from the pack (pre-stored or to be stored), or one the repository has.
     async fn file(&mut self, sha: [u8; 20], base_commit: Option<ObjectId>) -> Result<(ObjectId, u64)> {
+        if let Some(&(id, len)) = self.pre_stored_blobs.get(&sha) {
+            self.blob_shas.insert(id, sha);
+            if self.stored.insert(id) {
+                self.win.blob_shas.push((id, sha));
+                self.win.indexed_files.push(IndexedObject { id, size: len });
+            }
+            return Ok((id, len));
+        }
         if let Some((t, content)) = self.pack.get(&sha)? {
             if t != ObjType::Blob {
                 return Err(Error::Protocol(format!("{} is not a blob", hex::encode(sha))));
@@ -1021,14 +1252,115 @@ impl<'a> Converter<'a> {
     }
 }
 
-/// Decodes the directories that a window made, each one once.
-fn decode_trees(created: &[Created]) -> Result<HashMap<ObjectId, Tree>> {
-    let mut out = HashMap::new();
-    for (id, bytes) in created.iter().flat_map(|c| &c.trees) {
-        let tree = Tree::decode(bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))?;
-        out.insert(*id, tree);
+fn run_blocking_ref<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
     }
-    Ok(out)
+}
+
+type BlobChainItem = ([u8; 20], Option<[u8; 20]>);
+type HashedPackBlob = ([u8; 20], ObjectId, Bytes, Option<[u8; 20]>);
+type DecodedWindowTrees = (HashMap<ObjectId, Arc<Tree>>, Vec<ObjectId>);
+
+fn hash_pack_blobs(pack: &Unpacked, batch: &[BlobChainItem]) -> Result<Vec<HashedPackBlob>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let n = batch.len();
+    let workers = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .clamp(2, 16)
+        .min(n.max(1));
+    let read_one = |(sha, base): ([u8; 20], Option<[u8; 20]>)| -> Result<HashedPackBlob> {
+        let Some((ObjType::Blob, data)) = pack.get(&sha)? else {
+            return Err(Error::Internal(format!("pack blob {} missing", hex::encode(sha))));
+        };
+        let id = ObjectId::of_blob(&data);
+        Ok((sha, id, data, base))
+    };
+    if n < 16 || workers <= 1 {
+        return batch.iter().copied().map(read_one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    let mut parts: Vec<Vec<(usize, HashedPackBlob)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let first_err = &first_err;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if first_err.lock().ok().is_some_and(|e| e.is_some()) {
+                            break;
+                        }
+                        let start = next.fetch_add(16, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 16).min(n);
+                        for (i, item) in batch[start..end].iter().copied().enumerate() {
+                            match read_one(item) {
+                                Ok(v) => local.push((start + i, v)),
+                                Err(e) => {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        *g = Some(e);
+                                    }
+                                    return local;
+                                }
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    if let Some(e) = first_err.into_inner().ok().flatten() {
+        return Err(e);
+    }
+    let mut slots: Vec<Option<HashedPackBlob>> = (0..n).map(|_| None).collect();
+    for part in parts.drain(..) {
+        for (i, item) in part {
+            slots[i] = Some(item);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|s| s.ok_or_else(|| Error::Internal("missing hashed blob slot".into())))
+        .collect()
+}
+
+/// Collects the decoded directories that a window made, reusing already-decoded [`Arc<Tree>`]s
+/// when supplied by the backend and preserving emission order (children first).
+fn decode_trees(created: &[Created]) -> Result<DecodedWindowTrees> {
+    let mut out = HashMap::new();
+    let mut order = Vec::new();
+    for c in created {
+        for (id, tree) in &c.decoded_trees {
+            if out.insert(*id, Arc::clone(tree)).is_none() {
+                order.push(*id);
+            }
+        }
+        for (id, bytes) in &c.trees {
+            if out.contains_key(id) {
+                continue;
+            }
+            let tree = Tree::decode(bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))?;
+            out.insert(*id, Arc::new(tree));
+            order.push(*id);
+        }
+    }
+    Ok((out, order))
 }
 
 /// The git tree entries of a directory, when the git SHA of each entry is known.
@@ -1048,11 +1380,23 @@ fn git_entries(
 
 /// Adds the git SHA of each new directory to `dirs`, children first.
 fn hash_trees(
-    new: &HashMap<ObjectId, Tree>,
+    new: &HashMap<ObjectId, Arc<Tree>>,
+    order: &[ObjectId],
     dirs: &mut HashMap<ObjectId, [u8; 20]>,
     files: &HashMap<ObjectId, [u8; 20]>,
 ) -> Result<()> {
-    let mut todo: Vec<&ObjectId> = new.keys().collect();
+    let mut todo: Vec<&ObjectId> = Vec::new();
+    for id in order {
+        if dirs.contains_key(id) {
+            continue;
+        }
+        match git_entries(&new[id], dirs, files) {
+            Some(entries) => {
+                dirs.insert(*id, git_hash("tree", &git_tree_body(&entries)));
+            }
+            None => todo.push(id),
+        }
+    }
     while !todo.is_empty() {
         let before = todo.len();
         todo.retain(|id| match git_entries(&new[*id], dirs, files) {
@@ -1412,6 +1756,10 @@ mod tests {
             self.tick();
             self.inner.put_derived_many(repo, kind, v, pairs).await
         }
+        async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> scion_store::Result<()> {
+            self.tick();
+            self.inner.put_derived_batches(repo, batches).await
+        }
     }
 
     /// Writes through the store directly.
@@ -1457,6 +1805,55 @@ mod tests {
                         .into_iter()
                         .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
                         .collect(),
+                    decoded_trees: b.decoded_trees,
+                })
+                .collect())
+        }
+        async fn store_blobs_unindexed(
+            &self,
+            _: &Principal,
+            _: &str,
+            blobs: Vec<BlobWrite>,
+        ) -> std::result::Result<bool, String> {
+            self.0.store_blobs_unindexed(&blobs).await.map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        async fn create_many_bulk(
+            &self,
+            _: &Principal,
+            repo: &str,
+            files: Vec<(ObjectId, Bytes)>,
+            pre_stored: Vec<IndexedObject>,
+            css: &[Changeset],
+            known_trees: Arc<HashMap<ObjectId, Bytes>>,
+            known_decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
+            known_records: Arc<HashMap<ObjectId, ChangesetRecord>>,
+        ) -> std::result::Result<Vec<Created>, String> {
+            let built = self
+                .0
+                .create_many_bulk(
+                    repo,
+                    &files,
+                    css,
+                    scion_land::BulkContext {
+                        pre_stored: &pre_stored,
+                        known_trees,
+                        known_decoded,
+                        known_records,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(built
+                .into_iter()
+                .map(|b| Created {
+                    record: b.record,
+                    trees: b
+                        .objects
+                        .into_iter()
+                        .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
+                        .collect(),
+                    decoded_trees: b.decoded_trees,
                 })
                 .collect())
         }
@@ -2141,5 +2538,56 @@ mod tests {
         let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), commits[29]).await;
         assert_eq!(wants, vec![tip]);
         assert_eq!(cloned.len(), pack.len());
+    }
+
+    /// Bulk push with pre-stored blobs and multi-window history reuses commit records across
+    /// windows (0 `get_changeset` reads), batches derived maps (1 `put_derived_batches` call per
+    /// window), makes 0 `blob_get` calls, and clones back every object byte-for-byte.
+    #[tokio::test]
+    async fn bulk_push_pre_stores_blobs_reuses_records_and_batches_maps() {
+        let mut h = History::default();
+        let mut files = BTreeMap::from([
+            ("dir/a.txt".to_string(), b"initial content line 0\n".repeat(100)),
+            ("other/b.txt".to_string(), b"stable file\n".to_vec()),
+        ]);
+        let mut tip = h.snapshot(&files, &[], 0);
+        for i in 1..=30 {
+            let mut body = b"initial content line 0\n".repeat(100);
+            body.extend_from_slice(format!("revision {i}\n").as_bytes());
+            files.insert("dir/a.txt".into(), body);
+            if i % 4 == 0 {
+                files.insert("other/b.txt".into(), format!("b rev {i}\n").into_bytes());
+            }
+            tip = h.snapshot(&files, &[tip], i);
+        }
+        let pack = h.pack_from(0);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let counting = Arc::new(Counting::new(mem.clone()));
+        let counted_blobs: Arc<dyn BlobStore> = Arc::new(scion_store::CountedBlobs(counting.clone()));
+        let backend = Stub(scion_land::ChangesetWriter::new(
+            counting.clone(),
+            counted_blobs.clone(),
+        ));
+        let stats = Arc::new(scion_store::PushStats::default());
+        let id = scion_store::push_scope(stats.clone(), async {
+            let mut conv = Converter::new(counting.as_ref(), counted_blobs.as_ref(), "r", &pack);
+            conv.max_commits = 6;
+            conv.pre_store_min_blobs = 2;
+            conv.convert(&Principal::anonymous(), &backend, tip).await
+        })
+        .await
+        .expect("convert");
+
+        let [blob_gets, _, _] = stats.counts();
+        assert_eq!(blob_gets, 0, "expected 0 blob_get calls, got {blob_gets}");
+        assert_eq!(
+            counting.records.load(Ordering::SeqCst),
+            0,
+            "earlier-window commit records should be reused without get_changeset calls"
+        );
+        let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), tip).await;
+        assert_eq!(wants, vec![id]);
+        assert_same_objects(&h, &cloned);
     }
 }

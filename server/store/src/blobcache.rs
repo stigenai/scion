@@ -16,7 +16,7 @@ use scion_flight::Group;
 use scion_object::ObjectId;
 use tokio::sync::Semaphore;
 
-use crate::{BlobStore, Error, Result};
+use crate::{BlobStore, BlobWrite, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobCacheConfig {
@@ -102,6 +102,17 @@ impl BlobStore for CachedBlobs {
         self.inner.put_many(objects).await?;
         for (id, data) in objects {
             self.remember(*id, data);
+        }
+        Ok(())
+    }
+
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        self.inner.put_many_with_bases(objects).await?;
+        // Avoid thrashing the bounded L3 read cache with thousands of historical import objects.
+        if objects.len() <= 256 {
+            for o in objects {
+                self.remember(o.id, &o.data);
+            }
         }
         Ok(())
     }

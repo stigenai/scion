@@ -1319,6 +1319,7 @@ mod tests {
                         .into_iter()
                         .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
                         .collect(),
+                    decoded_trees: b.decoded_trees,
                 })
                 .collect())
         }

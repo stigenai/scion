@@ -7,10 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use scion_object::ObjectId;
 use scion_store::{
-    ChangesetRecord, CommitBatch, Error, IdempotencyRecord, IndexedObject, LandedChange, Lease, MetaStore, OrgMember,
-    OrgRecord, PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction, RedactionFilter, RefEvent,
-    RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result, TagAnnotation, TokenRecord,
-    prefix_upper_bound, validate_repo_name,
+    ChangesetRecord, CommitBatch, DerivedWrite, Error, IdempotencyRecord, IndexedObject, LandedChange, Lease,
+    MetaStore, OrgMember, OrgRecord, PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction,
+    RedactionFilter, RefEvent, RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result,
+    TagAnnotation, TokenRecord, prefix_upper_bound, validate_repo_name,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -1218,8 +1218,18 @@ impl MetaStore for PgMetaStore {
         if objects.is_empty() {
             return Ok(());
         }
-        let (mut ids, mut offsets, mut lens, mut bases) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for o in objects {
+        // Sort by PK `id` for sequential B-tree inserts; keep last entry on duplicate id.
+        let mut sorted: Vec<(usize, &PackedObject)> = objects.iter().enumerate().collect();
+        sorted.sort_by(|(ia, a), (ib, b)| a.id.to_bytes().cmp(&b.id.to_bytes()).then(ib.cmp(ia)));
+        sorted.dedup_by(|a, b| a.1.id == b.1.id);
+        let n = sorted.len();
+        let (mut ids, mut offsets, mut lens, mut bases) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for (_, o) in sorted {
             ids.push(o.id.to_bytes().to_vec());
             offsets.push(pack_range_to_db(o.offset)?);
             lens.push(pack_range_to_db(o.len)?);
@@ -1497,16 +1507,27 @@ impl MetaStore for PgMetaStore {
         insert_derived(&self.pool, repo, kind, version, entries).await
     }
 
+    async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> Result<()> {
+        if batches.iter().all(|(_, _, entries)| entries.is_empty()) {
+            return Ok(());
+        }
+        insert_derived_batches(&self.pool, repo, batches).await
+    }
+
     /// One transaction for the four metadata writes of a window: one WAL flush, all or nothing.
     async fn put_commit_batch(&self, repo: &str, batch: &CommitBatch<'_>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(|e| backend("begin commit batch", e))?;
-        insert_objects(&mut *tx, repo, batch.objects).await?;
-        insert_paths(&mut *tx, repo, batch.paths).await?;
-        insert_changesets(&mut *tx, repo, batch.records).await?;
-        for (kind, version, entries) in batch.derived {
-            if !entries.is_empty() {
-                insert_derived(&mut *tx, repo, kind, *version, entries).await?;
-            }
+        let repo_id: i64 = sqlx::query_scalar("SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL")
+            .bind(repo)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| backend("lookup repo", e))?
+            .ok_or_else(|| Error::RepoNotFound(repo.to_owned()))?;
+        insert_objects_by_id(&mut *tx, repo_id, batch.objects).await?;
+        insert_paths_by_id(&mut *tx, repo_id, batch.paths).await?;
+        insert_changesets_by_id(&mut *tx, repo_id, batch.records).await?;
+        if batch.derived.iter().any(|(_, _, entries)| !entries.is_empty()) {
+            insert_derived_batches_by_id(&mut *tx, repo_id, batch.derived).await?;
         }
         tx.commit().await.map_err(|e| backend("commit commit batch", e))
     }
@@ -1537,9 +1558,17 @@ impl MetaStore for PgMetaStore {
 }
 
 // The statements below take an executor, so a single call and a transaction share them.
+fn sorted_objects(objects: &[IndexedObject]) -> Result<(Vec<Vec<u8>>, Vec<i64>)> {
+    let mut sorted: Vec<IndexedObject> = objects.to_vec();
+    sorted.sort_unstable_by_key(|o| o.id.to_bytes());
+    sorted.dedup_by_key(|o| o.id);
+    let ids: Vec<Vec<u8>> = sorted.iter().map(|o| o.id.to_bytes().to_vec()).collect();
+    let sizes = sorted.iter().map(|o| size_to_db(o.size)).collect::<Result<Vec<_>>>()?;
+    Ok((ids, sizes))
+}
+
 async fn insert_objects(ex: impl sqlx::PgExecutor<'_>, repo: &str, objects: &[IndexedObject]) -> Result<()> {
-    let ids: Vec<Vec<u8>> = objects.iter().map(|o| o.id.to_bytes().to_vec()).collect();
-    let sizes = objects.iter().map(|o| size_to_db(o.size)).collect::<Result<Vec<_>>>()?;
+    let (ids, sizes) = sorted_objects(objects)?;
     let sql = repo_insert(
         "objects_index (repo_id, id, size)",
         "u.id, u.size FROM r, UNNEST($2::bytea[], $3::int8[]) AS u (id, size)",
@@ -1555,17 +1584,49 @@ async fn insert_objects(ex: impl sqlx::PgExecutor<'_>, repo: &str, objects: &[In
     repo_found(n, repo)
 }
 
-async fn insert_changesets(ex: impl sqlx::PgExecutor<'_>, repo: &str, recs: &[ChangesetRecord]) -> Result<()> {
+async fn insert_objects_by_id(ex: impl sqlx::PgExecutor<'_>, repo_id: i64, objects: &[IndexedObject]) -> Result<()> {
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let (ids, sizes) = sorted_objects(objects)?;
+    sqlx::query(
+        "INSERT INTO objects_index (repo_id, id, size) \
+         SELECT $1, u.id, u.size FROM UNNEST($2::bytea[], $3::int8[]) AS u (id, size) \
+         ON CONFLICT (repo_id, id) DO NOTHING",
+    )
+    .bind(repo_id)
+    .bind(ids)
+    .bind(sizes)
+    .execute(ex)
+    .await
+    .map_err(|e| backend("index objects", e))?;
+    Ok(())
+}
+
+type ChangesetColumns = (
+    Vec<Vec<u8>>,
+    Vec<Vec<u8>>,
+    Vec<Option<Vec<u8>>>,
+    Vec<i64>,
+    Vec<Vec<u8>>,
+    Vec<i64>,
+    Vec<Option<Vec<u8>>>,
+);
+
+fn sorted_changesets(recs: &[ChangesetRecord]) -> Result<ChangesetColumns> {
+    let mut sorted: Vec<&ChangesetRecord> = recs.iter().collect();
+    sorted.sort_by_key(|r| r.id.to_bytes());
+    let n = sorted.len();
     let (mut ids, mut roots, mut firsts, mut gens, mut parents, mut depths, mut jumps) = (
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
     );
-    for r in recs {
+    for r in sorted {
         ids.push(r.id.to_bytes().to_vec());
         roots.push(r.root_tree.to_bytes().to_vec());
         firsts.push(r.first_parent().map(|p| p.to_bytes().to_vec()));
@@ -1574,6 +1635,11 @@ async fn insert_changesets(ex: impl sqlx::PgExecutor<'_>, repo: &str, recs: &[Ch
         depths.push(version_to_db(r.fp_depth)?);
         jumps.push(r.fp_jump.map(|j| j.to_bytes().to_vec()));
     }
+    Ok((ids, roots, firsts, gens, parents, depths, jumps))
+}
+
+async fn insert_changesets(ex: impl sqlx::PgExecutor<'_>, repo: &str, recs: &[ChangesetRecord]) -> Result<()> {
+    let (ids, roots, firsts, gens, parents, depths, jumps) = sorted_changesets(recs)?;
     let sql = repo_insert(
         "changesets (repo_id, cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump)",
         "u.* FROM r, UNNEST($2::bytea[], $3::bytea[], $4::bytea[], $5::int8[], $6::bytea[], $7::int8[], \
@@ -1595,21 +1661,70 @@ async fn insert_changesets(ex: impl sqlx::PgExecutor<'_>, repo: &str, recs: &[Ch
     repo_found(n, repo)
 }
 
+async fn insert_changesets_by_id(ex: impl sqlx::PgExecutor<'_>, repo_id: i64, recs: &[ChangesetRecord]) -> Result<()> {
+    if recs.is_empty() {
+        return Ok(());
+    }
+    let (ids, roots, firsts, gens, parents, depths, jumps) = sorted_changesets(recs)?;
+    sqlx::query(
+        "INSERT INTO changesets (repo_id, cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump) \
+         SELECT $1, u.* FROM UNNEST($2::bytea[], $3::bytea[], $4::bytea[], $5::int8[], $6::bytea[], $7::int8[], \
+              $8::bytea[]) AS u \
+         ON CONFLICT (repo_id, cs_id) DO NOTHING",
+    )
+    .bind(repo_id)
+    .bind(ids)
+    .bind(roots)
+    .bind(firsts)
+    .bind(gens)
+    .bind(parents)
+    .bind(depths)
+    .bind(jumps)
+    .execute(ex)
+    .await
+    .map_err(|e| backend("put changesets", e))?;
+    Ok(())
+}
+
+type PathColumns = (Vec<String>, Vec<Vec<u8>>, Vec<i64>, Vec<bool>);
+
+fn sorted_paths(entries: &[(ObjectId, u64, Vec<PathChange>)]) -> Result<PathColumns> {
+    let total: usize = entries.iter().map(|(_, _, c)| c.len()).sum();
+    let mut rows: Vec<(&str, i64, ObjectId, bool)> = Vec::with_capacity(total);
+    for (cs, generation, changes) in entries {
+        let generation = version_to_db(*generation)?;
+        for c in changes {
+            rows.push((c.path.as_str(), generation, *cs, c.deleted));
+        }
+    }
+    // Primary key is (repo_id, path COLLATE "C", generation, cs_id): sort to match it.
+    rows.sort_unstable_by(|a, b| {
+        a.0.as_bytes()
+            .cmp(b.0.as_bytes())
+            .then(a.1.cmp(&b.1))
+            .then(a.2.to_bytes().cmp(&b.2.to_bytes()))
+    });
+    let (mut paths, mut css, mut gens, mut deleted) = (
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+    );
+    for (p, g, cs, del) in rows {
+        paths.push(p.to_owned());
+        css.push(cs.to_bytes().to_vec());
+        gens.push(g);
+        deleted.push(del);
+    }
+    Ok((paths, css, gens, deleted))
+}
+
 async fn insert_paths(
     ex: impl sqlx::PgExecutor<'_>,
     repo: &str,
     entries: &[(ObjectId, u64, Vec<PathChange>)],
 ) -> Result<()> {
-    let (mut paths, mut css, mut gens, mut deleted) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (cs, generation, changes) in entries {
-        let generation = version_to_db(*generation)?;
-        for c in changes {
-            paths.push(c.path.clone());
-            css.push(cs.to_bytes().to_vec());
-            gens.push(generation);
-            deleted.push(c.deleted);
-        }
-    }
+    let (paths, css, gens, deleted) = sorted_paths(entries)?;
     let sql = repo_insert(
         "path_changes (repo_id, path, cs_id, generation, deleted)",
         "u.* FROM r, UNNEST($2::text[], $3::bytea[], $4::int8[], $5::bool[]) AS u",
@@ -1627,6 +1742,31 @@ async fn insert_paths(
     repo_found(n, repo)
 }
 
+async fn insert_paths_by_id(
+    ex: impl sqlx::PgExecutor<'_>,
+    repo_id: i64,
+    entries: &[(ObjectId, u64, Vec<PathChange>)],
+) -> Result<()> {
+    let (paths, css, gens, deleted) = sorted_paths(entries)?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) \
+         SELECT $1, u.* FROM UNNEST($2::text[], $3::bytea[], $4::int8[], $5::bool[]) AS u \
+         ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING",
+    )
+    .bind(repo_id)
+    .bind(paths)
+    .bind(css)
+    .bind(gens)
+    .bind(deleted)
+    .execute(ex)
+    .await
+    .map_err(|e| backend("index paths", e))?;
+    Ok(())
+}
+
 async fn insert_derived(
     ex: impl sqlx::PgExecutor<'_>,
     repo: &str,
@@ -1634,7 +1774,15 @@ async fn insert_derived(
     version: u32,
     entries: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<()> {
-    let (keys, values): (Vec<&[u8]>, Vec<&[u8]>) = entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).unzip();
+    let mut rows: Vec<(usize, &[u8], &[u8])> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| (i, k.as_slice(), v.as_slice()))
+        .collect();
+    // Sort by PK `key`, preserving first occurrence on duplicates.
+    rows.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+    rows.dedup_by(|a, b| a.1 == b.1);
+    let (keys, values): (Vec<&[u8]>, Vec<&[u8]>) = rows.into_iter().map(|(_, k, v)| (k, v)).unzip();
     let sql = repo_insert(
         "derived (repo_id, kind, version, key, value)",
         "$2, $3, u.k, u.v FROM r, UNNEST($4::bytea[], $5::bytea[]) AS u (k, v)",
@@ -1650,6 +1798,90 @@ async fn insert_derived(
         .await
         .map_err(|e| backend("put derived", e))?;
     repo_found(n, repo)
+}
+
+type DerivedBatchColumns<'a> = (Vec<&'a str>, Vec<i32>, Vec<&'a [u8]>, Vec<&'a [u8]>);
+type DerivedRow<'a> = (usize, &'a str, i32, &'a [u8], &'a [u8]);
+
+fn sorted_derived_batches<'a>(batches: &'a [DerivedWrite<'a>]) -> DerivedBatchColumns<'a> {
+    let total: usize = batches.iter().map(|(_, _, e)| e.len()).sum();
+    let mut rows: Vec<DerivedRow<'a>> = Vec::with_capacity(total);
+    let mut seq = 0usize;
+    for (kind, version, entries) in batches {
+        let ver = i32::try_from(*version).unwrap_or(i32::MAX);
+        for (k, v) in entries {
+            rows.push((seq, *kind, ver, k.as_slice(), v.as_slice()));
+            seq += 1;
+        }
+    }
+    // Primary key is (repo_id, kind, version, key): sort to match it, keeping first on duplicates.
+    rows.sort_by(|a, b| {
+        a.1.as_bytes()
+            .cmp(b.1.as_bytes())
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(b.3))
+            .then(a.0.cmp(&b.0))
+    });
+    rows.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3);
+    let n = rows.len();
+    let (mut kinds, mut versions, mut keys, mut values) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for (_, kind, ver, k, v) in rows {
+        kinds.push(kind);
+        versions.push(ver);
+        keys.push(k);
+        values.push(v);
+    }
+    (kinds, versions, keys, values)
+}
+
+async fn insert_derived_batches(ex: impl sqlx::PgExecutor<'_>, repo: &str, batches: &[DerivedWrite<'_>]) -> Result<()> {
+    let (kinds, versions, keys, values) = sorted_derived_batches(batches);
+    let sql = repo_insert(
+        "derived (repo_id, kind, version, key, value)",
+        "u.knd, u.ver, u.k, u.v FROM r, UNNEST($2::text[], $3::int4[], $4::bytea[], $5::bytea[]) AS u (knd, ver, k, v)",
+        "ON CONFLICT (repo_id, kind, version, key) DO NOTHING",
+    );
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(repo)
+        .bind(kinds)
+        .bind(versions)
+        .bind(keys)
+        .bind(values)
+        .fetch_one(ex)
+        .await
+        .map_err(|e| backend("put derived", e))?;
+    repo_found(n, repo)
+}
+
+async fn insert_derived_batches_by_id(
+    ex: impl sqlx::PgExecutor<'_>,
+    repo_id: i64,
+    batches: &[DerivedWrite<'_>],
+) -> Result<()> {
+    let (kinds, versions, keys, values) = sorted_derived_batches(batches);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO derived (repo_id, kind, version, key, value) \
+         SELECT $1, u.knd, u.ver, u.k, u.v \
+         FROM UNNEST($2::text[], $3::int4[], $4::bytea[], $5::bytea[]) AS u (knd, ver, k, v) \
+         ON CONFLICT (repo_id, kind, version, key) DO NOTHING",
+    )
+    .bind(repo_id)
+    .bind(kinds)
+    .bind(versions)
+    .bind(keys)
+    .bind(values)
+    .execute(ex)
+    .await
+    .map_err(|e| backend("put derived", e))?;
+    Ok(())
 }
 
 /// One statement that inserts rows for the live repo named by `$1` (CTE `r`) and returns the number of

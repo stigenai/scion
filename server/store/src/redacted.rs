@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use scion_object::{ObjectId, ObjectKind};
 
-use crate::{BlobStore, Error, MetaStore, Redaction, Result};
+use crate::{BlobStore, BlobWrite, Error, MetaStore, Redaction, Result};
 
 /// 只有 blob（文件内容）可以 redact：目录树和提交对象是历史结构，redact 它们会让检出和查询失效。
 pub fn redactable(id: &ObjectId) -> bool {
@@ -49,6 +49,10 @@ impl BlobStore for RedactedBlobs {
 
     async fn put_many(&self, objects: &[(ObjectId, Bytes)]) -> Result<()> {
         self.inner.put_many(objects).await
+    }
+
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        self.inner.put_many_with_bases(objects).await
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>> {

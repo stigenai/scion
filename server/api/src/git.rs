@@ -141,6 +141,59 @@ impl scion_git::receive::PushBackend for PushBackend {
                     .into_iter()
                     .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
                     .collect(),
+                decoded_trees: b.decoded_trees,
+            })
+            .collect())
+    }
+
+    async fn store_blobs_unindexed(
+        &self,
+        p: &scion_auth::Principal,
+        repo: &str,
+        blobs: Vec<scion_store::BlobWrite>,
+    ) -> Result<bool, String> {
+        self.write
+            .store_blobs_unindexed_as(p, repo, &blobs)
+            .await
+            .map_err(reason)?;
+        Ok(true)
+    }
+
+    async fn create_many_bulk(
+        &self,
+        p: &scion_auth::Principal,
+        repo: &str,
+        files: Vec<(scion_object::ObjectId, Bytes)>,
+        pre_stored: Vec<scion_store::IndexedObject>,
+        css: &[scion_object::Changeset],
+        known_trees: Arc<HashMap<scion_object::ObjectId, Bytes>>,
+        known_decoded: Arc<HashMap<scion_object::ObjectId, Arc<scion_object::Tree>>>,
+        known_records: Arc<HashMap<scion_object::ObjectId, scion_store::ChangesetRecord>>,
+    ) -> Result<Vec<scion_git::receive::Created>, String> {
+        let built = self
+            .write
+            .create_many_bulk_as(
+                p,
+                repo,
+                &files,
+                &pre_stored,
+                css,
+                known_trees,
+                known_decoded,
+                known_records,
+            )
+            .await
+            .map_err(reason)?;
+        Ok(built
+            .into_iter()
+            .map(|b| scion_git::receive::Created {
+                record: b.record,
+                trees: b
+                    .objects
+                    .into_iter()
+                    .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
+                    .collect(),
+                decoded_trees: b.decoded_trees,
             })
             .collect())
     }
