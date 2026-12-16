@@ -29,6 +29,7 @@ pub use provider::{Detected, S3Provider, detect};
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -121,6 +122,7 @@ fn s3_credentials(cfg: &S3Config) -> Result<AmazonS3Builder> {
 #[cfg(test)]
 mod credential_tests;
 
+#[derive(Clone)]
 pub struct ObjectBlobStore {
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -129,7 +131,7 @@ pub struct ObjectBlobStore {
     /// S3 后端的服务信息；本地目录为 None。
     s3: Option<S3Target>,
     /// Where packed objects live; None stores every object loose.
-    packs: Option<Packs>,
+    packs: Option<Arc<Packs>>,
 }
 
 /// The pack index, and a cache of locations already looked up (packed objects never move, except
@@ -333,6 +335,8 @@ const REPACK_MAX_OBJECT: usize = 8 << 20;
 const REPACK_TARGET: usize = 64 << 20;
 /// Objects repack reads at the same time.
 const REPACK_PARALLEL: usize = 32;
+/// Uncompressed objects repack keeps in memory to reuse as delta bases.
+const REPACK_RAW_CACHE: u64 = 256 << 20;
 /// Loose objects written at the same time.
 const PARALLEL_PUTS: usize = 16;
 /// How many ids one pack location lookup of [`BlobStore::prefetch`] asks for.
@@ -410,7 +414,7 @@ impl ObjectBlobStore {
 
     /// Stores objects written together in packs, with their locations in `index`.
     pub fn with_packs(mut self, index: Arc<dyn MetaStore>) -> Self {
-        self.packs = Some(Packs {
+        self.packs = Some(Arc::new(Packs {
             index,
             locations: Cache::new(LOCATION_CACHE),
             learned: Cache::new(LOCATION_CACHE / 16),
@@ -429,7 +433,7 @@ impl ObjectBlobStore {
                 .build(),
             block_flight: scion_flight::Group::new(),
             trailer_flight: scion_flight::Group::new(),
-        });
+        }));
         self
     }
 
@@ -935,27 +939,79 @@ impl ObjectBlobStore {
     /// newer versions (so the versions read most are stored whole), and come before the objects
     /// stored against them.
     pub async fn repack(&self, items: &[RepackItem]) -> Result<RepackStats> {
+        self.repack_inner(items, REPACK_RAW_CACHE, None).await
+    }
+
+    /// Same as [`ObjectBlobStore::repack`], incrementing `progress` as items are processed so a
+    /// caller can distinguish an active repack from a stalled one.
+    pub async fn repack_with_progress(&self, items: &[RepackItem], progress: &AtomicU64) -> Result<RepackStats> {
+        self.repack_inner(items, REPACK_RAW_CACHE, Some(progress)).await
+    }
+
+    #[cfg(test)]
+    async fn repack_with_raw_cache(&self, items: &[RepackItem], raw_cache: u64) -> Result<RepackStats> {
+        self.repack_inner(items, raw_cache, None).await
+    }
+
+    async fn repack_inner(
+        &self,
+        items: &[RepackItem],
+        raw_cache: u64,
+        progress: Option<&AtomicU64>,
+    ) -> Result<RepackStats> {
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         let packs = self
             .packs
             .as_ref()
             .ok_or_else(|| Error::Backend("repacking needs packs (SCION_BLOB_PACKS)".into()))?;
         let mut stats = RepackStats::default();
+        if items.is_empty() {
+            return Ok(stats);
+        }
         // Chain length of each object packed so far (0: stored whole)
         let mut depth: std::collections::HashMap<ObjectId, u8> = std::collections::HashMap::new();
         // Objects stored as they are whose bytes start like a zstd frame or a delta: deltas name
         // them by id, since a base read by where it is cannot be told apart by its id
         let mut ambiguous = std::collections::HashSet::new();
         let raw: Cache<ObjectId, Bytes> = Cache::builder()
-            .max_capacity(256 << 20)
+            .max_capacity(raw_cache)
             .weigher(|_, b: &Bytes| u32::try_from(b.len()).unwrap_or(u32::MAX))
             .build();
-        let reads: Vec<_> = items
-            .iter()
-            .map(|it| async move { (it, self.get(&it.id).await) })
-            .collect();
-        let mut reads = futures::stream::iter(reads).buffered(REPACK_PARALLEL);
+        // Spawn prefetch reads on independent tasks behind a bounded channel so a singleflight
+        // leader in `block_flight` / `trailer_flight` always makes progress even while this loop
+        // awaits a delta-base read (`self.get(&b).await`) instead of polling the prefetch stream.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(REPACK_PARALLEL.saturating_sub(1).max(1));
+        let owned_items = items.to_vec();
+        let reader_base = self.clone();
+        let _feeder = AbortOnDrop(tokio::spawn(async move {
+            for item in owned_items {
+                let Ok(permit) = tx.reserve().await else {
+                    break;
+                };
+                let reader = reader_base.clone();
+                let task = AbortOnDrop(tokio::spawn(async move {
+                    let data = reader.get(&item.id).await;
+                    (item, data)
+                }));
+                permit.send(task);
+            }
+        }));
         let mut builder = pack::PackBuilder::new();
-        while let Some((item, data)) = reads.next().await {
+        while let Some(mut task) = rx.recv().await {
+            let (item, data) = match (&mut task.0).await {
+                Ok(v) => v,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => return Err(Error::Backend("repack prefetch task cancelled".into())),
+            };
+            if let Some(p) = progress {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
             let Some(data) = data? else {
                 stats.missing += 1;
                 continue;
@@ -1018,6 +1074,16 @@ impl ObjectBlobStore {
     /// packed. Packs younger than `min_age` are kept: a writer may not have recorded their
     /// locations yet.
     pub async fn prune(&self, min_age: std::time::Duration) -> Result<PruneStats> {
+        self.prune_inner(min_age, None).await
+    }
+
+    /// Same as [`ObjectBlobStore::prune`], incrementing `progress` as packs and loose objects are
+    /// inspected.
+    pub async fn prune_with_progress(&self, min_age: std::time::Duration, progress: &AtomicU64) -> Result<PruneStats> {
+        self.prune_inner(min_age, Some(progress)).await
+    }
+
+    async fn prune_inner(&self, min_age: std::time::Duration, progress: Option<&AtomicU64>) -> Result<PruneStats> {
         let packs = self
             .packs
             .as_ref()
@@ -1027,6 +1093,9 @@ impl ObjectBlobStore {
         let listed = self.list(&format!("{}packs/", self.prefix)).await?;
         let mut removed = Vec::new();
         for meta in listed {
+            if let Some(p) = progress {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
             let Some(name) = pack_name(meta.location.as_ref()) else {
                 continue;
             };
@@ -1065,6 +1134,9 @@ impl ObjectBlobStore {
         packs.index.delete_packs(&removed).await?;
         let loose = self.list(&format!("{}objects/", self.prefix)).await?;
         for chunk in loose.chunks(500) {
+            if let Some(p) = progress {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
             let ids: Vec<(ObjectId, &object_store::ObjectMeta)> = chunk
                 .iter()
                 .filter_map(|m| Some((loose_id(m.location.as_ref())?, m)))
@@ -2441,6 +2513,157 @@ mod tests {
             plain.prune(std::time::Duration::ZERO).await,
             Err(Error::Backend(_))
         ));
+    }
+
+    #[derive(Debug)]
+    struct DelayBlockReads {
+        inner: Arc<dyn ObjectStore>,
+        delay: std::time::Duration,
+    }
+
+    impl std::fmt::Display for DelayBlockReads {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "delay-blocks({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DelayBlockReads {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if matches!(options.range, Some(object_store::GetRange::Bounded(_))) {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Regression test (ent-bz89): when a delta base is evicted from repack's raw cache and shares
+    /// a `(pack, block)` key with an in-flight prefetched item in `block_flight`, repack must not
+    /// deadlock waiting on an unpolled singleflight leader.
+    #[tokio::test]
+    async fn repack_does_not_deadlock_on_shared_pack_block_after_raw_cache_eviction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (s, index) = packed(dir.path());
+
+        // Pack P > PACK_TAIL_READ (64 KiB) so it is read through block_flight, while base and tail
+        // both live in block 0 (0..PACK_BLOCK).
+        let base_data = text(400);
+        let base_id = ObjectId::of_blob(&base_data);
+        let mut pack_objs = vec![(base_id, base_data.clone())];
+        for i in 0..8usize {
+            let mut pad = noise(10_000).to_vec();
+            pad[0] = i as u8;
+            let d = Bytes::from(pad);
+            pack_objs.push((ObjectId::of_blob(&d), d));
+        }
+        let tail_data = Bytes::from(format!("tail-in-same-block\n{}", String::from_utf8_lossy(&text(50))));
+        let tail_id = ObjectId::of_blob(&tail_data);
+        pack_objs.push((tail_id, tail_data.clone()));
+        s.put_many(&pack_objs).await.expect("pack P");
+
+        // Loose fillers push `tail_id` past the initial REPACK_PARALLEL window and exceed the small
+        // raw cache so moka evicts `base_id` before `child_id` is processed, while `tail_id` holds
+        // Claim::Leader on (P, 0) in block_flight.
+        let mut fillers = Vec::with_capacity(128);
+        for i in 0..128usize {
+            let mut d = format!("filler-{i:04}-").into_bytes();
+            d.resize(2048, b'a' + (i % 26) as u8);
+            let d = Bytes::from(d);
+            let id = ObjectId::of_blob(&d);
+            s.put(id, d).await.expect("put filler");
+            fillers.push(id);
+        }
+        let mut child_str = String::from_utf8_lossy(&base_data).into_owned();
+        child_str.push_str("one extra line for child\n");
+        let child_data = Bytes::from(child_str);
+        let child_id = ObjectId::of_blob(&child_data);
+        s.put(child_id, child_data.clone()).await.expect("put child");
+
+        let mut fresh = ObjectBlobStore::local(dir.path())
+            .expect("open")
+            .with_packs(index.clone());
+        // Simulate block-cache eviction so `tail_id` and `child_id`'s base read both hit block_flight.
+        Arc::get_mut(fresh.packs.as_mut().expect("packs"))
+            .expect("unique packs")
+            .blocks = Cache::new(0);
+        fresh.store = Arc::new(DelayBlockReads {
+            inner: fresh.store.clone(),
+            delay: std::time::Duration::from_millis(50),
+        });
+
+        let mut items = Vec::with_capacity(fillers.len() + 3);
+        items.push(RepackItem {
+            id: base_id,
+            base: None,
+        });
+        for id in fillers {
+            items.push(RepackItem { id, base: None });
+        }
+        items.push(RepackItem {
+            id: child_id,
+            base: Some(base_id),
+        });
+        items.push(RepackItem {
+            id: tail_id,
+            base: None,
+        });
+
+        let stats = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fresh.repack_with_raw_cache(&items, 4096),
+        )
+        .await
+        .expect("repack deadlocked waiting on block_flight leader")
+        .expect("repack");
+        assert_eq!(stats.packed, items.len());
+        assert_eq!(stats.deltas, 1);
+
+        let verify = ObjectBlobStore::local(dir.path()).expect("open").with_packs(index);
+        assert_eq!(verify.get(&base_id).await, Ok(Some(base_data)));
+        assert_eq!(verify.get(&child_id).await, Ok(Some(child_data)));
+        assert_eq!(verify.get(&tail_id).await, Ok(Some(tail_data)));
     }
 
     #[tokio::test]

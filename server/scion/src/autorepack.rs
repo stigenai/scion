@@ -5,19 +5,27 @@
 //! once a week (`--repack-full-every`) it is a full one, which also stores older versions as
 //! deltas.
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use scion_store::MetaStore;
 use scion_store_blob::ObjectBlobStore;
 
-use crate::repack::{RepackOptions, repack};
+use crate::repack::{RepackOptions, repack_with_progress};
 
 /// Below this, a scheduled repack is skipped: there is nothing worth rewriting everything for.
 const MIN_NEW_BYTES: u64 = 1 << 20;
 /// The lease that keeps nodes from repacking at once, and how long it lasts unless renewed.
 const LEASE_SCOPE: &str = "admin/repack";
 const LEASE_TTL: Duration = Duration::from_secs(600);
+/// How long an automatic repack may go without progress before being cancelled so the lease is released.
+const STALL_TIMEOUT: Duration = LEASE_TTL;
+/// Hard ceiling on a single automatic repack so a livelocked run cannot renew the lease forever.
+const MAX_REPACK_DURATION: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
@@ -117,25 +125,116 @@ pub async fn check(
         dry_run: false,
         incremental: !full,
     };
-    // Renew the lease while the repack runs
-    let renew = async {
-        loop {
-            tokio::time::sleep(LEASE_TTL / 3).await;
-            if let Err(e) = meta.acquire_lease(LEASE_SCOPE, holder, ttl, now_ms()).await {
-                tracing::warn!(error = %e, "renewing the repack lease");
-            }
-        }
-    };
-    let result = tokio::select! {
-        r = repack(meta, objects, &opts) => r,
-        () = renew => unreachable!("renewing never ends"),
-    };
-    let _ = meta.release_lease(LEASE_SCOPE, holder).await;
-    let report = result?;
+    let progress = Arc::new(AtomicU64::new(0));
+    let report = run_leased(
+        meta,
+        holder,
+        LEASE_TTL,
+        STALL_TIMEOUT,
+        MAX_REPACK_DURATION,
+        progress.clone(),
+        repack_with_progress(meta, objects, &opts, Some(progress.as_ref())),
+    )
+    .await?;
     for line in report.lines(false) {
         tracing::info!(elapsed_s = started.elapsed().as_secs(), "{line}");
     }
     Ok(true)
+}
+
+async fn run_leased<T, F>(
+    meta: &Arc<dyn MetaStore>,
+    holder: &str,
+    lease_ttl: Duration,
+    stall_timeout: Duration,
+    max_duration: Duration,
+    progress: Arc<AtomicU64>,
+    work: F,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    let ttl = i64::try_from(lease_ttl.as_millis()).unwrap_or(i64::MAX);
+    let renew_every = (lease_ttl / 3).max(Duration::from_millis(1));
+    let started = tokio::time::Instant::now();
+    // Renew the lease while the repack makes progress, aborting on stall, timeout, or lost lease.
+    let watchdog = async {
+        let mut last_progress = progress.load(Ordering::Relaxed);
+        let mut last_progress_at = started;
+        let mut last_renewed = started;
+        let mut renew_at = started + renew_every;
+        let max_deadline = started + max_duration;
+        loop {
+            let now = tokio::time::Instant::now();
+            let cur = progress.load(Ordering::Relaxed);
+            if cur != last_progress {
+                last_progress = cur;
+                last_progress_at = now;
+            }
+            let stall_deadline = last_progress_at + stall_timeout;
+            if now >= stall_deadline {
+                return anyhow::anyhow!(
+                    "automatic repack stalled for {}s without progress",
+                    stall_timeout.as_secs()
+                );
+            }
+            if now >= max_deadline {
+                return anyhow::anyhow!(
+                    "automatic repack exceeded maximum duration of {}s",
+                    max_duration.as_secs()
+                );
+            }
+            let next = renew_at.min(stall_deadline).min(max_deadline);
+            tokio::time::sleep_until(next).await;
+            let now = tokio::time::Instant::now();
+            let cur = progress.load(Ordering::Relaxed);
+            if cur != last_progress {
+                last_progress = cur;
+                last_progress_at = now;
+            }
+            if now >= last_progress_at + stall_timeout {
+                return anyhow::anyhow!(
+                    "automatic repack stalled for {}s without progress",
+                    stall_timeout.as_secs()
+                );
+            }
+            if now >= max_deadline {
+                return anyhow::anyhow!(
+                    "automatic repack exceeded maximum duration of {}s",
+                    max_duration.as_secs()
+                );
+            }
+            if now >= renew_at {
+                match meta.acquire_lease(LEASE_SCOPE, holder, ttl, now_ms()).await {
+                    Ok(lease) if lease.holder != holder => {
+                        return anyhow::anyhow!("lost repack lease to {}", lease.holder);
+                    }
+                    Ok(_) => {
+                        last_renewed = now;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "renewing the repack lease");
+                        if now >= last_renewed + lease_ttl {
+                            return anyhow::anyhow!("failed to renew repack lease before expiry: {e}");
+                        }
+                    }
+                }
+                renew_at = now + renew_every;
+            }
+        }
+    };
+    let result = tokio::select! {
+        r = AssertUnwindSafe(work).catch_unwind() => match r {
+            Ok(res) => res,
+            Err(_) => Err(anyhow::anyhow!("automatic repack panicked")),
+        },
+        err = watchdog => Err(err),
+    };
+    // `work` has already been dropped before the lease is released.
+    if let Err(e) = meta.release_lease(LEASE_SCOPE, holder).await {
+        tracing::warn!(error = %e, "releasing the repack lease");
+    }
+    result
 }
 
 fn now_ms() -> i64 {
@@ -256,5 +355,225 @@ mod tests {
         assert!(!weekly.full(Some(now - 24 * H), now));
         assert!(weekly.full(Some(now - 8 * 24 * H), now));
         assert!(s.full(Some(now), now), "zero: always full");
+    }
+
+    #[tokio::test]
+    async fn stalled_repack_aborts_and_releases_lease() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_millis(60);
+        let ttl_ms = i64::try_from(lease_ttl.as_millis()).expect("ttl");
+        let lease = meta
+            .acquire_lease(LEASE_SCOPE, "me", ttl_ms, now_ms())
+            .await
+            .expect("acquire");
+        assert_eq!(lease.holder, "me");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_leased(
+                &meta,
+                "me",
+                lease_ttl,
+                Duration::from_millis(90),
+                Duration::from_secs(5),
+                progress,
+                std::future::pending::<anyhow::Result<()>>(),
+            ),
+        )
+        .await
+        .expect("stalled repack kept renewing lease instead of aborting");
+        assert!(res.is_err(), "stalled repack must fail");
+
+        let next = meta
+            .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+            .await
+            .expect("other acquire");
+        assert_eq!(next.holder, "other", "lease must be released after stall");
+    }
+
+    #[tokio::test]
+    async fn failed_repack_releases_lease() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_secs(60);
+        let ttl_ms = i64::try_from(lease_ttl.as_millis()).expect("ttl");
+        meta.acquire_lease(LEASE_SCOPE, "me", ttl_ms, now_ms())
+            .await
+            .expect("acquire");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let res: anyhow::Result<()> = run_leased(
+            &meta,
+            "me",
+            lease_ttl,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            progress,
+            async { anyhow::bail!("repack exploded") },
+        )
+        .await;
+        assert!(res.is_err());
+
+        let next = meta
+            .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+            .await
+            .expect("other acquire");
+        assert_eq!(next.holder, "other", "lease must be released after error");
+    }
+
+    #[tokio::test]
+    async fn progressing_repack_renews_lease_and_releases_on_completion() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_millis(90);
+        let ttl_ms = i64::try_from(lease_ttl.as_millis()).expect("ttl");
+        meta.acquire_lease(LEASE_SCOPE, "me", ttl_ms, now_ms())
+            .await
+            .expect("acquire");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let p = progress.clone();
+        let meta_check = meta.clone();
+        let res = run_leased(
+            &meta,
+            "me",
+            lease_ttl,
+            Duration::from_millis(120),
+            Duration::from_secs(5),
+            progress,
+            async move {
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+                // After >200ms (> lease_ttl and > stall_timeout), "me" must still hold the lease
+                let probe = meta_check
+                    .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+                    .await
+                    .expect("probe");
+                assert_eq!(probe.holder, "me", "active repack must keep renewing lease");
+                Ok::<_, anyhow::Error>(42usize)
+            },
+        )
+        .await
+        .expect("progressing repack should complete");
+        assert_eq!(res, 42);
+
+        let next = meta
+            .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+            .await
+            .expect("other acquire");
+        assert_eq!(next.holder, "other", "lease must be released on completion");
+    }
+
+    #[tokio::test]
+    async fn livelocked_repack_stops_at_max_duration_and_releases_lease() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_millis(60);
+        let ttl_ms = i64::try_from(lease_ttl.as_millis()).expect("ttl");
+        meta.acquire_lease(LEASE_SCOPE, "me", ttl_ms, now_ms())
+            .await
+            .expect("acquire");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let p = progress.clone();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_leased(
+                &meta,
+                "me",
+                lease_ttl,
+                Duration::from_millis(200),
+                Duration::from_millis(120),
+                progress,
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        p.fetch_add(1, Ordering::Relaxed);
+                    }
+                    #[allow(unreachable_code)]
+                    Ok::<(), anyhow::Error>(())
+                },
+            ),
+        )
+        .await
+        .expect("livelocked repack did not stop at max_duration");
+        assert!(res.is_err());
+
+        let next = meta
+            .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+            .await
+            .expect("other acquire");
+        assert_eq!(next.holder, "other", "lease must be released at max_duration");
+    }
+
+    #[tokio::test]
+    async fn lost_lease_aborts_repack_without_releasing_new_holder() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_millis(60);
+        // Another node already holds the lease (simulates expiry + takeover before renewal)
+        meta.acquire_lease(LEASE_SCOPE, "other", 60_000, now_ms())
+            .await
+            .expect("other acquire");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let p = progress.clone();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_leased(
+                &meta,
+                "me",
+                lease_ttl,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                progress,
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        p.fetch_add(1, Ordering::Relaxed);
+                    }
+                    #[allow(unreachable_code)]
+                    Ok::<(), anyhow::Error>(())
+                },
+            ),
+        )
+        .await
+        .expect("repack did not abort after losing lease");
+        assert!(res.is_err());
+
+        // "other" must still own the lease
+        let check = meta
+            .acquire_lease(LEASE_SCOPE, "third", 60_000, now_ms())
+            .await
+            .expect("third acquire");
+        assert_eq!(check.holder, "other");
+    }
+
+    #[tokio::test]
+    async fn panicking_repack_releases_lease() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let lease_ttl = Duration::from_secs(60);
+        let ttl_ms = i64::try_from(lease_ttl.as_millis()).expect("ttl");
+        meta.acquire_lease(LEASE_SCOPE, "me", ttl_ms, now_ms())
+            .await
+            .expect("acquire");
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let res: anyhow::Result<()> = run_leased(
+            &meta,
+            "me",
+            lease_ttl,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            progress,
+            async { panic!("unexpected panic during repack") },
+        )
+        .await;
+        assert!(res.is_err());
+
+        let next = meta
+            .acquire_lease(LEASE_SCOPE, "other", ttl_ms, now_ms())
+            .await
+            .expect("other acquire");
+        assert_eq!(next.holder, "other", "lease must be released after panic");
     }
 }
