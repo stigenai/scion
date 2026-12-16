@@ -111,6 +111,22 @@ impl PackWriter {
         (w, head.freeze())
     }
 
+    /// Starts an offset-tracking section writer (starting at offset 0) for spooling a pack
+    /// section whose internal `ofs-delta` distances are invariant to where the section lands.
+    pub(crate) fn new_section() -> Self {
+        Self {
+            hash: Sha1::new(),
+            offset: 0,
+        }
+    }
+
+    /// Accounts for already-encoded pack entries (streamed from a spool) in the pack's running
+    /// SHA-1 and byte offset.
+    pub fn account_raw(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+        self.offset += bytes.len() as u64;
+    }
+
     /// Where the next entry will start: what an ofs-delta names its base by.
     pub fn offset(&self) -> u64 {
         self.offset

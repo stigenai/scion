@@ -64,8 +64,22 @@ impl BlobStore for RedactedBlobs {
         self.inner.get(id).await
     }
 
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        let check: Vec<ObjectId> = ids.iter().copied().filter(redactable).collect();
+        for chunk in check.chunks(1000) {
+            if let Some(e) = redacted_error(&self.meta.get_redactions(&self.repo, chunk).await?) {
+                return Err(e);
+            }
+        }
+        self.inner.get_many(ids).await
+    }
+
     async fn prefetch(&self, ids: &[ObjectId]) -> Result<()> {
         self.inner.prefetch(ids).await
+    }
+
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        self.inner.pack_order_hints(ids)
     }
 
     async fn exists(&self, id: &ObjectId) -> Result<bool> {
@@ -114,9 +128,17 @@ mod tests {
         let r = RedactedBlobs::new(store.clone(), store.clone(), "r");
         let other = RedactedBlobs::new(store.clone(), store.clone(), "other");
         assert_eq!(r.get(&id).await, Ok(Some(secret.clone())));
+        assert_eq!(r.get_many(&[id]).await, Ok(vec![Some(secret.clone())]));
         store.put_redactions(&[rec(id, true)]).await.expect("redact");
         assert_eq!(
             r.get(&id).await,
+            Err(Error::Redacted {
+                id,
+                redaction_id: "rd1".into()
+            })
+        );
+        assert_eq!(
+            r.get_many(&[id]).await,
             Err(Error::Redacted {
                 id,
                 redaction_id: "rd1".into()

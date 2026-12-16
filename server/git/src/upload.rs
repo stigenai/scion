@@ -1,6 +1,7 @@
 //! `git-upload-pack` (design §4): ref advertisement, negotiation, choosing objects and the pack.
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, Write};
 use std::sync::{Arc, Mutex};
 
 use bytes::{Bytes, BytesMut};
@@ -20,19 +21,28 @@ pub const TAG_PREFIX: &str = "tags/";
 /// How many haves without a common commit end the negotiation: the client is then sent
 /// everything its wants need.
 const GIVE_UP_HAVES: usize = 256;
-/// How many objects (commits, trees) are read at once while planning or writing a pack.
-const READ_AHEAD: usize = 32;
-/// Maximum files read ahead in flight (bounded by [`FILE_INFLIGHT_KIB`] bytes).
-const FILE_READ_AHEAD: usize = 128;
-/// Byte budget (in KiB) for file blobs held in flight between storage read and pack compression.
-const FILE_INFLIGHT_KIB: u32 = 48 * 1024;
+/// Commits processed together in one planning window so consecutive commits share decoded trees
+/// and load each tree level in batched [`BlobStore::get_many`] calls.
+const COMMIT_WINDOW: usize = 256;
+/// Maximum trees fetched in one [`BlobStore::get_many`] call.
+const TREE_GET_BATCH: usize = 512;
+/// Maximum commits fetched in one [`BlobStore::get_many`] call.
+const COMMIT_GET_BATCH: usize = 512;
+/// Maximum files fetched in one [`BlobStore::get_many`] call.
+const FILE_BATCH_MAX_COUNT: usize = 256;
+/// Byte budget for uncompressed file sizes fetched together in one [`BlobStore::get_many`] batch.
+const FILE_BATCH_MAX_BYTES: u64 = 12 << 20;
 /// Files (and bases) at or below this size are delta/zlib-prepared inline to avoid blocking-pool
 /// mutex contention on thousands of tiny source files.
 const INLINE_PREPARE_BYTES: usize = 4096;
 /// How many trees of a pack share one batched lookup of their entries' git SHAs.
-const TREE_BATCH: usize = 2000;
+const TREE_BATCH: usize = 512;
 /// How many trees each blocking CPU task deltas and compresses together.
 const TREE_CPU_CHUNK: usize = 64;
+/// Maximum spooled tree pack bytes kept in memory before spilling to an unlinked temporary file.
+const TREE_SPOOL_MEM_LIMIT: usize = 4 << 20;
+/// Bounded base-body cache kept during online tree spooling (dropped before commits/files).
+const TREE_BASE_BYTES: usize = 16 << 20;
 /// How many bytes of compressed commits a fetch builds before it answers: enough for every
 /// commit of most repositories, at a few hundred bytes each.
 pub const COMMIT_BUFFER: usize = 16 << 20;
@@ -41,7 +51,7 @@ fn cpu_workers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(2, 16)
+        .clamp(2, 4)
 }
 
 /// The git name of a Scion ref.
@@ -559,8 +569,93 @@ pub async fn resolve_wants(
     Ok(out)
 }
 
+/// Pre-built compressed tree pack entries spooled during planning so trees are read from storage
+/// once instead of twice. Small spools stay in memory; larger ones spill to an unlinked temp file.
+enum TreeSpoolStorage {
+    Mem(Vec<u8>),
+    File(std::io::BufWriter<std::fs::File>),
+}
+
+struct TreeSpool {
+    storage: TreeSpoolStorage,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for TreeSpool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeSpool")
+            .field("bytes", &self.bytes)
+            .field("spilled", &matches!(self.storage, TreeSpoolStorage::File(_)))
+            .finish()
+    }
+}
+
+impl TreeSpool {
+    fn new() -> Self {
+        Self {
+            storage: TreeSpoolStorage::Mem(Vec::new()),
+            bytes: 0,
+        }
+    }
+
+    fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        let io_err = |e: std::io::Error| Error::Internal(format!("spooling pack trees: {e}"));
+        match &mut self.storage {
+            TreeSpoolStorage::Mem(buf) => {
+                if buf.len() + chunk.len() <= TREE_SPOOL_MEM_LIMIT {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    let file = tempfile::tempfile().map_err(io_err)?;
+                    let mut writer = std::io::BufWriter::with_capacity(64 << 10, file);
+                    writer.write_all(buf).map_err(io_err)?;
+                    writer.write_all(chunk).map_err(io_err)?;
+                    self.storage = TreeSpoolStorage::File(writer);
+                }
+            }
+            TreeSpoolStorage::File(writer) => {
+                writer.write_all(chunk).map_err(io_err)?;
+            }
+        }
+        self.bytes += chunk.len() as u64;
+        Ok(())
+    }
+
+    async fn stream_to(self, w: &mut PackWriter, out: &Out) -> Result<bool> {
+        let io_err = |e: std::io::Error| Error::Internal(format!("reading spooled pack trees: {e}"));
+        match self.storage {
+            TreeSpoolStorage::Mem(buf) => {
+                for chunk in buf.chunks(64 << 10) {
+                    w.account_raw(chunk);
+                    if !out.data(Bytes::copy_from_slice(chunk)).await {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            TreeSpoolStorage::File(mut writer) => {
+                writer.flush().map_err(io_err)?;
+                let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
+                file.rewind().map_err(io_err)?;
+                let mut buf = vec![0u8; 64 << 10];
+                loop {
+                    let n = file.read(&mut buf).map_err(io_err)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = &buf[..n];
+                    w.account_raw(slice);
+                    if !out.data(Bytes::copy_from_slice(slice)).await {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
 /// What a pack holds: commits newest first, then trees, then files. Each tree and file comes
-/// with the object at the same path in a parent, a base to send it as a delta against.
+/// with a base object at the same path to send it as a delta against.
 #[derive(Debug, Default)]
 pub struct Plan {
     pub commits: Vec<ChangesetRecord>,
@@ -568,13 +663,16 @@ pub struct Plan {
     pub files: Vec<(ObjectId, Option<ObjectId>)>,
     /// Annotated tags' objects, written after the commits.
     pub tags: Vec<Bytes>,
-    /// Uncompressed sizes of `files`, in order, used to bound in-flight read-ahead memory.
+    /// Uncompressed sizes of `files`, in order, used to bound in-flight batch memory.
     file_sizes: Vec<u64>,
+    /// When planning spooled trees in one pass, the compressed tree section and its object count.
+    tree_spool: Option<TreeSpool>,
+    spooled_trees: usize,
 }
 
 impl Plan {
     pub fn len(&self) -> usize {
-        self.commits.len() + self.trees.len() + self.files.len() + self.tags.len()
+        self.commits.len() + self.trees.len().max(self.spooled_trees) + self.files.len() + self.tags.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -710,148 +808,482 @@ async fn load_tree(blobs: &dyn BlobStore, id: ObjectId) -> Result<Tree> {
     Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))
 }
 
-/// The trees one walk has read, so a base is not read again.
-struct Trees<'a> {
-    blobs: &'a dyn BlobStore,
-    loaded: HashMap<ObjectId, Arc<Tree>>,
+async fn load_trees_batch(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<(ObjectId, Arc<Tree>)>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(TREE_GET_BATCH) {
+        let fetched = blobs.get_many(chunk).await?;
+        for (&id, data) in chunk.iter().zip(fetched) {
+            let bytes = data.ok_or_else(|| Error::Internal(format!("tree {id} is missing")))?;
+            let tree = Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))?;
+            out.push((id, Arc::new(tree)));
+        }
+    }
+    Ok(out)
 }
 
-impl<'a> Trees<'a> {
-    fn new(blobs: &'a dyn BlobStore) -> Self {
+/// Bounded FIFO base cache used while spooling compressed trees during [`plan_with_options`].
+struct OnlineBaseCache {
+    data: HashMap<ObjectId, Bytes>,
+    order: VecDeque<ObjectId>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl OnlineBaseCache {
+    fn new(limit: usize) -> Self {
         Self {
-            blobs,
-            loaded: HashMap::new(),
+            data: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            limit,
         }
     }
 
-    async fn get(&mut self, id: ObjectId) -> Result<Arc<Tree>> {
-        if let Some(t) = self.loaded.get(&id) {
-            return Ok(t.clone());
+    fn get(&self, id: &ObjectId) -> Option<Bytes> {
+        self.data.get(id).cloned()
+    }
+
+    fn insert(&mut self, id: ObjectId, content: Bytes) {
+        if content.len() > crate::delta::MAX_DELTA_INPUT || content.len() > self.limit {
+            return;
         }
-        let t = Arc::new(load_tree(self.blobs, id).await?);
-        self.loaded.insert(id, t.clone());
-        Ok(t)
+        if self.data.contains_key(&id) {
+            return;
+        }
+        self.bytes += content.len();
+        self.data.insert(id, content);
+        self.order.push_back(id);
+        while self.bytes > self.limit {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(c) = self.data.remove(&old) {
+                self.bytes -= c.len();
+            }
+        }
     }
 }
 
-/// Prefetches all trees that `walk_tree` will visit for `(root, root_bases)`, loading each level
-/// in parallel so both multi-commit histories and wide single-commit trees overlap storage reads.
-async fn prefetch_tree(blobs: &dyn BlobStore, root: ObjectId, root_bases: Vec<ObjectId>) -> Result<Trees<'_>> {
-    let mut trees = Trees::new(blobs);
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut level = vec![(root, root_bases)];
+/// Encodes and spools trees in one pass during [`plan_with_options`] so trees are never read
+/// from storage a second time during [`write_pack`].
+struct TreeSpoolBuilder<'a> {
+    spool: TreeSpool,
+    writer: PackWriter,
+    objects: Objects<'a>,
+    opts: PackOptions,
+    depth: HashMap<ObjectId, u8>,
+    written: HashMap<ObjectId, u64>,
+    bases: OnlineBaseCache,
+    count: usize,
+    workers: usize,
+}
+
+impl<'a> TreeSpoolBuilder<'a> {
+    fn new(meta: &'a dyn MetaStore, blobs: &'a dyn BlobStore, repo: &'a str, opts: PackOptions) -> Self {
+        Self {
+            spool: TreeSpool::new(),
+            writer: PackWriter::new_section(),
+            objects: Objects::new(meta, blobs, repo),
+            opts,
+            depth: HashMap::new(),
+            written: HashMap::new(),
+            bases: OnlineBaseCache::new(TREE_BASE_BYTES),
+            count: 0,
+            workers: cpu_workers(),
+        }
+    }
+
+    async fn flush(&mut self, items: Vec<PendingTree>, window_trees: &HashMap<ObjectId, Arc<Tree>>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut iter = items.into_iter();
+        loop {
+            let batch: Vec<_> = iter.by_ref().take(TREE_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let mut outside_ids: Vec<ObjectId> = batch
+                .iter()
+                .filter_map(|(_, base, _)| base.filter(|(_, is_out)| self.opts.thin && *is_out).map(|(b, _)| b))
+                .collect();
+            outside_ids.sort_unstable();
+            outside_ids.dedup();
+            let mut outside_trees: Vec<(ObjectId, Arc<Tree>)> = Vec::with_capacity(outside_ids.len());
+            let mut missing_outside: Vec<ObjectId> = Vec::new();
+            for id in outside_ids {
+                if let Some(t) = window_trees.get(&id) {
+                    outside_trees.push((id, t.clone()));
+                } else {
+                    missing_outside.push(id);
+                }
+            }
+            if !missing_outside.is_empty() {
+                outside_trees.extend(load_trees_batch(self.objects.blobs, &missing_outside).await?);
+            }
+            let all_trees: Vec<&Tree> = batch
+                .iter()
+                .map(|(_, _, t)| t.as_ref())
+                .chain(outside_trees.iter().map(|(_, t)| t.as_ref()))
+                .collect();
+            let sha_bases: Vec<ObjectId> = batch
+                .iter()
+                .filter_map(|(_, base, _)| {
+                    base.and_then(|(b, is_out)| {
+                        if (is_out && self.opts.thin) || (!is_out && !self.opts.ofs) {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            self.objects.prefetch_entries(&all_trees, &sha_bases).await?;
+            let mut outside_bodies: HashMap<ObjectId, (Bytes, [u8; 20])> = HashMap::with_capacity(outside_trees.len());
+            for (b, tree) in &outside_trees {
+                let bytes = Bytes::from(self.objects.tree(*b, tree).await?);
+                let sha = self.objects.tree_sha(*b).await?;
+                outside_bodies.insert(*b, (bytes, sha));
+            }
+            type SpoolTreeJob = (ObjectId, Bytes, Option<(ObjectId, Bytes, Option<[u8; 20]>, u8)>);
+            let mut jobs: Vec<SpoolTreeJob> = Vec::with_capacity(batch.len());
+            // Track depths optimistically within this batch; corrected to 0 if Prepared::Whole.
+            for (t, base, tree) in batch {
+                let body = Bytes::from(self.objects.tree(t, &tree).await?);
+                let base_info = match base {
+                    Some((b, true)) if self.opts.thin => outside_bodies
+                        .get(&b)
+                        .map(|(bytes, sha)| (b, bytes.clone(), Some(*sha), 1u8)),
+                    Some((b, false)) => {
+                        let parent_depth = self.depth.get(&b).copied();
+                        if let Some(d) = parent_depth
+                            && (d as usize) < MAX_DELTA_DEPTH
+                            && let Some(bytes) = self.bases.get(&b)
+                        {
+                            let sha = match self.opts.ofs {
+                                true => None,
+                                false => Some(self.objects.tree_sha(b).await?),
+                            };
+                            Some((b, bytes, sha, d + 1))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let next_depth = base_info.as_ref().map_or(0, |(_, _, _, d)| *d);
+                self.depth.insert(t, next_depth);
+                self.bases.insert(t, body.clone());
+                jobs.push((t, body, base_info));
+            }
+            let mut subchunks: Vec<Vec<SpoolTreeJob>> = Vec::with_capacity(jobs.len().div_ceil(TREE_CPU_CHUNK));
+            let mut it = jobs.into_iter();
+            loop {
+                let chunk: Vec<SpoolTreeJob> = it.by_ref().take(TREE_CPU_CHUNK).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                subchunks.push(chunk);
+            }
+            let mut prepared_batches = std::pin::pin!(
+                futures::stream::iter(subchunks)
+                    .map(|chunk| async move {
+                        tokio::task::spawn_blocking(move || {
+                            chunk
+                                .into_iter()
+                                .map(|(t, body, base_info)| {
+                                    let prepared = Prepared::build(
+                                        Kind::Tree,
+                                        &body,
+                                        base_info.as_ref().map(|(_, bytes, _, _)| &bytes[..]),
+                                    );
+                                    let meta = base_info.map(|(b, _, sha, _)| (b, sha));
+                                    (t, prepared, meta)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(format!("tree pack worker failed: {e}")))
+                    })
+                    .buffered(self.workers)
+            );
+            while let Some(prepared_chunk) = prepared_batches.try_next().await? {
+                for (t, prepared, base_meta) in prepared_chunk {
+                    if matches!(prepared, Prepared::Whole { .. }) {
+                        self.depth.insert(t, 0);
+                    }
+                    let at = self.writer.offset();
+                    let (ofs_base, ref_sha) = match base_meta {
+                        Some((bid, sha)) => {
+                            let off = self.written.get(&bid).copied().filter(|_| self.opts.ofs);
+                            (off, sha)
+                        }
+                        None => (None, None),
+                    };
+                    let entry = self.writer.write_prepared(&prepared, ofs_base, ref_sha.as_ref());
+                    self.written.insert(t, at);
+                    self.spool.write(&entry)?;
+                    self.count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deduplication and base-pairing state for the newest-first tree walk.
+///
+/// Walking newest commits first matches Scion's repacked delta layout (newer versions whole,
+/// older versions as deltas against newer ones). Tracking `fully_walked` separately from
+/// `compared_one` / `compared_many` guarantees that reverted trees are still walked against any
+/// older parent or empty base set without missing reachable objects.
+#[derive(Default)]
+struct WalkState {
+    emitted_trees: HashSet<ObjectId>,
+    emitted_files: HashSet<ObjectId>,
+    fully_walked: HashSet<ObjectId>,
+    compared_one: HashSet<(ObjectId, ObjectId)>,
+    compared_many: HashSet<(ObjectId, Vec<ObjectId>)>,
+    /// Older in-pack tree -> newer in-pack tree already emitted earlier.
+    tree_delta_base: HashMap<ObjectId, ObjectId>,
+    /// Older in-pack file -> newer in-pack file already emitted earlier.
+    file_delta_base: HashMap<ObjectId, ObjectId>,
+}
+
+impl WalkState {
+    fn normalized_bases(bases: &[(ObjectId, bool)]) -> Vec<ObjectId> {
+        let mut ids: Vec<ObjectId> = bases.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn already_walked(&self, tree: ObjectId, bases: &[(ObjectId, bool)]) -> bool {
+        if self.fully_walked.contains(&tree) {
+            return true;
+        }
+        if bases.is_empty() {
+            return false;
+        }
+        if bases.len() == 1 {
+            return self.compared_one.contains(&(tree, bases[0].0));
+        }
+        let ids = Self::normalized_bases(bases);
+        if ids.len() == 1 {
+            self.compared_one.contains(&(tree, ids[0]))
+        } else {
+            self.compared_many.contains(&(tree, ids))
+        }
+    }
+
+    fn mark_walked(&mut self, tree: ObjectId, bases: &[(ObjectId, bool)]) -> bool {
+        if self.fully_walked.contains(&tree) {
+            return false;
+        }
+        if bases.is_empty() {
+            return self.fully_walked.insert(tree);
+        }
+        if bases.len() == 1 {
+            return self.compared_one.insert((tree, bases[0].0));
+        }
+        let ids = Self::normalized_bases(bases);
+        if ids.len() == 1 {
+            self.compared_one.insert((tree, ids[0]))
+        } else {
+            self.compared_many.insert((tree, ids))
+        }
+    }
+}
+
+/// Loads all trees needed by a window of commits level by level using batched [`BlobStore::get_many`],
+/// sharing decoded trees across commits in the window and skipping subtrees already walked.
+async fn prefetch_window_trees(
+    blobs: &dyn BlobStore,
+    window: &[(ObjectId, Vec<(ObjectId, bool)>)],
+    walk: &WalkState,
+) -> Result<HashMap<ObjectId, Arc<Tree>>> {
+    let mut loaded: HashMap<ObjectId, Arc<Tree>> = HashMap::new();
+    let mut seen_full: HashSet<ObjectId> = HashSet::new();
+    let mut seen_one: HashSet<(ObjectId, ObjectId)> = HashSet::new();
+    let mut seen_many: HashSet<(ObjectId, Vec<ObjectId>)> = HashSet::new();
+    let mut level: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = window.to_vec();
     while !level.is_empty() {
-        let mut active = Vec::new();
+        let mut active: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::new();
         let mut to_load: Vec<ObjectId> = Vec::new();
         let mut queued: HashSet<ObjectId> = HashSet::new();
         for (tree, bases) in level {
-            if bases.contains(&tree) || !seen.insert(tree) {
+            if bases.iter().any(|(b, _)| *b == tree) || walk.already_walked(tree, &bases) {
                 continue;
             }
-            if !trees.loaded.contains_key(&tree) && queued.insert(tree) {
+            let fresh = if bases.is_empty() {
+                seen_full.insert(tree)
+            } else if bases.len() == 1 {
+                !seen_full.contains(&tree) && seen_one.insert((tree, bases[0].0))
+            } else {
+                let ids = WalkState::normalized_bases(&bases);
+                if seen_full.contains(&tree) {
+                    false
+                } else if ids.len() == 1 {
+                    seen_one.insert((tree, ids[0]))
+                } else {
+                    seen_many.insert((tree, ids))
+                }
+            };
+            if !fresh {
+                continue;
+            }
+            if !loaded.contains_key(&tree) && queued.insert(tree) {
                 to_load.push(tree);
             }
-            for &b in &bases {
-                if !trees.loaded.contains_key(&b) && queued.insert(b) {
+            for &(b, _) in &bases {
+                if !loaded.contains_key(&b) && queued.insert(b) {
                     to_load.push(b);
                 }
             }
             active.push((tree, bases));
         }
         if !to_load.is_empty() {
-            let fetched: Vec<(ObjectId, Arc<Tree>)> = futures::stream::iter(to_load)
-                .map(|id| async move { Ok::<_, Error>((id, Arc::new(load_tree(blobs, id).await?))) })
-                .buffered(READ_AHEAD)
-                .try_collect()
-                .await?;
-            for (id, t) in fetched {
-                trees.loaded.insert(id, t);
+            for (id, t) in load_trees_batch(blobs, &to_load).await? {
+                loaded.insert(id, t);
             }
         }
-        let mut next = Vec::new();
+        let mut next: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::new();
         for (tree, bases) in active {
-            let t = trees.loaded[&tree].clone();
-            let mut base_entries: Vec<HashMap<&str, &TreeEntry>> = Vec::with_capacity(bases.len());
-            for b in &bases {
-                let bt = &trees.loaded[b];
-                base_entries.push(bt.entries().iter().map(|e| (e.name.as_str(), e)).collect());
+            let t = &loaded[&tree];
+            let mut base_entries: Vec<(HashMap<&str, &TreeEntry>, bool)> = Vec::with_capacity(bases.len());
+            for &(b, is_have) in &bases {
+                let bt = &loaded[&b];
+                base_entries.push((bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(), is_have));
             }
             for e in t.entries() {
                 if e.mode != EntryMode::Tree {
                     continue;
                 }
-                let same: Vec<&TreeEntry> = base_entries
+                let same: Vec<(&TreeEntry, bool)> = base_entries
                     .iter()
-                    .filter_map(|m| m.get(e.name.as_str()).copied())
+                    .filter_map(|(m, is_have)| m.get(e.name.as_str()).copied().map(|te| (te, *is_have)))
                     .collect();
-                if same.iter().any(|b| b.id == e.id && b.mode == EntryMode::Tree) {
+                if same.iter().any(|(b, _)| b.id == e.id && b.mode == EntryMode::Tree) {
                     continue;
                 }
-                let sub: Vec<ObjectId> = same
+                let sub: Vec<(ObjectId, bool)> = same
                     .iter()
-                    .filter(|b| b.mode == EntryMode::Tree)
-                    .map(|b| b.id)
+                    .filter(|(b, _)| b.mode == EntryMode::Tree)
+                    .map(|(b, is_have)| (b.id, *is_have))
                     .collect();
                 next.push((e.id, sub));
             }
         }
         level = next;
     }
-    Ok(trees)
+    Ok(loaded)
 }
 
-/// Adds a tree and what it holds that the bases (the same path's trees in the parents) do not.
-async fn walk_tree(
-    trees: &mut Trees<'_>,
+type PendingTree = (ObjectId, Option<(ObjectId, bool)>, Arc<Tree>);
+
+/// Walks one commit's trees newest-first against `window_trees`, collecting newly emitted trees
+/// (for spooling or `plan.trees`) and files (for `plan.files`).
+#[allow(clippy::too_many_arguments)]
+async fn walk_tree_newest_first(
+    blobs: &dyn BlobStore,
+    window_trees: &mut HashMap<ObjectId, Arc<Tree>>,
     root: ObjectId,
-    root_bases: Vec<ObjectId>,
+    root_bases: Vec<(ObjectId, bool)>,
     filter: Filter,
-    seen: &mut HashSet<ObjectId>,
+    walk: &mut WalkState,
     plan: &mut Plan,
+    pending_trees: Option<&mut Vec<PendingTree>>,
 ) -> Result<()> {
-    // An explicit stack of (tree, the same path's trees in the parents)
+    let mut pending_trees = pending_trees;
     let mut stack = vec![(root, root_bases)];
     while let Some((tree, bases)) = stack.pop() {
-        if bases.contains(&tree) || !seen.insert(tree) {
+        if bases.iter().any(|(b, _)| *b == tree) || !walk.mark_walked(tree, &bases) {
             continue;
         }
-        plan.trees.push((tree, bases.first().copied()));
-        let t = trees.get(tree).await?;
-        let mut base_entries: Vec<HashMap<String, TreeEntry>> = Vec::with_capacity(bases.len());
-        for b in &bases {
-            let bt = trees.get(*b).await?;
-            base_entries.push(bt.entries().iter().map(|e| (e.name.clone(), e.clone())).collect());
+        // Record this newer tree as the in-pack delta base for any older in-pack parent tree.
+        for &(b, is_have) in &bases {
+            if !is_have && b != tree && !walk.emitted_trees.contains(&b) {
+                walk.tree_delta_base.entry(b).or_insert(tree);
+            }
         }
+        let t = match window_trees.get(&tree) {
+            Some(t) => t.clone(),
+            None => {
+                let loaded = Arc::new(load_tree(blobs, tree).await?);
+                window_trees.insert(tree, loaded.clone());
+                loaded
+            }
+        };
+        if walk.emitted_trees.insert(tree) {
+            let chosen_base = match walk.tree_delta_base.remove(&tree) {
+                Some(b) => Some((b, false)),
+                None => bases
+                    .iter()
+                    .find(|(b, is_have)| *is_have && !walk.emitted_trees.contains(b))
+                    .map(|(b, _)| (*b, true)),
+            };
+            if let Some(pending) = pending_trees.as_mut() {
+                pending.push((tree, chosen_base, t.clone()));
+            } else {
+                plan.trees.push((tree, chosen_base.map(|(b, _)| b)));
+            }
+        }
+        let mut base_trees: Vec<(Arc<Tree>, bool)> = Vec::with_capacity(bases.len());
+        for &(b, is_have) in &bases {
+            let bt = match window_trees.get(&b) {
+                Some(bt) => bt.clone(),
+                None => {
+                    let loaded = Arc::new(load_tree(blobs, b).await?);
+                    window_trees.insert(b, loaded.clone());
+                    loaded
+                }
+            };
+            base_trees.push((bt, is_have));
+        }
+        let base_maps: Vec<(HashMap<&str, &TreeEntry>, bool)> = base_trees
+            .iter()
+            .map(|(bt, is_have)| (bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(), *is_have))
+            .collect();
         for e in t.entries() {
-            let same: Vec<&TreeEntry> = base_entries.iter().filter_map(|m| m.get(&e.name)).collect();
+            let same: Vec<(&TreeEntry, bool)> = base_maps
+                .iter()
+                .filter_map(|(m, is_have)| m.get(e.name.as_str()).copied().map(|te| (te, *is_have)))
+                .collect();
             if same
                 .iter()
-                .any(|b| b.id == e.id && (b.mode == EntryMode::Tree) == (e.mode == EntryMode::Tree))
+                .any(|(b, _)| b.id == e.id && (b.mode == EntryMode::Tree) == (e.mode == EntryMode::Tree))
             {
                 continue;
             }
             if e.mode == EntryMode::Tree {
-                let sub: Vec<ObjectId> = same
+                let sub: Vec<(ObjectId, bool)> = same
                     .iter()
-                    .filter(|b| b.mode == EntryMode::Tree)
-                    .map(|b| b.id)
+                    .filter(|(b, _)| b.mode == EntryMode::Tree)
+                    .map(|(b, is_have)| (b.id, *is_have))
                     .collect();
                 stack.push((e.id, sub));
-            } else if filter.keeps(e.size) && seen.insert(e.id) {
-                check_blob(e.id)?;
-                let base = same.iter().find(|b| b.mode != EntryMode::Tree).map(|b| b.id);
-                plan.files.push((e.id, base));
-                plan.file_sizes.push(e.size);
+            } else if filter.keeps(e.size) {
+                for &(b, is_have) in &same {
+                    if !is_have && b.mode != EntryMode::Tree && b.id != e.id && !walk.emitted_files.contains(&b.id) {
+                        walk.file_delta_base.entry(b.id).or_insert(e.id);
+                    }
+                }
+                if walk.emitted_files.insert(e.id) {
+                    check_blob(e.id)?;
+                    let base = walk.file_delta_base.remove(&e.id).or_else(|| {
+                        same.iter()
+                            .find(|(b, is_have)| *is_have && b.mode != EntryMode::Tree)
+                            .map(|(b, _)| b.id)
+                    });
+                    plan.files.push((e.id, base));
+                    plan.file_sizes.push(e.size);
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Chooses the objects to send (design §4), oldest commit first. A tree or file whose id equals
-/// the entry at the same path in one of the commit's parents is skipped: the parent was walked
-/// before it, or the client has it. Walking the newest first would break that when a change is
-/// reverted: the reverted tree, already seen, would not be walked again for the older commit.
+/// Chooses the objects to send (design §4), newest commit first, matching Scion's repacked delta
+/// order.
 pub async fn plan(
     meta: &dyn MetaStore,
     blobs: &dyn BlobStore,
@@ -861,56 +1293,122 @@ pub async fn plan(
     cut: &HashSet<ObjectId>,
     filter: Filter,
 ) -> Result<Plan> {
+    plan_inner(meta, blobs, repo, wants, haves, cut, filter, None).await
+}
+
+/// Like [`plan`], and encodes/spools trees in the same pass using `opts` so [`write_pack`]
+/// streams them directly without re-reading every tree from storage.
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_with_options(
+    meta: &dyn MetaStore,
+    blobs: &dyn BlobStore,
+    repo: &str,
+    wants: &Wants,
+    haves: &[ObjectId],
+    cut: &HashSet<ObjectId>,
+    filter: Filter,
+    opts: PackOptions,
+) -> Result<Plan> {
+    plan_inner(meta, blobs, repo, wants, haves, cut, filter, Some(opts)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_inner(
+    meta: &dyn MetaStore,
+    blobs: &dyn BlobStore,
+    repo: &str,
+    wants: &Wants,
+    haves: &[ObjectId],
+    cut: &HashSet<ObjectId>,
+    filter: Filter,
+    spool_opts: Option<PackOptions>,
+) -> Result<Plan> {
     let mut recs = Records::new(meta, repo);
     let commits = commits(&mut recs, &wants.commits, haves, cut).await?;
-    // The packs of the commits and their root trees mostly hold the rest of what they changed
+    // The packs of the commits and their root trees mostly hold the rest of what they changed.
     let ids: Vec<ObjectId> = commits.iter().flat_map(|c| [c.id, c.root_tree]).collect();
     blobs.prefetch(&ids).await?;
-    let mut roots: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let wanted_commits: HashSet<ObjectId> = commits.iter().map(|c| c.id).collect();
+    let roots: HashMap<ObjectId, ObjectId> = commits.iter().map(|c| (c.id, c.root_tree)).collect();
+    let mut jobs: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::with_capacity(commits.len());
+    for c in &commits {
+        // A shallow commit's parents are not on the client: its whole tree goes.
+        let parents: &[ObjectId] = if cut.contains(&c.id) { &[] } else { &c.parents };
+        let mut parent_trees = Vec::with_capacity(parents.len());
+        for p in parents {
+            let is_have = !wanted_commits.contains(p);
+            let root = match roots.get(p) {
+                Some(r) => *r,
+                None => recs.get(*p).await?.root_tree,
+            };
+            parent_trees.push((root, is_have));
+        }
+        jobs.push((c.root_tree, parent_trees));
+    }
+    drop(recs);
+    drop(roots);
+    drop(wanted_commits);
+
     let mut plan = Plan {
         tags: wants.tags.clone(),
         ..Plan::default()
     };
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    // Trees a partial clone asks for go whole, as roots without parents
-    let roots_wanted: Vec<(ObjectId, Vec<ObjectId>)> = wants.trees.iter().map(|t| (*t, Vec::new())).collect();
-    for (tree, bases) in roots_wanted {
-        let mut trees = prefetch_tree(blobs, tree, bases.clone()).await?;
-        walk_tree(&mut trees, tree, bases, filter, &mut seen, &mut plan).await?;
+    let mut walk = WalkState::default();
+    let mut spooler = spool_opts.map(|opts| TreeSpoolBuilder::new(meta, blobs, repo, opts));
+
+    // Trees a partial clone asks for go whole, as roots without parents.
+    if !wants.trees.is_empty() {
+        let roots_wanted: Vec<(ObjectId, Vec<(ObjectId, bool)>)> =
+            wants.trees.iter().map(|t| (*t, Vec::new())).collect();
+        let mut window_trees = prefetch_window_trees(blobs, &roots_wanted, &walk).await?;
+        let mut pending = spooler.as_ref().map(|_| Vec::new());
+        for (tree, bases) in roots_wanted {
+            walk_tree_newest_first(
+                blobs,
+                &mut window_trees,
+                tree,
+                bases,
+                filter,
+                &mut walk,
+                &mut plan,
+                pending.as_mut(),
+            )
+            .await?;
+        }
+        if let (Some(s), Some(items)) = (spooler.as_mut(), pending) {
+            s.flush(items, &window_trees).await?;
+        }
     }
     for f in &wants.files {
-        if seen.insert(*f) {
+        if walk.emitted_files.insert(*f) {
             check_blob(*f)?;
             plan.files.push((*f, None));
             plan.file_sizes.push(0);
         }
     }
-    let mut jobs: Vec<(ObjectId, Vec<ObjectId>)> = Vec::with_capacity(commits.len());
-    for c in commits.iter().rev() {
-        // A shallow commit's parents are not on the client: its whole tree goes
-        let parents: &[ObjectId] = if cut.contains(&c.id) { &[] } else { &c.parents };
-        let mut parent_trees = Vec::with_capacity(parents.len());
-        for p in parents {
-            let root = match roots.get(p) {
-                Some(r) => *r,
-                None => recs.get(*p).await?.root_tree,
-            };
-            parent_trees.push(root);
+    for chunk in jobs.chunks(COMMIT_WINDOW) {
+        let mut window_trees = prefetch_window_trees(blobs, chunk, &walk).await?;
+        let mut pending = spooler.as_ref().map(|_| Vec::new());
+        for (root, bases) in chunk {
+            walk_tree_newest_first(
+                blobs,
+                &mut window_trees,
+                *root,
+                bases.clone(),
+                filter,
+                &mut walk,
+                &mut plan,
+                pending.as_mut(),
+            )
+            .await?;
         }
-        roots.insert(c.id, c.root_tree);
-        jobs.push((c.root_tree, parent_trees));
+        if let (Some(s), Some(items)) = (spooler.as_mut(), pending) {
+            s.flush(items, &window_trees).await?;
+        }
     }
-    // Reading a commit's trees takes a few reads one after the other (a tree names the next),
-    // and the walk below needs the commits in order. So the reads of the next commits run ahead
-    // of it, each commit's own level-parallel prefetch in the stream.
-    let mut ahead = std::pin::pin!(
-        futures::stream::iter(jobs.iter().cloned())
-            .map(|(root, bases)| prefetch_tree(blobs, root, bases))
-            .buffered(READ_AHEAD)
-    );
-    for (root, bases) in &jobs {
-        let mut trees = ahead.try_next().await?.expect("a read for each commit");
-        walk_tree(&mut trees, *root, bases.clone(), filter, &mut seen, &mut plan).await?;
+    if let Some(s) = spooler {
+        plan.spooled_trees = s.count;
+        plan.tree_spool = Some(s.spool);
     }
     plan.commits = commits;
     Ok(plan)
@@ -1113,17 +1611,25 @@ impl Out {
     }
 }
 
-/// A file's cached git blob SHA from derived metadata, if stored.
-async fn cached_blob_sha(meta: &dyn MetaStore, repo: &str, id: ObjectId) -> scion_store::Result<Option<[u8; 20]>> {
-    let found = meta
-        .get_derived(
-            repo,
-            scion_query::GIT_BLOB_KIND,
-            scion_query::GIT_OBJECT_VERSION,
-            &id.to_bytes(),
-        )
-        .await?;
-    Ok(found.and_then(|v| <[u8; 20]>::try_from(v.as_slice()).ok()))
+/// Cached git blob SHAs from derived metadata, in one batched metadata lookup.
+async fn cached_blob_shas(
+    meta: &dyn MetaStore,
+    repo: &str,
+    ids: &[ObjectId],
+) -> scion_store::Result<HashMap<ObjectId, [u8; 20]>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(1000) {
+        let keys: Vec<Vec<u8>> = chunk.iter().map(|id| id.to_bytes().to_vec()).collect();
+        let values = meta
+            .get_derived_many(repo, scion_query::GIT_BLOB_KIND, scion_query::GIT_OBJECT_VERSION, &keys)
+            .await?;
+        for (&id, v) in chunk.iter().zip(values) {
+            if let Some(sha) = v.and_then(|v| <[u8; 20]>::try_from(v.as_slice()).ok()) {
+                out.insert(id, sha);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// How a pack may refer to other objects.
@@ -1136,7 +1642,7 @@ pub struct PackOptions {
 }
 
 /// What the cache of base contents may hold.
-const RECENT_BYTES: usize = 64 << 20;
+const RECENT_BYTES: usize = 48 << 20;
 /// Maximum delta chain depth emitted in a pack (matching git's default `pack.depth = 50`), so
 /// `git index-pack` resolves chains in parallel rather than chasing thousand-deep linear chains.
 const MAX_DELTA_DEPTH: usize = 50;
@@ -1174,6 +1680,74 @@ fn cap_delta_depth(
     out
 }
 
+/// Reorders `(id, base)` file entries using Kahn's topological sort keyed by storage
+/// `(pack_rank, offset)` so packs are scanned sequentially once while strictly preserving every
+/// in-pack delta edge (`base` emitted before dependent).
+fn order_files_by_pack(
+    items: Vec<(ObjectId, Option<ObjectId>)>,
+    sizes: &[u64],
+    hints: &[Option<([u8; 32], u64)>],
+) -> (Vec<(ObjectId, Option<ObjectId>)>, Vec<u64>) {
+    if items.len() <= 1 || hints.iter().all(Option::is_none) {
+        return (items, sizes.to_vec());
+    }
+    let n = items.len();
+    let mut index_of: HashMap<ObjectId, usize> = HashMap::with_capacity(n);
+    for (i, &(id, _)) in items.iter().enumerate() {
+        index_of.insert(id, i);
+    }
+    let mut pack_rank: HashMap<[u8; 32], usize> = HashMap::new();
+    for (i, hint) in hints.iter().enumerate() {
+        if let Some((pack, _)) = hint {
+            pack_rank.entry(*pack).or_insert(i);
+        }
+    }
+    let key_of = |i: usize| -> (u8, usize, u64, usize) {
+        match hints.get(i).and_then(|h| *h) {
+            Some((pack, offset)) => (0, pack_rank[&pack], offset, i),
+            None => (1, usize::MAX, i as u64, i),
+        }
+    };
+    let mut in_deg = vec![0u32; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, &(_, base)) in items.iter().enumerate() {
+        if let Some(b) = base
+            && let Some(&bi) = index_of.get(&b)
+            && bi != i
+        {
+            in_deg[i] += 1;
+            children[bi].push(i);
+        }
+    }
+    let mut heap: BinaryHeap<std::cmp::Reverse<(u8, usize, u64, usize)>> = BinaryHeap::new();
+    for (i, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            heap.push(std::cmp::Reverse(key_of(i)));
+        }
+    }
+    let mut out_items = Vec::with_capacity(n);
+    let mut out_sizes = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while let Some(std::cmp::Reverse((_, _, _, i))) = heap.pop() {
+        emitted[i] = true;
+        out_items.push(items[i]);
+        out_sizes.push(sizes.get(i).copied().unwrap_or(0));
+        for &c in &children[i] {
+            in_deg[c] -= 1;
+            if in_deg[c] == 0 {
+                heap.push(std::cmp::Reverse(key_of(c)));
+            }
+        }
+    }
+    for (i, &done) in emitted.iter().enumerate() {
+        if !done {
+            out_items.push(items[i]);
+            out_sizes.push(sizes.get(i).copied().unwrap_or(0));
+        }
+    }
+    (out_items, out_sizes)
+}
+
 /// Holds recently read/built contents that a later entry in the same pack will delta against,
 /// freeing each entry as soon as its last dependent consumes it, within a byte budget.
 struct BaseCache {
@@ -1201,6 +1775,10 @@ impl BaseCache {
             order: VecDeque::new(),
             bytes: 0,
         }
+    }
+
+    fn has_dependents(&self, id: &ObjectId) -> bool {
+        self.remaining.contains_key(id)
     }
 
     fn insert(&mut self, id: ObjectId, content: Bytes) {
@@ -1241,13 +1819,14 @@ struct Deltas {
 }
 
 impl Deltas {
-    /// Writes a pre-compressed entry for `id` and records its pack offset.
-    fn write_prepared(
+    /// Writes a pre-compressed entry for `id` and records its pack offset when `record_offset` is true.
+    fn write_prepared_opt(
         &mut self,
         w: &mut PackWriter,
         id: ObjectId,
         prepared: &Prepared,
         base: Option<(ObjectId, Option<[u8; 20]>)>,
+        record_offset: bool,
     ) -> Bytes {
         let at = w.offset();
         let (ofs_base, ref_sha) = match base {
@@ -1258,8 +1837,21 @@ impl Deltas {
             None => (None, None),
         };
         let entry = w.write_prepared(prepared, ofs_base, ref_sha.as_ref());
-        self.written.insert(id, at);
+        if record_offset {
+            self.written.insert(id, at);
+        }
         entry
+    }
+
+    /// Writes a pre-compressed entry for `id` and records its pack offset.
+    fn write_prepared(
+        &mut self,
+        w: &mut PackWriter,
+        id: ObjectId,
+        prepared: &Prepared,
+        base: Option<(ObjectId, Option<[u8; 20]>)>,
+    ) -> Bytes {
+        self.write_prepared_opt(w, id, prepared, base, true)
     }
 
     /// Whether a delta may name `base`: it is in the pack (once written), or the client has it
@@ -1275,18 +1867,21 @@ impl Deltas {
     }
 }
 
-/// The changesets of these commits, in order, read in parallel.
-fn changesets<'a>(
-    blobs: &'a dyn BlobStore,
-    commits: &'a [ChangesetRecord],
-) -> impl futures::Stream<Item = Result<Changeset>> + 'a {
-    futures::stream::iter(commits)
-        .map(move |c| async move { Ok(scion_query::load_changeset(blobs, c.id).await?) })
-        .buffered(READ_AHEAD)
+/// Loads a batch of changesets in one [`BlobStore::get_many`] call.
+async fn load_changesets_batch(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<Changeset>> {
+    let fetched = blobs.get_many(ids).await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (&id, data) in ids.iter().zip(fetched) {
+        let bytes = data.ok_or(Error::Query(scion_query::QueryError::MissingObject(id)))?;
+        let cs =
+            Changeset::decode(&bytes).map_err(|e| Error::Query(scion_query::QueryError::Corrupt(id, e.to_string())))?;
+        out.push(cs);
+    }
+    Ok(out)
 }
 
 /// For any commits missing from `objects`'s derived SHA cache (for example repositories pushed
-/// before `GIT_COMMIT_KIND` was written at push time), loads their changesets in parallel and
+/// before `GIT_COMMIT_KIND` was written at push time), loads their changesets in batches and
 /// extracts `git.sha1` into `objects` so `start` and `write_pack` avoid per-commit DB writes.
 async fn populate_missing_commit_shas(
     blobs: &dyn BlobStore,
@@ -1303,14 +1898,12 @@ async fn populate_missing_commit_shas(
     }
     missing.sort_unstable();
     missing.dedup();
-    let mut stream = std::pin::pin!(
-        futures::stream::iter(missing)
-            .map(|id| async move { Ok::<_, Error>((id, scion_query::load_changeset(blobs, id).await?)) })
-            .buffered(READ_AHEAD)
-    );
-    while let Some((id, cs)) = stream.try_next().await? {
-        if let Some(sha) = scion_query::git_sha_of(&cs) {
-            objects.insert_commit_sha(id, sha);
+    for chunk in missing.chunks(COMMIT_GET_BATCH) {
+        let loaded = load_changesets_batch(blobs, chunk).await?;
+        for (&id, cs) in chunk.iter().zip(loaded) {
+            if let Some(sha) = scion_query::git_sha_of(&cs) {
+                objects.insert_commit_sha(id, sha);
+            }
         }
     }
     Ok(())
@@ -1349,16 +1942,21 @@ pub async fn start<'a>(
     populate_missing_commit_shas(blobs, &mut objects, &plan.commits).await?;
     let mut commits = Vec::new();
     let mut size = 0;
-    {
-        let mut sets = std::pin::pin!(changesets(blobs, &plan.commits));
-        for c in &plan.commits {
+    if budget > 0 {
+        for chunk in plan.commits.chunks(COMMIT_GET_BATCH) {
             if size >= budget {
                 break;
             }
-            let cs = sets.try_next().await?.expect("a changeset for each commit");
-            let entry = writer.object(Kind::Commit, &objects.commit_of(c, &cs).await?);
-            size += entry.len();
-            commits.push(entry);
+            let batch_ids: Vec<ObjectId> = chunk.iter().map(|c| c.id).collect();
+            let loaded = load_changesets_batch(blobs, &batch_ids).await?;
+            for (c, cs) in chunk.iter().zip(loaded) {
+                if size >= budget {
+                    break;
+                }
+                let entry = writer.object(Kind::Commit, &objects.commit_of(c, &cs).await?);
+                size += entry.len();
+                commits.push(entry);
+            }
         }
     }
     Ok(Started {
@@ -1382,14 +1980,7 @@ enum FileBasePlan {
     Outside(ObjectId),
 }
 
-enum FileBaseFetched {
-    None,
-    InPack(ObjectId, Option<[u8; 20]>),
-    Outside(ObjectId, Bytes, [u8; 20]),
-}
-
-/// Writes a started pack. Trees and files go in the plan's order, oldest first, so that a
-/// delta's base comes before it. Returns early, with no error, when the client goes away.
+/// Writes a started pack. Returns early, with no error, when the client goes away.
 pub async fn write_pack(started: Started<'_>, out: &Out, opts: PackOptions) -> Result<()> {
     let res = write_pack_inner(started, out, opts).await;
     let _ = out.flush_data().await;
@@ -1398,14 +1989,13 @@ pub async fn write_pack(started: Started<'_>, out: &Out, opts: PackOptions) -> R
 
 async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) -> Result<()> {
     let Started {
-        plan,
+        mut plan,
         mut objects,
         writer: mut w,
         head,
         commits,
     } = started;
     let (meta, blobs, repo) = (objects.meta, objects.blobs, objects.repo);
-    let plan = &plan;
     if !out
         .progress(&format!("Counting objects: {}, done.\n", plan.len()))
         .await
@@ -1422,12 +2012,14 @@ async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) ->
         }
     }
     if built < plan.commits.len() {
-        let mut sets = std::pin::pin!(changesets(blobs, &plan.commits[built..]));
-        for c in &plan.commits[built..] {
-            let cs = sets.try_next().await?.expect("a changeset for each commit");
-            let body = objects.commit_of(c, &cs).await?;
-            if !out.data(w.object(Kind::Commit, &body)).await {
-                return Ok(());
+        for chunk in plan.commits[built..].chunks(COMMIT_GET_BATCH) {
+            let batch_ids: Vec<ObjectId> = chunk.iter().map(|c| c.id).collect();
+            let loaded = load_changesets_batch(blobs, &batch_ids).await?;
+            for (c, cs) in chunk.iter().zip(loaded) {
+                let body = objects.commit_of(c, &cs).await?;
+                if !out.data(w.object(Kind::Commit, &body)).await {
+                    return Ok(());
+                }
             }
         }
     }
@@ -1436,146 +2028,187 @@ async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) ->
             return Ok(());
         }
     }
+    // Commits are done; free commit records immediately.
+    plan.commits.clear();
+    plan.commits.shrink_to_fit();
+
+    let workers = cpu_workers();
+    let tree_spool = plan.tree_spool.take();
+    if let Some(spool) = tree_spool {
+        // Trees were already encoded and spooled during `plan_with_options`: drop `objects` now
+        // so all SHA caches are freed before streaming trees and files.
+        drop(objects);
+        let trees_ok = scion_store::timed("trees", spool.stream_to(&mut w, out)).await?;
+        if !trees_ok {
+            return Ok(());
+        }
+    } else {
+        // Fallback path when a caller constructed `Plan` via `upload::plan` without spooling.
+        scion_store::timed("prefetch", async {
+            let ids: Vec<ObjectId> = plan
+                .trees
+                .iter()
+                .flat_map(|(id, base)| std::iter::once(*id).chain(*base))
+                .collect();
+            blobs.prefetch(&ids).await
+        })
+        .await?;
+        let planned_trees: HashSet<ObjectId> = plan.trees.iter().map(|(id, _)| *id).collect();
+        let mut d = Deltas {
+            opts,
+            planned: planned_trees,
+            written: HashMap::new(),
+        };
+        let capped_trees = cap_delta_depth(&plan.trees, &d.planned, opts.thin);
+        let mut tree_bases = BaseCache::for_plan(&capped_trees);
+        let mut trees_seen: HashSet<ObjectId> = HashSet::with_capacity(capped_trees.len());
+        let trees_ok = scion_store::timed("trees", async {
+            for chunk in capped_trees.chunks(TREE_BATCH) {
+                let ids: Vec<ObjectId> = chunk.iter().map(|(t, _)| *t).collect();
+                let mut outside_ids: Vec<ObjectId> = chunk
+                    .iter()
+                    .filter_map(|(_, b)| b.filter(|b| opts.thin && !d.planned.contains(b)))
+                    .collect();
+                outside_ids.sort_unstable();
+                outside_ids.dedup();
+                let mut all_ids = ids.clone();
+                all_ids.extend_from_slice(&outside_ids);
+                let fetched_map: HashMap<ObjectId, Arc<Tree>> =
+                    load_trees_batch(blobs, &all_ids).await?.into_iter().collect();
+                let loaded: Vec<Arc<Tree>> = ids.iter().map(|id| fetched_map[id].clone()).collect();
+                let outside_loaded: Vec<(ObjectId, Arc<Tree>)> =
+                    outside_ids.iter().map(|id| (*id, fetched_map[id].clone())).collect();
+                let all_trees: Vec<&Tree> = loaded
+                    .iter()
+                    .map(Arc::as_ref)
+                    .chain(outside_loaded.iter().map(|(_, t)| t.as_ref()))
+                    .collect();
+                let sha_bases: Vec<ObjectId> = chunk
+                    .iter()
+                    .filter_map(|(_, b)| b.filter(|b| d.can_name(*b) && d.by_ref(*b)))
+                    .collect();
+                objects.prefetch_entries(&all_trees, &sha_bases).await?;
+                let mut outside_bodies: HashMap<ObjectId, (Bytes, [u8; 20])> =
+                    HashMap::with_capacity(outside_loaded.len());
+                for (b, tree) in &outside_loaded {
+                    let bytes = Bytes::from(objects.tree(*b, tree).await?);
+                    let sha = objects.tree_sha(*b).await?;
+                    outside_bodies.insert(*b, (bytes, sha));
+                }
+                type TreeJob = (ObjectId, Bytes, Option<(ObjectId, Bytes, Option<[u8; 20]>)>);
+                let mut jobs: Vec<TreeJob> = Vec::with_capacity(chunk.len());
+                for ((t, base), tree) in chunk.iter().zip(loaded) {
+                    let body = Bytes::from(objects.tree(*t, &tree).await?);
+                    let base_info = match base.filter(|b| d.can_name(*b)) {
+                        Some(b) => {
+                            if let Some((bytes, sha)) = outside_bodies.get(&b) {
+                                Some((b, bytes.clone(), Some(*sha)))
+                            } else if trees_seen.contains(&b) {
+                                match tree_bases.take(&b) {
+                                    Some(bytes) => {
+                                        let sha = match d.by_ref(b) {
+                                            true => Some(objects.tree_sha(b).await?),
+                                            false => None,
+                                        };
+                                        Some((b, bytes, sha))
+                                    }
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    trees_seen.insert(*t);
+                    tree_bases.insert(*t, body.clone());
+                    jobs.push((*t, body, base_info));
+                }
+                let mut subchunks: Vec<Vec<TreeJob>> = Vec::with_capacity(jobs.len().div_ceil(TREE_CPU_CHUNK));
+                let mut it = jobs.into_iter();
+                loop {
+                    let batch: Vec<TreeJob> = it.by_ref().take(TREE_CPU_CHUNK).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    subchunks.push(batch);
+                }
+                let mut prepared_batches = std::pin::pin!(
+                    futures::stream::iter(subchunks)
+                        .map(|batch| async move {
+                            tokio::task::spawn_blocking(move || {
+                                batch
+                                    .into_iter()
+                                    .map(|(t, body, base_info)| {
+                                        let prepared = Prepared::build(
+                                            Kind::Tree,
+                                            &body,
+                                            base_info.as_ref().map(|(_, bytes, _)| &bytes[..]),
+                                        );
+                                        let meta = base_info.map(|(b, _, sha)| (b, sha));
+                                        (t, prepared, meta)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            .map_err(|e| Error::Internal(format!("tree pack worker failed: {e}")))
+                        })
+                        .buffered(workers)
+                );
+                while let Some(batch) = prepared_batches.try_next().await? {
+                    for (t, prepared, base_meta) in batch {
+                        let entry = d.write_prepared(&mut w, t, &prepared, base_meta);
+                        if !out.data(entry).await {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Ok::<_, Error>(true)
+        })
+        .await?;
+        if !trees_ok {
+            return Ok(());
+        }
+        drop(objects);
+        drop(tree_bases);
+        plan.trees.clear();
+        plan.trees.shrink_to_fit();
+    }
+
+    if plan.files.is_empty() {
+        out.data(w.finish()).await;
+        return Ok(());
+    }
+
     scion_store::timed("prefetch", async {
         let ids: Vec<ObjectId> = plan
-            .trees
+            .files
             .iter()
-            .chain(&plan.files)
             .flat_map(|(id, base)| std::iter::once(*id).chain(*base))
             .collect();
         blobs.prefetch(&ids).await
     })
     .await?;
+
+    // Files: reorder in pack-offset locality order (preserving every in-pack delta dependency),
+    // prefetch 1 byte-bounded `get_many` batch ahead of bounded CPU compression workers.
+    let planned_files: HashSet<ObjectId> = plan.files.iter().map(|(id, _)| *id).collect();
+    let capped_files = cap_delta_depth(&plan.files, &planned_files, opts.thin);
+    let file_ids: Vec<ObjectId> = capped_files.iter().map(|(id, _)| *id).collect();
+    let hints = blobs.pack_order_hints(&file_ids);
+    drop(file_ids);
+    let (ordered_files, ordered_sizes) = order_files_by_pack(capped_files, &plan.file_sizes, &hints);
+    drop(hints);
+    let mut file_bases = BaseCache::for_plan(&ordered_files);
     let mut d = Deltas {
         opts,
-        planned: plan.trees.iter().chain(&plan.files).map(|(id, _)| *id).collect(),
+        planned: planned_files,
         written: HashMap::new(),
     };
-    let workers = cpu_workers();
-
-    // Trees: load in batches of TREE_BATCH, prefetch entry SHAs in one batch per kind, then
-    // compute deltas and zlib compression across worker threads.
-    let capped_trees = cap_delta_depth(&plan.trees, &d.planned, opts.thin);
-    let mut tree_bases = BaseCache::for_plan(&capped_trees);
-    let mut trees_seen: HashSet<ObjectId> = HashSet::with_capacity(capped_trees.len());
-    let trees_ok = scion_store::timed("trees", async {
-        for chunk in capped_trees.chunks(TREE_BATCH) {
-            let ids: Vec<ObjectId> = chunk.iter().map(|(t, _)| *t).collect();
-            let mut outside_ids: Vec<ObjectId> = chunk
-                .iter()
-                .filter_map(|(_, b)| b.filter(|b| opts.thin && !d.planned.contains(b)))
-                .collect();
-            outside_ids.sort_unstable();
-            outside_ids.dedup();
-            let (loaded, outside_loaded): (Vec<Tree>, Vec<(ObjectId, Tree)>) = tokio::try_join!(
-                futures::stream::iter(ids)
-                    .map(|t| load_tree(blobs, t))
-                    .buffered(READ_AHEAD)
-                    .try_collect(),
-                futures::stream::iter(outside_ids)
-                    .map(|b| async move { Ok::<_, Error>((b, load_tree(blobs, b).await?)) })
-                    .buffered(READ_AHEAD)
-                    .try_collect(),
-            )?;
-            let all_trees: Vec<&Tree> = loaded.iter().chain(outside_loaded.iter().map(|(_, t)| t)).collect();
-            let sha_bases: Vec<ObjectId> = chunk
-                .iter()
-                .filter_map(|(_, b)| b.filter(|b| d.can_name(*b) && d.by_ref(*b)))
-                .collect();
-            objects.prefetch_entries(&all_trees, &sha_bases).await?;
-            let mut outside_bodies: HashMap<ObjectId, (Bytes, [u8; 20])> = HashMap::with_capacity(outside_loaded.len());
-            for (b, tree) in &outside_loaded {
-                let bytes = Bytes::from(objects.tree(*b, tree).await?);
-                let sha = objects.tree_sha(*b).await?;
-                outside_bodies.insert(*b, (bytes, sha));
-            }
-            type TreeJob = (ObjectId, Bytes, Option<(ObjectId, Bytes, Option<[u8; 20]>)>);
-            let mut jobs: Vec<TreeJob> = Vec::with_capacity(chunk.len());
-            for ((t, base), tree) in chunk.iter().zip(loaded) {
-                let body = Bytes::from(objects.tree(*t, &tree).await?);
-                let base_info = match base.filter(|b| d.can_name(*b)) {
-                    Some(b) => {
-                        if let Some((bytes, sha)) = outside_bodies.get(&b) {
-                            Some((b, bytes.clone(), Some(*sha)))
-                        } else if trees_seen.contains(&b) {
-                            match tree_bases.take(&b) {
-                                Some(bytes) => {
-                                    let sha = match d.by_ref(b) {
-                                        true => Some(objects.tree_sha(b).await?),
-                                        false => None,
-                                    };
-                                    Some((b, bytes, sha))
-                                }
-                                None => None,
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-                trees_seen.insert(*t);
-                tree_bases.insert(*t, body.clone());
-                jobs.push((*t, body, base_info));
-            }
-            // Delta + zlib-compress sub-chunks in parallel on the blocking thread pool.
-            let mut subchunks: Vec<Vec<TreeJob>> = Vec::with_capacity(jobs.len().div_ceil(TREE_CPU_CHUNK));
-            let mut it = jobs.into_iter();
-            loop {
-                let batch: Vec<TreeJob> = it.by_ref().take(TREE_CPU_CHUNK).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                subchunks.push(batch);
-            }
-            let mut prepared_batches = std::pin::pin!(
-                futures::stream::iter(subchunks)
-                    .map(|batch| async move {
-                        tokio::task::spawn_blocking(move || {
-                            batch
-                                .into_iter()
-                                .map(|(t, body, base_info)| {
-                                    let prepared = Prepared::build(
-                                        Kind::Tree,
-                                        &body,
-                                        base_info.as_ref().map(|(_, bytes, _)| &bytes[..]),
-                                    );
-                                    let meta = base_info.map(|(b, _, sha)| (b, sha));
-                                    (t, prepared, meta)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await
-                        .map_err(|e| Error::Internal(format!("tree pack worker failed: {e}")))
-                    })
-                    .buffered(workers)
-            );
-            while let Some(batch) = prepared_batches.try_next().await? {
-                for (t, prepared, base_meta) in batch {
-                    let entry = d.write_prepared(&mut w, t, &prepared, base_meta);
-                    if !out.data(entry).await {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        Ok::<_, Error>(true)
-    })
-    .await?;
-    if !trees_ok {
-        return Ok(());
-    }
-    drop(tree_bases);
-
-    // Files: read each file once in parallel (reusing earlier files from BaseCache as delta bases),
-    // and compute deltas + zlib compression across worker threads in parallel with I/O.
-    // A byte-weighted semaphore lets scattered large files overlap across a wide window without
-    // letting consecutive multi-megabyte files exhaust memory.
-    let capped_files = cap_delta_depth(&plan.files, &d.planned, opts.thin);
-    let mut file_bases = BaseCache::for_plan(&capped_files);
-    let mut seen_files: HashSet<ObjectId> = HashSet::with_capacity(capped_files.len());
-    let mut wanted: Vec<(ObjectId, u32, FileBasePlan)> = Vec::with_capacity(capped_files.len());
-    for (idx, &(id, base)) in capped_files.iter().enumerate() {
+    let mut seen_files: HashSet<ObjectId> = HashSet::with_capacity(ordered_files.len());
+    let mut wanted: Vec<(ObjectId, u64, bool, FileBasePlan)> = Vec::with_capacity(ordered_files.len());
+    for (idx, &(id, base)) in ordered_files.iter().enumerate() {
         let base_plan = match base {
             Some(b) if seen_files.contains(&b) => FileBasePlan::InPack {
                 id: b,
@@ -1585,115 +2218,158 @@ async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) ->
             _ => FileBasePlan::None,
         };
         seen_files.insert(id);
-        let size = plan.file_sizes.get(idx).copied().unwrap_or(0);
-        let permits = u32::try_from(size.div_ceil(1024).max(1))
-            .unwrap_or(FILE_INFLIGHT_KIB)
-            .min(FILE_INFLIGHT_KIB);
-        wanted.push((id, permits, base_plan));
+        let size = ordered_sizes.get(idx).copied().unwrap_or(0);
+        let record_offset = opts.ofs && file_bases.has_dependents(&id);
+        wanted.push((id, size, record_offset, base_plan));
     }
-    let mem_budget = Arc::new(tokio::sync::Semaphore::new(FILE_INFLIGHT_KIB as usize));
+    drop(seen_files);
+    drop(ordered_files);
+    drop(ordered_sizes);
+    plan.files.clear();
+    plan.files.shrink_to_fit();
+    plan.file_sizes.clear();
+    plan.file_sizes.shrink_to_fit();
+
+    let mut batches: Vec<Vec<(ObjectId, bool, FileBasePlan)>> = Vec::new();
+    let mut cur_batch: Vec<(ObjectId, bool, FileBasePlan)> = Vec::new();
+    let mut batch_bytes = 0u64;
+    for (id, sz, record_offset, base_plan) in wanted {
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= FILE_BATCH_MAX_COUNT || batch_bytes.saturating_add(sz) > FILE_BATCH_MAX_BYTES)
+        {
+            batches.push(std::mem::take(&mut cur_batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(sz);
+        cur_batch.push((id, record_offset, base_plan));
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
     let files_ok = scion_store::timed("files", async {
-        // Acquire memory permits strictly in plan order BEFORE entering `.buffered(...)`, so a
-        // later item waiting in FuturesOrdered's output queue can never hold permits needed by
-        // an earlier item.
-        let gated = futures::stream::unfold((wanted.into_iter(), mem_budget), |(mut iter, sem)| async move {
-            let (id, permits, base_plan) = iter.next()?;
-            let permit = sem.clone().acquire_many_owned(permits).await;
-            Some(((id, base_plan, permit), (iter, sem)))
-        });
-        let io_stream = gated
-            .map(|(id, base_plan, permit)| async move {
-                let permit = permit.map_err(|_| Error::Internal("file memory budget closed".into()))?;
-                match base_plan {
-                    FileBasePlan::None => {
-                        let content = blobs.get(&id).await?.ok_or_else(|| {
-                            Error::Unservable(format!("the content of file {id} is missing (purged?)"))
-                        })?;
-                        Ok::<_, Error>((id, content, FileBaseFetched::None, permit))
-                    }
+        let mut sent = 0usize;
+        let need_ref_sha = !opts.ofs;
+        for slice in batches {
+            let mut fetch_ids: Vec<ObjectId> = Vec::with_capacity(slice.len());
+            let mut sha_ids: Vec<ObjectId> = Vec::new();
+            for (id, _, base_plan) in &slice {
+                fetch_ids.push(*id);
+                match *base_plan {
+                    FileBasePlan::None => {}
                     FileBasePlan::InPack { id: b, need_sha } => {
-                        let (content, sha) = if need_sha {
-                            let (c, s) = tokio::try_join!(blobs.get(&id), cached_blob_sha(meta, repo, b))?;
-                            (c, s)
-                        } else {
-                            (blobs.get(&id).await?, None)
-                        };
-                        let content = content.ok_or_else(|| {
-                            Error::Unservable(format!("the content of file {id} is missing (purged?)"))
-                        })?;
-                        Ok((id, content, FileBaseFetched::InPack(b, sha), permit))
+                        if need_sha {
+                            sha_ids.push(b);
+                        }
                     }
                     FileBasePlan::Outside(b) => {
-                        let (content, base_bytes) = tokio::try_join!(blobs.get(&id), blobs.get(&b))?;
-                        let content = content.ok_or_else(|| {
-                            Error::Unservable(format!("the content of file {id} is missing (purged?)"))
-                        })?;
-                        let fetched = match base_bytes.filter(|_| content.len() <= crate::delta::MAX_DELTA_INPUT) {
-                            Some(bytes) => {
-                                let sha = match cached_blob_sha(meta, repo, b).await? {
-                                    Some(sha) => sha,
-                                    None => scion_query::git_hash("blob", &bytes),
-                                };
-                                FileBaseFetched::Outside(b, bytes, sha)
-                            }
-                            None => FileBaseFetched::None,
-                        };
-                        Ok((id, content, fetched, permit))
+                        fetch_ids.push(b);
+                        sha_ids.push(b);
                     }
                 }
-            })
-            .buffered(FILE_READ_AHEAD);
-
-        let prepared_files = io_stream
-            .map(move |item| {
-                let (id, content, base_fetched, permit) = match item {
-                    Ok(v) => v,
-                    Err(e) => return futures::future::Either::Left(futures::future::ready(Err(e))),
-                };
-                let base = match base_fetched {
-                    FileBaseFetched::Outside(b, bytes, sha) => Some((b, bytes, Some(sha))),
-                    FileBaseFetched::InPack(b, sha_opt) => file_bases.take(&b).map(|bytes| (b, bytes, sha_opt)),
-                    FileBaseFetched::None => None,
-                };
-                file_bases.insert(id, content.clone());
-                let need_ref_sha = !opts.ofs;
-                let content_len = content.len();
-                let base_len = base.as_ref().map_or(0, |(_, bytes, _)| bytes.len());
-                let build = move || {
-                    let _permit = permit;
-                    let base_meta = base.as_ref().map(|(b, bytes, sha_opt)| {
-                        let sha = if need_ref_sha || sha_opt.is_some() {
-                            Some(sha_opt.unwrap_or_else(|| scion_query::git_hash("blob", bytes)))
-                        } else {
-                            None
-                        };
-                        (*b, sha)
-                    });
-                    let prepared = Prepared::build(Kind::Blob, &content, base.as_ref().map(|(_, bytes, _)| &bytes[..]));
-                    (id, prepared, base_meta)
-                };
-                if content_len <= INLINE_PREPARE_BYTES && base_len <= INLINE_PREPARE_BYTES {
-                    futures::future::Either::Left(futures::future::ready(Ok(build())))
-                } else {
-                    futures::future::Either::Right(async move {
-                        tokio::task::spawn_blocking(build)
-                            .await
-                            .map_err(|e| Error::Internal(format!("file pack worker failed: {e}")))
-                    })
-                }
-            })
-            .buffered(workers);
-
-        let mut prepared_files = std::pin::pin!(prepared_files);
-        let mut sent = 0usize;
-        while let Some((id, prepared, base_meta)) = prepared_files.try_next().await? {
-            let entry = d.write_prepared(&mut w, id, &prepared, base_meta);
-            if !out.data(entry).await {
-                return Ok(false);
             }
-            sent += 1;
-            if sent.is_multiple_of(10_000) && !out.progress(&format!("Writing files: {sent}\r")).await {
-                return Ok(false);
+            let fetched = blobs.get_many(&fetch_ids).await?;
+            let mut by_id: HashMap<ObjectId, Bytes> = HashMap::with_capacity(fetch_ids.len());
+            for (id, data) in fetch_ids.into_iter().zip(fetched) {
+                if let Some(bytes) = data {
+                    by_id.insert(id, bytes);
+                }
+            }
+            let cached_shas = if sha_ids.is_empty() {
+                HashMap::new()
+            } else {
+                sha_ids.sort_unstable();
+                sha_ids.dedup();
+                cached_blob_shas(meta, repo, &sha_ids).await?
+            };
+            type FileJob = (ObjectId, bool, Bytes, Option<(ObjectId, Bytes, Option<[u8; 20]>)>);
+            let mut jobs: Vec<FileJob> = Vec::with_capacity(slice.len());
+            let mut heavy_count = 0usize;
+            for (id, record_offset, base_plan) in &slice {
+                let content = by_id
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| Error::Unservable(format!("the content of file {id} is missing (purged?)")))?;
+                let base = match *base_plan {
+                    FileBasePlan::None => None,
+                    FileBasePlan::InPack { id: b, need_sha } => {
+                        let sha_opt = if need_sha { cached_shas.get(&b).copied() } else { None };
+                        file_bases.take(&b).map(|bytes| (b, bytes, sha_opt))
+                    }
+                    FileBasePlan::Outside(b) => by_id
+                        .get(&b)
+                        .filter(|_| content.len() <= crate::delta::MAX_DELTA_INPUT)
+                        .map(|bytes| {
+                            let sha = cached_shas
+                                .get(&b)
+                                .copied()
+                                .unwrap_or_else(|| scion_query::git_hash("blob", bytes));
+                            (b, bytes.clone(), Some(sha))
+                        }),
+                };
+                file_bases.insert(*id, content.clone());
+                if content.len() > INLINE_PREPARE_BYTES
+                    || base.as_ref().is_some_and(|(_, b, _)| b.len() > INLINE_PREPARE_BYTES)
+                {
+                    heavy_count += 1;
+                }
+                jobs.push((*id, *record_offset, content, base));
+            }
+            drop(by_id);
+
+            let build_one = move |(id, record_offset, content, base): FileJob| {
+                let base_meta = base.as_ref().map(|(b, bytes, sha_opt)| {
+                    let sha = if need_ref_sha || sha_opt.is_some() {
+                        Some(sha_opt.unwrap_or_else(|| scion_query::git_hash("blob", bytes)))
+                    } else {
+                        None
+                    };
+                    (*b, sha)
+                });
+                let prepared = Prepared::build(Kind::Blob, &content, base.as_ref().map(|(_, bytes, _)| &bytes[..]));
+                (id, record_offset, prepared, base_meta)
+            };
+
+            type PreparedFile = (ObjectId, bool, Prepared, Option<(ObjectId, Option<[u8; 20]>)>);
+            let prepared_list: Vec<PreparedFile> = if heavy_count <= 1 || jobs.len() <= 2 {
+                jobs.into_iter().map(build_one).collect()
+            } else {
+                // Split into at most `workers` chunks so we bound blocking-pool thread count.
+                let chunk_len = jobs.len().div_ceil(workers);
+                let mut subchunks: Vec<Vec<FileJob>> = Vec::with_capacity(workers);
+                let mut it = jobs.into_iter();
+                loop {
+                    let c: Vec<FileJob> = it.by_ref().take(chunk_len).collect();
+                    if c.is_empty() {
+                        break;
+                    }
+                    subchunks.push(c);
+                }
+                let mut stream = std::pin::pin!(
+                    futures::stream::iter(subchunks)
+                        .map(|chunk| async move {
+                            tokio::task::spawn_blocking(move || chunk.into_iter().map(build_one).collect::<Vec<_>>())
+                                .await
+                                .map_err(|e| Error::Internal(format!("file pack worker failed: {e}")))
+                        })
+                        .buffered(workers)
+                );
+                let mut out_vec = Vec::with_capacity(slice.len());
+                while let Some(part) = stream.try_next().await? {
+                    out_vec.extend(part);
+                }
+                out_vec
+            };
+
+            for (id, record_offset, prepared, base_meta) in prepared_list {
+                let entry = d.write_prepared_opt(&mut w, id, &prepared, base_meta, record_offset);
+                if !out.data(entry).await {
+                    return Ok(false);
+                }
+                sent += 1;
+                if sent.is_multiple_of(10_000) && !out.progress(&format!("Writing files: {sent}\r")).await {
+                    return Ok(false);
+                }
             }
         }
         Ok::<_, Error>(true)
@@ -2020,5 +2696,176 @@ mod tests {
         // 120 revisions reset at 0, 51, 102 -> 3 whole roots
         let roots = depth.values().filter(|&&d| d == 0).count();
         assert_eq!(roots, 3);
+    }
+
+    #[tokio::test]
+    async fn tree_spool_spills_past_memory_limit_and_preserves_pack_hash() {
+        let mut spool = TreeSpool::new();
+        let chunk = vec![0x5au8; 512 << 10];
+        let mut expected = Vec::new();
+        for _ in 0..10 {
+            spool.write(&chunk).expect("write");
+            expected.extend_from_slice(&chunk);
+        }
+        assert!(matches!(spool.storage, TreeSpoolStorage::File(_)));
+        let (mut w_spool, head) = PackWriter::new(1);
+        let (tx, mut rx) = mpsc::channel(256);
+        let out = Out::new(tx, false, false);
+        assert!(out.data(head.clone()).await);
+        assert!(spool.stream_to(&mut w_spool, &out).await.expect("stream"));
+        let trailer = w_spool.finish();
+        assert!(out.data(trailer.clone()).await);
+        drop(out);
+
+        let mut received = Vec::new();
+        while let Some(b) = rx.recv().await {
+            received.extend_from_slice(&b);
+        }
+        assert_eq!(received.len(), head.len() + expected.len() + trailer.len());
+        assert_eq!(&received[head.len()..head.len() + expected.len()], &expected[..]);
+
+        let mut w_direct = PackWriter::new(1).0;
+        w_direct.account_raw(&expected);
+        assert_eq!(trailer, w_direct.finish());
+    }
+
+    #[tokio::test]
+    async fn plan_with_options_spools_trees_once_handles_reverts_and_bounds_blob_gets() {
+        use scion_object::{FileChange, Signature};
+        let store = Arc::new(scion_store::MemStore::new());
+        store.create_repo("r").await.expect("repo");
+        let writer = scion_land::ChangesetWriter::new(store.clone(), store.clone());
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@x".into(),
+            time_ms: 1_700_000_000_000,
+            tz_offset_minutes: 0,
+        };
+        let put_file = |content: &[u8]| {
+            let id = ObjectId::of_blob(content);
+            (id, Bytes::copy_from_slice(content))
+        };
+        // Commit 0: a/keep.txt (unchanged across later commits) + b/var.txt v0
+        // Commit 1..15: edit b/var.txt
+        // Commit 16: revert b/var.txt back to v0 (root tree equals commit 0's root tree!)
+        let keep = put_file(b"unchanged file under a/\n");
+        let v0 = put_file(b"version 0 of b/var.txt with enough bytes for a delta\n");
+        writer.store("r", &[keep.clone(), v0.clone()]).await.expect("store");
+        let c0 = Changeset::new(
+            vec![],
+            sig.clone(),
+            sig.clone(),
+            "c0\n",
+            [0; 16],
+            vec![
+                FileChange::put("a/keep.txt", EntryMode::File, keep.0, keep.1.len() as u64),
+                FileChange::put("b/var.txt", EntryMode::File, v0.0, v0.1.len() as u64),
+            ],
+            Default::default(),
+        )
+        .expect("cs");
+        let mut parent = writer.create("r", &c0).await.expect("create c0").id;
+        for i in 1..=15u8 {
+            let body = format!("version {i} of b/var.txt with enough bytes for a delta\n");
+            let f = put_file(body.as_bytes());
+            writer.store("r", std::slice::from_ref(&f)).await.expect("store");
+            let cs = Changeset::new(
+                vec![parent],
+                sig.clone(),
+                sig.clone(),
+                format!("c{i}\n"),
+                [i; 16],
+                vec![FileChange::put("b/var.txt", EntryMode::File, f.0, f.1.len() as u64)],
+                Default::default(),
+            )
+            .expect("cs");
+            parent = writer.create("r", &cs).await.expect("create").id;
+        }
+        // Revert back to commit 0's exact content so root tree matches c0's root tree.
+        let revert = Changeset::new(
+            vec![parent],
+            sig.clone(),
+            sig.clone(),
+            "revert to c0\n",
+            [99; 16],
+            vec![FileChange::put("b/var.txt", EntryMode::File, v0.0, v0.1.len() as u64)],
+            Default::default(),
+        )
+        .expect("cs");
+        let tip = writer.create("r", &revert).await.expect("create revert").id;
+
+        // Pre-derive SHAs as git push does.
+        scion_query::derive_git_sha(store.as_ref(), store.as_ref(), "r", tip)
+            .await
+            .expect("derive");
+
+        let counted: Arc<dyn BlobStore> = Arc::new(scion_store::CountedBlobs(store.clone()));
+        let stats = Arc::new(scion_store::PushStats::default());
+        let opts = PackOptions { thin: false, ofs: true };
+        let wants = Wants {
+            commits: vec![tip],
+            ..Default::default()
+        };
+        let pack_bytes = scion_store::push_scope(stats.clone(), async {
+            let plan = plan_with_options(
+                store.as_ref(),
+                counted.as_ref(),
+                "r",
+                &wants,
+                &[],
+                &HashSet::new(),
+                Filter::None,
+                opts,
+            )
+            .await
+            .expect("plan");
+            assert!(plan.tree_spool.is_some());
+            assert!(plan.trees.is_empty());
+            let started = start(store.as_ref(), counted.as_ref(), "r", plan, COMMIT_BUFFER)
+                .await
+                .expect("start");
+            let (tx, mut rx) = mpsc::channel(256);
+            let out = Out::new(tx, false, false);
+            write_pack(started, &out, opts).await.expect("write_pack");
+            drop(out);
+            let mut buf = Vec::new();
+            while let Some(b) = rx.recv().await {
+                buf.extend_from_slice(&b);
+            }
+            buf
+        })
+        .await;
+
+        let unpacked = crate::unpack::unpack(&pack_bytes[..], 16 << 20).expect("unpack valid pack");
+        // Verify a/keep.txt is present despite the revert!
+        let keep_sha = scion_query::git_hash("blob", &keep.1);
+        assert_eq!(
+            unpacked.get(&keep_sha).expect("get").expect("keep.txt present").1,
+            keep.1
+        );
+        // 17 commits + ~33 trees + 17 files = ~67 objects, fetched in <= 10 batched get_many calls!
+        let [gets, _, _] = stats.counts();
+        assert!(gets <= 10, "expected batched blob_get <= 10, got {gets}");
+    }
+
+    #[test]
+    fn order_files_by_pack_preserves_deltas_and_groups_packs() {
+        let a = ObjectId::of_blob(b"a");
+        let b = ObjectId::of_blob(b"b");
+        let c = ObjectId::of_blob(b"c");
+        let d = ObjectId::of_blob(b"d");
+        let loose = ObjectId::of_blob(b"loose");
+        let p0 = [0x11; 32];
+        let p1 = [0x22; 32];
+        // `c` deltas on `a`; `a` and `b` are in p0 (out of offset order), `d` in p1, `loose` unpacked.
+        let items = vec![(a, None), (d, None), (b, None), (c, Some(a)), (loose, None)];
+        let sizes = vec![10, 20, 30, 40, 50];
+        let hints = vec![Some((p0, 500)), Some((p1, 100)), Some((p0, 100)), Some((p0, 200)), None];
+        let (ordered, ord_sizes) = order_files_by_pack(items, &sizes, &hints);
+        let ids: Vec<ObjectId> = ordered.iter().map(|(id, _)| *id).collect();
+        // p0 (first seen at index 0) comes before p1, then loose. Within p0: b (100), a (500),
+        // then c (200, unlocked only after its base `a` is emitted!).
+        assert_eq!(ids, vec![b, a, c, d, loose]);
+        assert_eq!(ord_sizes, vec![30, 10, 40, 20, 50]);
     }
 }
