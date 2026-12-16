@@ -52,7 +52,7 @@ impl PushStats {
         }
     }
 
-    /// `(get, head, put)` call counts. `put` counts `put_many` as one call.
+    /// `(get, head, put)` call counts. `get` counts `get_many` and `put` counts `put_many` as one call.
     pub fn counts(&self) -> [u64; 3] {
         [&self.get, &self.head, &self.put].map(|c| c.n.load(Relaxed))
     }
@@ -119,8 +119,19 @@ impl BlobStore for CountedBlobs {
         count(|s| &s.get, self.0.get(id)).await
     }
 
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        count(|s| &s.get, self.0.get_many(ids)).await
+    }
+
     async fn prefetch(&self, ids: &[ObjectId]) -> Result<()> {
         self.0.prefetch(ids).await
+    }
+
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        self.0.pack_order_hints(ids)
     }
 
     async fn exists(&self, id: &ObjectId) -> Result<bool> {
@@ -157,5 +168,15 @@ mod tests {
         let s = stats.summary();
         assert!(s.starts_with("a_ms=") && s.contains(" b_ms="), "{s}");
         assert!(s.contains("blob_get=2 blob_head=1 blob_put=1"), "{s}");
+
+        let stats2 = Arc::new(PushStats::default());
+        scope(stats2.clone(), async {
+            assert_eq!(blobs.get_many(&[]).await.expect("empty"), vec![]);
+            let got = blobs.get_many(&[id, id]).await.expect("many");
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].as_deref(), Some(&b"x"[..]));
+        })
+        .await;
+        assert_eq!(stats2.counts(), [1, 0, 0]);
     }
 }

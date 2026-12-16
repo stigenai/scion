@@ -860,10 +860,28 @@ pub trait BlobStore: Send + Sync + 'static {
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>>;
 
+    /// Reads several objects, returning results in the same order as `ids`. Implementations backed
+    /// by packs can group reads by pack and offset to minimize object-store requests and decode
+    /// delta chains in base-first order.
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.get(id).await?);
+        }
+        Ok(out)
+    }
+
     /// Prepares to read these objects soon, for example by finding where they are in a few
     /// batched calls. Only an optimisation: the default does nothing.
     async fn prefetch(&self, _ids: &[ObjectId]) -> Result<()> {
         Ok(())
+    }
+
+    /// Best-effort in-memory storage locality hints `(pack_id, offset)` for `ids`, in order,
+    /// without issuing I/O. Callers that can emit objects in flexible order (e.g. git upload-pack)
+    /// can use these hints to read packs sequentially and avoid block-cache thrashing.
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        vec![None; ids.len()]
     }
 
     async fn exists(&self, id: &ObjectId) -> Result<bool>;

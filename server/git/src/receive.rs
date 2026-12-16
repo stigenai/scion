@@ -2281,12 +2281,20 @@ mod tests {
         let counting = Counting::new(mem.clone());
         let (cloned, _) = clone_with(&counting, &counting, commits[19], ofs).await;
         assert_same_objects(&h, &cloned);
-        eprintln!("ofs-delta clone: {} get_derived", counting.reads()[0]);
-        assert_eq!(counting.reads()[0], 0, "get_derived calls with ofs-deltas");
+        let ofs_reads = counting.reads();
+        eprintln!(
+            "ofs-delta clone: {} get_derived, {} get_derived_many",
+            ofs_reads[0], ofs_reads[1]
+        );
+        assert_eq!(ofs_reads[0], 0, "get_derived calls with ofs-deltas");
         let counting = Counting::new(mem.clone());
         let (cloned, _) = clone_with(&counting, &counting, commits[19], Default::default()).await;
         assert_same_objects(&h, &cloned);
-        assert!(counting.reads()[0] > 0, "ref-deltas name their bases by SHA");
+        let ref_reads = counting.reads();
+        assert!(
+            ref_reads[0] + ref_reads[1] > ofs_reads[0] + ofs_reads[1],
+            "ref-deltas name their bases by SHA (ofs={ofs_reads:?}, ref={ref_reads:?})"
+        );
     }
 
     /// A clone walks the history with records read in windows, not one at a time.

@@ -475,12 +475,16 @@ async fn fetch(
     if req.wants.is_empty() {
         return;
     }
+    let opts = upload::PackOptions {
+        thin: req.thin_pack,
+        ofs: req.ofs_delta,
+    };
     let started = match negotiate(meta, blobs, repo, req, v2).await {
         Ok((head, None)) => {
             let _ = tx.send(head.freeze()).await;
             return;
         }
-        Ok((head, Some(sel))) => start_pack(meta, blobs, repo, &sel).await.map(|s| (head, s)),
+        Ok((head, Some(sel))) => start_pack(meta, blobs, repo, &sel, opts).await.map(|s| (head, s)),
         Err(e) => Err(e),
     };
     let (head, started) = match started {
@@ -495,10 +499,6 @@ async fn fetch(
         return;
     }
     let out = Out::new(tx.clone(), req.side_band, !req.no_progress);
-    let opts = upload::PackOptions {
-        thin: req.thin_pack,
-        ofs: req.ofs_delta,
-    };
     match upload::write_pack(started, &out, opts).await {
         Ok(()) => out.flush().await,
         Err(e) => {
@@ -621,10 +621,11 @@ async fn start_pack<'a>(
     blobs: &'a dyn BlobStore,
     repo: &'a str,
     sel: &Selection,
+    opts: upload::PackOptions,
 ) -> Result<upload::Started<'a>> {
     let plan = scion_store::timed(
         "plan",
-        upload::plan(meta, blobs, repo, &sel.wants, &sel.haves, &sel.cut, sel.filter),
+        upload::plan_with_options(meta, blobs, repo, &sel.wants, &sel.haves, &sel.cut, sel.filter, opts),
     )
     .await?;
     scion_store::timed("redactions", upload::check_redactions(meta, repo, &plan.files)).await?;
@@ -1161,6 +1162,15 @@ mod tests {
             let got = self.inner.get(id).await;
             self.now.fetch_sub(1, SeqCst);
             got
+        }
+        async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+            use futures::{StreamExt as _, TryStreamExt as _};
+            futures::StreamExt::map(futures::stream::iter(ids.iter().copied()), |id| async move {
+                self.get(&id).await
+            })
+            .buffered(16)
+            .try_collect()
+            .await
         }
         async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
             self.inner.exists(id).await

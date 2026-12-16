@@ -7,6 +7,7 @@
 //!
 //! 「不存在」的结果不缓存（对象可能稍后写入）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -126,9 +127,57 @@ impl BlobStore for CachedBlobs {
         self.flight.run(*id, || self.load(*id)).await
     }
 
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<Bytes>> = vec![None; ids.len()];
+        let mut missing_ids: Vec<ObjectId> = Vec::new();
+        let mut missing_positions: HashMap<ObjectId, Vec<usize>> = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(d) = self.cached(id) {
+                scion_obs::metrics().object_cache("l3", true);
+                out[i] = Some(d);
+            } else {
+                scion_obs::metrics().object_cache("l3", false);
+                missing_positions
+                    .entry(*id)
+                    .or_insert_with(|| {
+                        missing_ids.push(*id);
+                        Vec::new()
+                    })
+                    .push(i);
+            }
+        }
+        if missing_ids.is_empty() {
+            return Ok(out);
+        }
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("blob reads closed".into()))?;
+        let fetched = self.inner.get_many(&missing_ids).await?;
+        for (id, data) in missing_ids.into_iter().zip(fetched) {
+            if let Some(d) = data {
+                self.remember(id, &d);
+                if let Some(positions) = missing_positions.get(&id) {
+                    for &pos in positions {
+                        out[pos] = Some(d.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn prefetch(&self, ids: &[ObjectId]) -> Result<()> {
         let missing: Vec<ObjectId> = ids.iter().filter(|id| self.cached(id).is_none()).copied().collect();
         self.inner.prefetch(&missing).await
+    }
+
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        self.inner.pack_order_hints(ids)
     }
 
     async fn exists(&self, id: &ObjectId) -> Result<bool> {
@@ -182,6 +231,14 @@ mod tests {
                 return Err(Error::Backend("down".into()));
             }
             self.inner.get(id).await
+        }
+        async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            if self.fail {
+                return Err(Error::Backend("down".into()));
+            }
+            self.inner.get_many(ids).await
         }
         async fn exists(&self, id: &ObjectId) -> Result<bool> {
             self.exists.fetch_add(1, Ordering::SeqCst);
@@ -299,5 +356,27 @@ mod tests {
         c.get(&id).await.expect("get");
         c.get(&id).await.expect("get");
         assert_eq!(back.gets.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn get_many_uses_cache_and_batches_misses() {
+        let back = counting(Duration::ZERO, false);
+        let a = Bytes::from_static(b"alpha");
+        let b = Bytes::from_static(b"beta");
+        let (ia, ib) = (ObjectId::of_blob(&a), ObjectId::of_blob(&b));
+        let missing = ObjectId::of_blob(b"missing");
+        back.inner.put(ia, a.clone()).await.expect("put");
+        back.inner.put(ib, b.clone()).await.expect("put");
+        let c = CachedBlobs::new(back.clone(), BlobCacheConfig::default());
+
+        // First call batches both misses into one backend get_many call and preserves duplicates/order.
+        let got = c.get_many(&[ia, missing, ib, ia]).await.expect("get_many");
+        assert_eq!(got, vec![Some(a.clone()), None, Some(b.clone()), Some(a.clone())]);
+        assert_eq!(back.gets.load(Ordering::SeqCst), 1);
+
+        // Second call for cached objects makes zero backend calls.
+        let got2 = c.get_many(&[ib, ia]).await.expect("cached");
+        assert_eq!(got2, vec![Some(b), Some(a)]);
+        assert_eq!(back.gets.load(Ordering::SeqCst), 1);
     }
 }

@@ -168,14 +168,22 @@ pub(crate) fn base_of(stored: &[u8]) -> Option<Base> {
     parse(stored).map(|(b, _)| b)
 }
 
+/// Largest pre-allocation for a decoded delta output (matches `REPACK_MAX_OBJECT`).
+const MAX_DELTA_PREALLOC: usize = 8 << 20;
+
 /// The object from its delta and its base's bytes. None when the delta does not decode.
 pub(crate) fn decode(stored: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read;
     let (_, at) = parse(stored)?;
     let mut d = zstd::stream::read::Decoder::with_ref_prefix(&stored[at..], base).ok()?;
     d.window_log_max(MAX_WINDOW_LOG).ok()?;
-    let mut out = Vec::new();
+    // A delta's target is usually close in size to its base; pre-sizing avoids repeated
+    // geometric reallocations and shrinks oversized spare capacity before caching as Bytes.
+    let mut out = Vec::with_capacity(base.len().min(MAX_DELTA_PREALLOC));
     d.read_to_end(&mut out).ok()?;
+    if out.capacity() > out.len().saturating_add(4096) {
+        out.shrink_to_fit();
+    }
     Some(out)
 }
 

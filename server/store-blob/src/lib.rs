@@ -350,6 +350,12 @@ const MIN_DELTA_BYTES: usize = 64;
 const PREFETCH_LOOKUP: usize = 1000;
 /// How many pack trailers [`BlobStore::prefetch`] reads at once.
 const PREFETCH_PARALLEL: usize = 8;
+/// Maximum 1 MiB pack blocks prefetched per slice in [`BlobStore::get_many`].
+const GET_MANY_BLOCK_WINDOW: usize = 8;
+/// Concurrent 1 MiB pack-block reads inside [`BlobStore::get_many`].
+const GET_MANY_BLOCK_PARALLEL: usize = 4;
+/// Concurrent loose object reads inside [`BlobStore::get_many`].
+const GET_MANY_LOOSE_PARALLEL: usize = 8;
 
 /// The bytes to store for `data`: a zstd frame when it saves at least 10%, else `data` itself.
 fn encode(data: &Bytes) -> Bytes {
@@ -403,7 +409,11 @@ fn decompress_zstd(stored: &[u8]) -> Option<Vec<u8>> {
     {
         return Some(plain);
     }
-    zstd::stream::decode_all(stored).ok()
+    let mut plain = zstd::stream::decode_all(stored).ok()?;
+    if plain.capacity() > plain.len().saturating_add(4096) {
+        plain.shrink_to_fit();
+    }
+    Some(plain)
 }
 
 /// The object bytes from what was stored: the decompressed frame if it matches `id`, else the
@@ -427,7 +437,7 @@ async fn off_runtime<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Sen
         let n = std::thread::available_parallelism()
             .map(|v| v.get())
             .unwrap_or(4)
-            .clamp(2, 16);
+            .clamp(2, 4);
         tokio::sync::Semaphore::new(n)
     });
     match tokio::runtime::Handle::try_current() {
@@ -826,6 +836,180 @@ impl ObjectBlobStore {
             }
             self.get_loose(id).await
         })
+    }
+
+    /// Reads loose objects concurrently with bounded parallelism.
+    async fn get_many_loose(&self, loose: &[(usize, ObjectId)], results: &mut [Option<Bytes>]) -> Result<()> {
+        if loose.is_empty() {
+            return Ok(());
+        }
+        let mut stream = futures::stream::iter(loose.iter().copied())
+            .map(|(u_idx, id)| async move { Ok::<_, Error>((u_idx, self.get_loose(&id).await?)) })
+            .buffer_unordered(GET_MANY_LOOSE_PARALLEL);
+        while let Some(item) = stream.next().await {
+            let (u_idx, data) = item?;
+            results[u_idx] = data;
+        }
+        Ok(())
+    }
+
+    /// Reads packed objects grouped by pack and sorted by offset ascending so each needed 1 MiB
+    /// pack block is fetched once per window and repacked delta chains decode in base-first waves.
+    async fn get_many_packed(
+        &self,
+        p: &Packs,
+        pack_name: [u8; 32],
+        mut entries: Vec<(usize, ObjectId, PackLocation)>,
+    ) -> Result<Vec<(usize, Option<Bytes>)>> {
+        entries.sort_unstable_by_key(|(_, _, loc)| (loc.offset, loc.len));
+        let whole_held = p.bytes.contains_key(&pack_name);
+        let mut pack_has_deltas = false;
+        let mut out: Vec<(usize, Option<Bytes>)> = Vec::with_capacity(entries.len());
+        let mut pos = 0usize;
+        while pos < entries.len() {
+            // Group consecutive entries whose block union fits in GET_MANY_BLOCK_WINDOW.
+            let start_pos = pos;
+            let mut blocks: Vec<u64> = Vec::new();
+            let mut block_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            while pos < entries.len() {
+                let loc = entries[pos].2;
+                let mut added = Vec::new();
+                if !whole_held && loc.len > 0 {
+                    let first = loc.offset / PACK_BLOCK;
+                    let last = (loc.offset + loc.len - 1) / PACK_BLOCK;
+                    if last - first < MAX_BLOCKS_PER_READ {
+                        for b in first..=last {
+                            if !block_set.contains(&b) {
+                                added.push(b);
+                            }
+                        }
+                    }
+                }
+                if pos > start_pos && blocks.len() + added.len() > GET_MANY_BLOCK_WINDOW {
+                    break;
+                }
+                for b in added {
+                    block_set.insert(b);
+                    blocks.push(b);
+                }
+                pos += 1;
+            }
+            if !blocks.is_empty() {
+                let uncached: Vec<u64> = blocks
+                    .into_iter()
+                    .filter(|b| !p.blocks.contains_key(&(pack_name, *b)))
+                    .collect();
+                if !uncached.is_empty() {
+                    let mut fetches = futures::stream::iter(uncached)
+                        .map(|b| async move { self.pack_block(p, &pack_name, b).await })
+                        .buffer_unordered(GET_MANY_BLOCK_PARALLEL);
+                    while let Some(res) = fetches.next().await {
+                        res?;
+                    }
+                }
+            }
+            let slice = &entries[start_pos..pos];
+            let mut raw: Vec<(usize, ObjectId, PackLocation, Option<Bytes>)> = Vec::with_capacity(slice.len());
+            for &(u_idx, id, loc) in slice {
+                let stored = self.stored_at(&loc).await?;
+                if let Some(s) = &stored
+                    && delta::base_of(s).is_some()
+                {
+                    pack_has_deltas = true;
+                }
+                raw.push((u_idx, id, loc, stored));
+            }
+            if !pack_has_deltas {
+                // Pre-repack packs hold independent whole objects: decode concurrently with bounded workers.
+                let mut decoded = futures::stream::iter(raw)
+                    .map(|(u_idx, id, _loc, stored)| async move {
+                        let Some(stored) = stored else {
+                            return Ok::<_, Error>((u_idx, self.get(&id).await?));
+                        };
+                        let oid = id;
+                        match off_runtime(stored.len(), move || decode(&oid, stored)).await {
+                            Some(data) => Ok((u_idx, Some(data))),
+                            None => Ok((u_idx, self.get(&id).await?)),
+                        }
+                    })
+                    .buffer_unordered(4);
+                while let Some(item) = decoded.next().await {
+                    out.push(item?);
+                }
+                continue;
+            }
+            // Repacked delta pack: decode in parallel waves where each wave holds entries whose
+            // delta base is not another undecoded entry in this slice. Seed `p.bases` after each
+            // wave so dependent deltas in later waves (and later slices) reuse decoded bases.
+            let mut pending = raw;
+            while !pending.is_empty() {
+                let pending_offsets: std::collections::HashSet<u64> =
+                    pending.iter().map(|(_, _, loc, _)| loc.offset).collect();
+                let pending_ids: std::collections::HashSet<ObjectId> =
+                    pending.iter().map(|(_, id, _, _)| *id).collect();
+                let mut ready = Vec::new();
+                let mut deferred = Vec::new();
+                for item in pending {
+                    let blocked = item
+                        .3
+                        .as_deref()
+                        .and_then(delta::base_of)
+                        .is_some_and(|base| match base {
+                            Base::At { offset, .. } => pending_offsets.contains(&offset),
+                            Base::Id(b) => pending_ids.contains(&b),
+                        });
+                    if blocked {
+                        deferred.push(item);
+                    } else {
+                        ready.push(item);
+                    }
+                }
+                // Guard against malformed cycles in stored data.
+                if ready.is_empty() {
+                    ready.push(deferred.remove(0));
+                }
+                let mut wave = futures::stream::iter(ready)
+                    .map(|(u_idx, id, loc, stored)| async move {
+                        let Some(stored) = stored else {
+                            return Ok::<_, Error>((u_idx, id, loc, self.get(&id).await?));
+                        };
+                        if let Some(base) = delta::base_of(&stored) {
+                            let found = self.undelta(&id, &loc, base, stored.clone(), 0).await?;
+                            let data = match found {
+                                Packed::Found(d) => Some(d),
+                                _ => {
+                                    let oid = id;
+                                    off_runtime(stored.len(), move || decode(&oid, stored)).await
+                                }
+                            };
+                            if let Some(d) = data {
+                                Ok((u_idx, id, loc, Some(d)))
+                            } else {
+                                Ok((u_idx, id, loc, self.get(&id).await?))
+                            }
+                        } else {
+                            let oid = id;
+                            match off_runtime(stored.len(), move || decode(&oid, stored)).await {
+                                Some(d) => Ok((u_idx, id, loc, Some(d))),
+                                None => Ok((u_idx, id, loc, self.get(&id).await?)),
+                            }
+                        }
+                    })
+                    .buffer_unordered(4);
+                while let Some(item) = wave.next().await {
+                    let (u_idx, id, loc, data) = item?;
+                    if let Some(d) = &data
+                        && id.kind() != scion_object::ObjectKind::Changeset
+                        && d.len() <= REPACK_MAX_OBJECT
+                    {
+                        p.bases.insert(BaseKey::At(pack_name, loc.offset), d.clone());
+                    }
+                    out.push((u_idx, data));
+                }
+                pending = deferred;
+            }
+        }
+        Ok(out)
     }
 
     /// One [`PACK_BLOCK`]-sized slice of a pack, through the block cache and single-flight group.
@@ -1780,6 +1964,67 @@ impl BlobStore for ObjectBlobStore {
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>> {
         self.get_at(id, 0).await
+    }
+
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<ObjectId> = Vec::with_capacity(ids.len());
+        let mut index_of: HashMap<ObjectId, usize> = HashMap::with_capacity(ids.len());
+        let mut mapping: Vec<usize> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let idx = *index_of.entry(id).or_insert_with(|| {
+                let i = unique.len();
+                unique.push(id);
+                i
+            });
+            mapping.push(idx);
+        }
+        let mut results: Vec<Option<Bytes>> = vec![None; unique.len()];
+        let Some(p) = &self.packs else {
+            let loose: Vec<(usize, ObjectId)> = unique.iter().copied().enumerate().collect();
+            self.get_many_loose(&loose, &mut results).await?;
+            return Ok(mapping.into_iter().map(|i| results[i].clone()).collect());
+        };
+        let missing_locs: Vec<ObjectId> = unique
+            .iter()
+            .copied()
+            .filter(|id| !p.locations.contains_key(id))
+            .collect();
+        for chunk in missing_locs.chunks(PREFETCH_LOOKUP) {
+            for (id, loc) in p.index.pack_locations(chunk).await? {
+                p.locations.insert(id, loc);
+            }
+        }
+        let mut by_pack: HashMap<[u8; 32], Vec<(usize, ObjectId, PackLocation)>> = HashMap::new();
+        let mut loose: Vec<(usize, ObjectId)> = Vec::new();
+        for (u_idx, &id) in unique.iter().enumerate() {
+            if let Some(loc) = p.locations.get(&id) {
+                by_pack.entry(loc.pack).or_default().push((u_idx, id, loc));
+            } else {
+                loose.push((u_idx, id));
+            }
+        }
+        let mut pack_stream = futures::stream::iter(by_pack)
+            .map(|(pack_name, entries)| self.get_many_packed(p, pack_name, entries))
+            .buffer_unordered(4);
+        while let Some(part) = pack_stream.next().await {
+            for (u_idx, data) in part? {
+                results[u_idx] = data;
+            }
+        }
+        self.get_many_loose(&loose, &mut results).await?;
+        Ok(mapping.into_iter().map(|i| results[i].clone()).collect())
+    }
+
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        let Some(p) = &self.packs else {
+            return vec![None; ids.len()];
+        };
+        ids.iter()
+            .map(|id| p.locations.get(id).map(|l| (l.pack, l.offset)))
+            .collect()
     }
 
     /// Looks up the locations not cached yet in batches, then reads the trailer of each pack
@@ -3623,5 +3868,51 @@ mod tests {
             base: None,
         }];
         assert!(s_delta.put_many_with_bases(&bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_packed_deltas_loose_missing_and_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (s, index) = packed(dir.path());
+        // Create a 30-version chain of a file so repack stores deltas, plus a loose object (> PACK_MAX_OBJECT).
+        let base_text = "line-content-0123456789abcdef\n".repeat(200);
+        let mut versions: Vec<(ObjectId, Bytes)> = Vec::new();
+        for i in 0..30usize {
+            let body = Bytes::from(format!("rev {i}\n{base_text}tail {i}\n"));
+            let id = ObjectId::of_blob(&body);
+            versions.push((id, body));
+        }
+        s.put_many(&versions).await.expect("put_many");
+        // Repack newest-first (rev 29 whole, rev 28 delta on 29, ..., rev 0 delta on 1).
+        let mut items = Vec::new();
+        for i in (0..versions.len()).rev() {
+            let base = (i + 1 < versions.len()).then(|| versions[i + 1].0);
+            items.push(RepackItem {
+                id: versions[i].0,
+                base,
+            });
+        }
+        let stats = s.repack(&items).await.expect("repack");
+        assert!(stats.deltas >= 25, "expected deltas after repack, got {stats:?}");
+        // Also write a loose object directly.
+        let loose_bytes = Bytes::from(vec![b'L'; PACK_MAX_OBJECT + 128]);
+        let loose_id = ObjectId::of_blob(&loose_bytes);
+        s.put(loose_id, loose_bytes.clone()).await.expect("put loose");
+        let missing_id = ObjectId::of_blob(b"does-not-exist");
+
+        // Fresh reader with empty caches exercises pack lookup, block prefetch, delta decode and loose fallback.
+        let fresh = ObjectBlobStore::local(dir.path()).expect("open").with_packs(index);
+        let mut query: Vec<ObjectId> = versions.iter().map(|(id, _)| *id).collect();
+        query.push(loose_id);
+        query.push(missing_id);
+        query.push(versions[0].0); // duplicate
+        let got = fresh.get_many(&query).await.expect("get_many");
+        assert_eq!(got.len(), query.len());
+        for (i, (_, expected)) in versions.iter().enumerate() {
+            assert_eq!(got[i].as_ref(), Some(expected), "version {i}");
+        }
+        assert_eq!(got[versions.len()].as_ref(), Some(&loose_bytes));
+        assert_eq!(got[versions.len() + 1], None);
+        assert_eq!(got[versions.len() + 2].as_ref(), Some(&versions[0].1));
     }
 }
