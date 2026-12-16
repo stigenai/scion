@@ -37,6 +37,11 @@ pub type Result<T> = std::result::Result<T, TreeError>;
 #[async_trait]
 pub trait TreeSource: Send + Sync {
     async fn load_tree(&self, id: &ObjectId) -> Result<Tree>;
+
+    /// Loads a tree as a shared [`Arc`] so caches can return already-decoded trees without cloning.
+    async fn load_tree_arc(&self, id: &ObjectId) -> Result<Arc<Tree>> {
+        Ok(Arc::new(self.load_tree(id).await?))
+    }
 }
 
 /// 从 [`BlobStore`] 读取并解码目录树。
@@ -55,6 +60,16 @@ impl TreeSource for BlobTreeSource {
     }
 }
 
+/// A newly built directory tree, with its encoded bytes, decoded form, and the previous version
+/// of that directory that it replaced (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltTree {
+    pub id: ObjectId,
+    pub bytes: Bytes,
+    pub tree: Arc<Tree>,
+    pub base: Option<ObjectId>,
+}
+
 /// 建树结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildResult {
@@ -67,20 +82,39 @@ pub struct BuildResult {
 ///
 /// `delta` 中的路径必须已通过 [`scion_object::validate_path`] 校验且互不重复（[`scion_object::Changeset`] 保证这一点）。
 pub async fn apply_delta(src: &dyn TreeSource, base: Option<ObjectId>, delta: &[FileChange]) -> Result<BuildResult> {
+    let (root, built) = apply_delta_detailed(src, base, delta).await?;
+    Ok(BuildResult {
+        root,
+        new_trees: built.into_iter().map(|t| (t.id, t.bytes)).collect(),
+    })
+}
+
+/// Like [`apply_delta`], also returning each new tree's decoded [`Tree`] and its previous
+/// directory version (`base`) for in-memory caching and pack delta encoding.
+pub async fn apply_delta_detailed(
+    src: &dyn TreeSource,
+    base: Option<ObjectId>,
+    delta: &[FileChange],
+) -> Result<(ObjectId, Vec<BuiltTree>)> {
     let changes: Vec<(&str, &FileOp)> = delta.iter().map(|c| (c.path.as_str(), &c.op)).collect();
     let mut new_trees = Vec::new();
     let root = match apply_dir(src, base, "", &changes, &mut new_trees).await? {
         Some(id) => id,
-        None => emit(Tree::default(), &mut new_trees),
+        None => emit(Tree::default(), base, &mut new_trees),
     };
-    Ok(BuildResult { root, new_trees })
+    Ok((root, new_trees))
 }
 
 /// 把树编码并记入 `out`，返回其 id。
-fn emit(tree: Tree, out: &mut Vec<(ObjectId, Bytes)>) -> ObjectId {
+fn emit(tree: Tree, base: Option<ObjectId>, out: &mut Vec<BuiltTree>) -> ObjectId {
     let bytes = Bytes::from(tree.encode());
     let id = ObjectId::hash(scion_object::ObjectKind::Tree, &bytes);
-    out.push((id, bytes));
+    out.push(BuiltTree {
+        id,
+        bytes,
+        tree: Arc::new(tree),
+        base: base.filter(|b| *b != id),
+    });
     id
 }
 
@@ -105,23 +139,18 @@ fn apply_dir<'a>(
     base: Option<ObjectId>,
     prefix: &'a str,
     changes: &'a [(&'a str, &'a FileOp)],
-    out: &'a mut Vec<(ObjectId, Bytes)>,
+    out: &'a mut Vec<BuiltTree>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<ObjectId>>> + Send + 'a>> {
     Box::pin(async move {
         // 没有改动的目录原样复用，不读取也不重新编码
         if changes.is_empty() {
             return Ok(base);
         }
-        let mut entries: BTreeMap<String, TreeEntry> = match base {
-            Some(id) => src
-                .load_tree(&id)
-                .await?
-                .entries()
-                .iter()
-                .map(|e| (e.name.clone(), e.clone()))
-                .collect(),
-            None => BTreeMap::new(),
+        let base_tree = match base {
+            Some(id) => Some(src.load_tree_arc(&id).await?),
+            None => None,
         };
+        let old_entries: &[TreeEntry] = base_tree.as_deref().map_or(&[], Tree::entries);
 
         let mut groups: BTreeMap<&str, Group<'_>> = BTreeMap::new();
         for (path, op) in changes {
@@ -131,72 +160,86 @@ fn apply_dir<'a>(
             }
         }
 
+        let mut out_entries = Vec::with_capacity(old_entries.len() + groups.len());
+        let mut idx = 0usize;
         for (name, g) in groups {
+            while idx < old_entries.len() && old_entries[idx].name.as_bytes() < name.as_bytes() {
+                out_entries.push(old_entries[idx].clone());
+                idx += 1;
+            }
+            let existing = if idx < old_entries.len() && old_entries[idx].name.as_str() == name {
+                let e = &old_entries[idx];
+                idx += 1;
+                Some(e)
+            } else {
+                None
+            };
             let path = join(prefix, name);
-            let existing = entries.get(name).cloned();
-            let existing_is_dir = existing.as_ref().is_some_and(|e| e.mode == EntryMode::Tree);
+            let existing_is_dir = existing.is_some_and(|e| e.mode == EntryMode::Tree);
+            let mut cur = existing.cloned();
             match g.own {
                 Some(FileOp::Put { mode, id, size }) => {
                     // 用文件替换目录：只有当同一个 delta 把该目录下的文件全部删掉时才允许
                     if existing_is_dir || !g.below.is_empty() {
-                        let sub_base = existing.as_ref().filter(|e| e.mode == EntryMode::Tree).map(|e| e.id);
+                        let sub_base = existing.filter(|e| e.mode == EntryMode::Tree).map(|e| e.id);
                         if apply_dir(src, sub_base, &path, &g.below, out).await?.is_some() {
                             return Err(TreeError::PathConflict(path));
                         }
                     }
-                    let entry = TreeEntry {
+                    out_entries.push(TreeEntry {
                         name: name.to_owned(),
                         mode: *mode,
                         id: *id,
                         size: *size,
-                    };
-                    entries.insert(name.to_owned(), entry);
+                    });
                     continue;
                 }
                 Some(FileOp::Delete) => match existing {
                     None => return Err(TreeError::DeleteMissing(path)),
                     Some(_) if existing_is_dir => return Err(TreeError::DeleteDirectory(path)),
                     Some(_) => {
-                        entries.remove(name);
+                        cur = None;
                     }
                 },
                 None => {}
             }
-            if g.below.is_empty() {
-                continue;
+            if !g.below.is_empty() {
+                // 下面还有改动：此处必须是目录（或不存在、或刚被删除的文件，此时新建目录）
+                let sub_base = match &cur {
+                    Some(e) if e.mode == EntryMode::Tree => Some(e.id),
+                    Some(_) => return Err(TreeError::PathConflict(path)),
+                    None => None,
+                };
+                match apply_dir(src, sub_base, &path, &g.below, out).await? {
+                    Some(id) => {
+                        cur = Some(TreeEntry {
+                            name: name.to_owned(),
+                            mode: EntryMode::Tree,
+                            id,
+                            size: 0,
+                        });
+                    }
+                    None => {
+                        cur = None;
+                    }
+                }
             }
-            // 下面还有改动：此处必须是目录（或不存在、或刚被删除的文件，此时新建目录）
-            let sub_base = match entries.get(name) {
-                Some(e) if e.mode == EntryMode::Tree => Some(e.id),
-                Some(_) => return Err(TreeError::PathConflict(path)),
-                None => None,
-            };
-            match apply_dir(src, sub_base, &path, &g.below, out).await? {
-                Some(id) => {
-                    let entry = TreeEntry {
-                        name: name.to_owned(),
-                        mode: EntryMode::Tree,
-                        id,
-                        size: 0,
-                    };
-                    entries.insert(name.to_owned(), entry);
-                }
-                None => {
-                    entries.remove(name);
-                }
+            if let Some(entry) = cur {
+                out_entries.push(entry);
             }
         }
+        out_entries.extend_from_slice(&old_entries[idx..]);
 
-        if entries.is_empty() {
+        if out_entries.is_empty() {
             return Ok(None);
         }
-        let tree = Tree::new(entries.into_values().collect()).map_err(|e| {
+        let tree = Tree::new(out_entries).map_err(|e| {
             TreeError::BadTree(
                 base.unwrap_or_else(|| ObjectId::hash(scion_object::ObjectKind::Tree, b"")),
                 e.to_string(),
             )
         })?;
-        Ok(Some(emit(tree, out)))
+        Ok(Some(emit(tree, base, out)))
     })
 }
 

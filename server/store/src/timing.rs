@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use scion_object::ObjectId;
 
-use crate::{BlobStore, Result};
+use crate::{BlobStore, BlobWrite, Result};
 
 tokio::task_local! {
     static CURRENT: Arc<PushStats>;
@@ -109,6 +109,10 @@ impl BlobStore for CountedBlobs {
 
     async fn put_many(&self, objects: &[(ObjectId, Bytes)]) -> Result<()> {
         count(|s| &s.put, self.0.put_many(objects)).await
+    }
+
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        count(|s| &s.put, self.0.put_many_with_bases(objects)).await
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>> {

@@ -432,6 +432,39 @@ pub async fn derived<S: MetaStore + ?Sized>(s: &S) {
         s.put_derived_many("nope", "x", 1, &batch).await,
         Err(Error::RepoNotFound(_))
     ));
+    // Multi-kind batched write: unsorted + duplicate keys keep the first value per (kind, version, key).
+    let k1 = vec![
+        (b"z".to_vec(), b"1".to_vec()),
+        (b"a".to_vec(), b"2".to_vec()),
+        (b"z".to_vec(), b"dup".to_vec()),
+    ];
+    let k2 = vec![(b"m".to_vec(), b"3".to_vec()), (b"b".to_vec(), b"4".to_vec())];
+    let batches = [
+        ("batch-k1", 1u32, k1),
+        ("batch-empty", 1u32, Vec::new()),
+        ("batch-k2", 2u32, k2),
+    ];
+    s.put_derived_batches("der/a", &batches).await.expect("put batches");
+    assert_eq!(
+        s.get_derived("der/a", "batch-k1", 1, b"z").await,
+        Ok(Some(b"1".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k1", 1, b"a").await,
+        Ok(Some(b"2".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k2", 2, b"m").await,
+        Ok(Some(b"3".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k2", 2, b"b").await,
+        Ok(Some(b"4".to_vec()))
+    );
+    assert!(matches!(
+        s.put_derived_batches("nope", &batches).await,
+        Err(Error::RepoNotFound(_))
+    ));
 }
 
 /// 批量读取提交记录与 PathHistory 索引。

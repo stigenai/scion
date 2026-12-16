@@ -363,6 +363,16 @@ pub trait MetaStore: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Writes several derived-value batches in one transaction where the store supports it.
+    async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> Result<()> {
+        for (kind, version, entries) in batches {
+            if !entries.is_empty() {
+                self.put_derived_many(repo, kind, *version, entries).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the metadata of one window in this order: object index, path index, changeset records,
     /// derived values. Call it after the object bytes are stored. A record that exists means everything
     /// it refers to exists, and the derived values (the git sha map) come last. A store can override
@@ -814,6 +824,16 @@ pub struct PackLocation {
     pub len: u64,
 }
 
+/// An object to store via [`BlobStore::put_many_with_bases`], optionally paired with a delta base
+/// (an object already stored or earlier in the same batch that shares most of its bytes, such as
+/// the next version of the same file or directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobWrite {
+    pub id: ObjectId,
+    pub data: Bytes,
+    pub base: Option<ObjectId>,
+}
+
 /// 按内容寻址的对象字节存储，**全局共享**：相同内容在所有仓库中只存一份。
 /// 仓库能访问哪些对象由 [`MetaStore`] 的对象索引决定。
 #[async_trait]
@@ -828,6 +848,14 @@ pub trait BlobStore: Send + Sync + 'static {
             self.put(*id, data.clone()).await?;
         }
         Ok(())
+    }
+
+    /// Writes several objects with optional delta-base hints. Stores that support pack deltas may
+    /// encode each object against its base when smaller; callers should order bases before
+    /// dependents. The default ignores base hints and delegates to [`BlobStore::put_many`].
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        let plain: Vec<(ObjectId, Bytes)> = objects.iter().map(|o| (o.id, o.data.clone())).collect();
+        self.put_many(&plain).await
     }
 
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>>;

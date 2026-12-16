@@ -40,7 +40,7 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use scion_object::ObjectId;
-use scion_store::{BlobStore, Error, MetaStore, PackLocation, PackedObject, Result};
+use scion_store::{BlobStore, BlobWrite, Error, MetaStore, PackLocation, PackedObject, Result};
 
 use delta::Base;
 
@@ -339,6 +339,13 @@ const REPACK_PARALLEL: usize = 32;
 const REPACK_RAW_CACHE: u64 = 256 << 20;
 /// Loose objects written at the same time.
 const PARALLEL_PUTS: usize = 16;
+/// Packs uploaded at the same time during a bulk write.
+const PARALLEL_PACK_PUTS: usize = 4;
+/// Maximum ids queried per `pack_locations` lookup during a bulk write.
+const PACK_LOOKUP_CHUNK: usize = 10_000;
+/// Objects smaller than this many bytes are still delta-compressed if a base hint is provided
+/// (Scion trees can be ~100 bytes and still shrink significantly against a parent tree).
+const MIN_DELTA_BYTES: usize = 64;
 /// How many ids one pack location lookup of [`BlobStore::prefetch`] asks for.
 const PREFETCH_LOOKUP: usize = 1000;
 /// How many pack trailers [`BlobStore::prefetch`] reads at once.
@@ -353,6 +360,36 @@ fn encode(data: &Bytes) -> Bytes {
         Ok(z) if z.len() < data.len() - data.len() / 10 => Bytes::from(z),
         _ => data.clone(),
     }
+}
+
+/// Same as [`encode`], reusing a per-thread zstd compression context and scratch buffer.
+fn encode_with_cctx(cctx: &mut zstd::zstd_safe::CCtx<'_>, scratch: &mut Vec<u8>, data: &Bytes) -> Bytes {
+    use zstd::zstd_safe::{CParameter, ResetDirective, compress_bound};
+
+    if data.len() < MIN_COMPRESS {
+        return data.clone();
+    }
+    if cctx.reset(ResetDirective::SessionAndParameters).is_err()
+        || cctx.set_parameter(CParameter::CompressionLevel(ZSTD_LEVEL)).is_err()
+    {
+        return encode(data);
+    }
+    let bound = compress_bound(data.len());
+    if scratch.len() < bound {
+        scratch.resize(bound, 0);
+    }
+    match cctx.compress2(&mut scratch[..bound], data) {
+        Ok(n) if n < data.len() - data.len() / 10 => Bytes::copy_from_slice(&scratch[..n]),
+        _ => data.clone(),
+    }
+}
+
+fn worker_count(items: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(items.max(1))
 }
 
 /// Maximum zstd frame size we pre-allocate from the header; larger frames fall back to streaming.
@@ -904,14 +941,96 @@ impl ObjectBlobStore {
 
     /// Writes `objects` (verified, not yet packed) as packs of up to [`PACK_TARGET`] bytes.
     async fn put_packed(&self, packs: &Packs, objects: &[&(ObjectId, Bytes)]) -> Result<()> {
+        let items: Vec<BlobWrite> = objects
+            .iter()
+            .map(|(id, data)| BlobWrite {
+                id: *id,
+                data: data.clone(),
+                base: None,
+            })
+            .collect();
+        self.put_packed_with_bases(packs, items, PACK_TARGET).await
+    }
+
+    /// Writes `items` (verified, deduplicated, not yet packed) into packs of up to `pack_target`
+    /// bytes, delta-encoding items against earlier bases in the same batch in parallel across CPU
+    /// cores and uploading finished packs concurrently.
+    async fn put_packed_with_bases(&self, packs: &Packs, items: Vec<BlobWrite>, pack_target: usize) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // Compute in-batch base indices and chain depths (bases must appear before dependents).
+        let mut pos_by_id: HashMap<ObjectId, usize> = HashMap::with_capacity(items.len());
+        let mut base_idx: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        let mut depth: Vec<u8> = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let link = item
+                .base
+                .and_then(|b| pos_by_id.get(&b).copied())
+                .filter(|&bi| depth[bi] < MAX_DELTA_DEPTH);
+            let d = link.map_or(0, |bi| depth[bi] + 1);
+            base_idx.push(link);
+            depth.push(d);
+            pos_by_id.insert(item.id, i);
+        }
+
+        let compress = self.compress;
+        let total_raw: usize = items.iter().map(|o| o.data.len()).sum();
+        let encoded = if compress {
+            let items_ref = Arc::new(items);
+            let items_work = Arc::clone(&items_ref);
+            let base_idx_work = base_idx;
+            let encoded = off_runtime(total_raw, move || encode_batch_parallel(&items_work, &base_idx_work)).await;
+            (items_ref, encoded)
+        } else {
+            let encoded: Vec<EncodedItem> = items.iter().map(|o| EncodedItem::Whole(o.data.clone())).collect();
+            (Arc::new(items), encoded)
+        };
+        let (items, encoded) = encoded;
+
+        let mut builders = Vec::new();
         let mut builder = pack::PackBuilder::new();
-        for (i, (id, data)) in objects.iter().enumerate() {
-            let stored = self.stored_form(data).await;
-            builder.add(*id, &stored);
-            if builder.data_len() >= PACK_TARGET || i + 1 == objects.len() {
-                let full = std::mem::replace(&mut builder, pack::PackBuilder::new());
-                self.write_pack(packs, full).await?;
+        let mut ambiguous = std::collections::HashSet::new();
+        for (i, (item, enc)) in items.iter().zip(encoded).enumerate() {
+            // Prefer splitting packs between delta chains so bases stay in-pack (SCDP).
+            if !builder.is_empty()
+                && builder.data_len() >= pack_target
+                && (depth[i] == 0 || builder.data_len() >= pack_target + pack_target / 4)
+            {
+                builders.push(std::mem::replace(&mut builder, pack::PackBuilder::new()));
             }
+            match enc {
+                EncodedItem::Whole(stored) => {
+                    if stored == item.data && (stored.starts_with(&ZSTD_MAGIC) || delta::base_of(&stored).is_some()) {
+                        ambiguous.insert(item.id);
+                    }
+                    builder.add(item.id, &stored);
+                }
+                EncodedItem::Delta { base, frame, whole } => {
+                    let base_ref = builder
+                        .place(&base)
+                        .filter(|_| !ambiguous.contains(&base))
+                        .unwrap_or(Base::Id(base));
+                    let delta_bytes = delta::wrap_header(base_ref, &frame);
+                    if delta_bytes.len() < whole.len() - whole.len() / 10 {
+                        builder.add(item.id, &delta_bytes);
+                    } else {
+                        if whole == item.data && (whole.starts_with(&ZSTD_MAGIC) || delta::base_of(&whole).is_some()) {
+                            ambiguous.insert(item.id);
+                        }
+                        builder.add(item.id, &whole);
+                    }
+                }
+            }
+        }
+        if !builder.is_empty() {
+            builders.push(builder);
+        }
+
+        let mut uploads = futures::stream::iter(builders.into_iter().map(|b| self.write_pack(packs, b)))
+            .buffer_unordered(PARALLEL_PACK_PUTS);
+        while let Some(r) = uploads.next().await {
+            r?;
         }
         Ok(())
     }
@@ -919,7 +1038,8 @@ impl ObjectBlobStore {
     /// Stores a pack, then records where its objects are (bytes before index).
     /// Returns the pack's size and name.
     async fn write_pack(&self, packs: &Packs, builder: pack::PackBuilder) -> Result<(u64, [u8; 32])> {
-        let (bytes, name, placed) = builder.finish();
+        let approx = builder.data_len();
+        let (bytes, name, placed) = off_runtime(approx, move || builder.finish()).await;
         let size = bytes.len() as u64;
         self.store
             .put(&self.pack_path(&name), PutPayload::from_bytes(bytes.clone()))
@@ -1412,6 +1532,165 @@ fn short(e: &object_store::Error) -> &'static str {
     }
 }
 
+enum EncodedItem {
+    Whole(Bytes),
+    Delta {
+        base: ObjectId,
+        frame: Vec<u8>,
+        whole: Bytes,
+    },
+}
+
+fn encode_batch_parallel(items: &[BlobWrite], base_idx: &[Option<usize>]) -> Vec<EncodedItem> {
+    let n = items.len();
+    let workers = worker_count(n);
+    if workers <= 1 || n < 4 {
+        let mut whole_cctx = zstd::zstd_safe::CCtx::create();
+        let mut delta_cctx = zstd::zstd_safe::CCtx::create();
+        let mut scratch = Vec::new();
+        return (0..n)
+            .map(|i| encode_one(items, base_idx, i, &mut whole_cctx, &mut delta_cctx, &mut scratch))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<Vec<(usize, EncodedItem)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut whole_cctx = zstd::zstd_safe::CCtx::create();
+                    let mut delta_cctx = zstd::zstd_safe::CCtx::create();
+                    let mut scratch = Vec::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let start = next.fetch_add(8, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 8).min(n);
+                        for i in start..end {
+                            local.push((
+                                i,
+                                encode_one(items, base_idx, i, &mut whole_cctx, &mut delta_cctx, &mut scratch),
+                            ));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    let mut out: Vec<Option<EncodedItem>> = (0..n).map(|_| None).collect();
+    for part in parts.drain(..) {
+        for (i, item) in part {
+            out[i] = Some(item);
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(i, v)| v.unwrap_or_else(|| EncodedItem::Whole(items[i].data.clone())))
+        .collect()
+}
+
+fn encode_one<'a>(
+    items: &'a [BlobWrite],
+    base_idx: &[Option<usize>],
+    i: usize,
+    whole_cctx: &mut zstd::zstd_safe::CCtx<'_>,
+    delta_cctx: &mut zstd::zstd_safe::CCtx<'a>,
+    scratch: &mut Vec<u8>,
+) -> EncodedItem {
+    let item = &items[i];
+    let whole = encode_with_cctx(whole_cctx, scratch, &item.data);
+    let out = if let Some(bi) = base_idx[i]
+        && item.data.len() >= MIN_DELTA_BYTES
+        && let Some(frame) = delta::encode_frame_with_cctx(
+            delta_cctx,
+            scratch,
+            ZSTD_LEVEL,
+            &items[bi].data,
+            &item.data,
+            whole.len(),
+        ) {
+        EncodedItem::Delta {
+            base: items[bi].id,
+            frame,
+            whole,
+        }
+    } else {
+        EncodedItem::Whole(whole)
+    };
+    if scratch.capacity() > 1 << 20 {
+        *scratch = Vec::new();
+    }
+    out
+}
+
+async fn verify_all(pairs: Vec<(ObjectId, Bytes)>) -> Result<()> {
+    let total: usize = pairs.iter().map(|(_, d)| d.len()).sum();
+    let bad = off_runtime(total, move || {
+        let n = pairs.len();
+        let workers = worker_count(n);
+        if workers <= 1 || n < 4 || total <= BLOCKING_ABOVE {
+            return pairs.iter().find(|(id, d)| !id.verify(d)).map(|(id, _)| *id);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::Mutex::new(None::<ObjectId>);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let failed = &failed;
+                let pairs = &pairs;
+                s.spawn(move || {
+                    loop {
+                        if failed.lock().ok().is_some_and(|g| g.is_some()) {
+                            break;
+                        }
+                        let start = next.fetch_add(16, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 16).min(n);
+                        for (id, d) in &pairs[start..end] {
+                            if !id.verify(d) {
+                                if let Ok(mut g) = failed.lock() {
+                                    *g = Some(*id);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        failed.into_inner().ok().flatten()
+    })
+    .await;
+    if let Some(id) = bad {
+        return Err(Error::Backend(format!(
+            "refusing to store bytes that do not match {id}"
+        )));
+    }
+    Ok(())
+}
+
+async fn lookup_packed_ids(packs: &Packs, ids: &[ObjectId]) -> Result<std::collections::HashSet<ObjectId>> {
+    let mut known = std::collections::HashSet::new();
+    for chunk in ids.chunks(PACK_LOOKUP_CHUNK) {
+        for id in packs.index.pack_locations(chunk).await?.into_keys() {
+            known.insert(id);
+        }
+    }
+    Ok(known)
+}
+
 #[async_trait]
 impl BlobStore for ObjectBlobStore {
     async fn put(&self, id: ObjectId, data: Bytes) -> Result<()> {
@@ -1446,11 +1725,10 @@ impl BlobStore for ObjectBlobStore {
     }
 
     async fn put_many(&self, objects: &[(ObjectId, Bytes)]) -> Result<()> {
-        if let Some((id, _)) = objects.iter().find(|(id, d)| !id.verify(d)) {
-            return Err(Error::Backend(format!(
-                "refusing to store bytes that do not match {id}"
-            )));
+        if objects.is_empty() {
+            return Ok(());
         }
+        verify_all(objects.to_vec()).await?;
         let (small, large): (Vec<_>, Vec<_>) = objects.iter().partition(|(_, d)| d.len() <= PACK_MAX_OBJECT);
         self.put_loose_many(&large).await?;
         let Some(packs) = &self.packs else {
@@ -1459,13 +1737,44 @@ impl BlobStore for ObjectBlobStore {
         let mut seen = std::collections::HashSet::new();
         let small: Vec<_> = small.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         let ids: Vec<ObjectId> = small.iter().map(|(id, _)| *id).collect();
-        let known = packs.index.pack_locations(&ids).await?;
-        let new: Vec<_> = small.into_iter().filter(|(id, _)| !known.contains_key(id)).collect();
+        let known = lookup_packed_ids(packs, &ids).await?;
+        let new: Vec<_> = small.into_iter().filter(|(id, _)| !known.contains(id)).collect();
         // A pack of one saves nothing and costs an index row
         match new.len() {
             0 => Ok(()),
             1 => self.put_loose_many(&new).await,
             _ => self.put_packed(packs, &new).await,
+        }
+    }
+
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(objects.len());
+        let unique: Vec<BlobWrite> = objects.iter().filter(|o| seen.insert(o.id)).cloned().collect();
+        verify_all(unique.iter().map(|o| (o.id, o.data.clone())).collect()).await?;
+        let (packable, large): (Vec<_>, Vec<_>) = unique.into_iter().partition(|o| o.data.len() <= REPACK_MAX_OBJECT);
+        if !large.is_empty() {
+            let pairs: Vec<(ObjectId, Bytes)> = large.into_iter().map(|o| (o.id, o.data)).collect();
+            let refs: Vec<&(ObjectId, Bytes)> = pairs.iter().collect();
+            self.put_loose_many(&refs).await?;
+        }
+        let Some(packs) = &self.packs else {
+            let pairs: Vec<(ObjectId, Bytes)> = packable.into_iter().map(|o| (o.id, o.data)).collect();
+            let refs: Vec<&(ObjectId, Bytes)> = pairs.iter().collect();
+            return self.put_loose_many(&refs).await;
+        };
+        let ids: Vec<ObjectId> = packable.iter().map(|o| o.id).collect();
+        let known = lookup_packed_ids(packs, &ids).await?;
+        let new: Vec<BlobWrite> = packable.into_iter().filter(|o| !known.contains(&o.id)).collect();
+        match new.len() {
+            0 => Ok(()),
+            1 => {
+                let pair = (new[0].id, new[0].data.clone());
+                self.put_loose_many(&[&pair]).await
+            }
+            _ => self.put_packed_with_bases(packs, new, REPACK_TARGET).await,
         }
     }
 
@@ -3226,5 +3535,93 @@ mod tests {
         let s = ObjectBlobStore::s3_with_retry(&cfg, no_retry).expect("build");
         assert!(matches!(s.self_test().await, Err(Error::Backend(_))));
         assert!(matches!(s.check().await, Err(Error::Backend(_))));
+    }
+
+    #[tokio::test]
+    async fn put_many_with_bases_delta_packs_and_reads_back() {
+        let dir_delta = tempfile::tempdir().expect("tempdir");
+        let dir_plain = tempfile::tempdir().expect("tempdir");
+        let (s_delta, idx_delta) = packed(dir_delta.path());
+        let (s_plain, _) = packed(dir_plain.path());
+
+        // 60 versions of a 64 KiB pseudo-random blob (exceeds MAX_DELTA_DEPTH=50 so depth resets cleanly).
+        let base_noise = noise(64 << 10).to_vec();
+        let mut versions: Vec<(ObjectId, Bytes)> = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let mut v = base_noise.clone();
+            let pos = (i * 977) % (v.len() - 4);
+            v[pos..pos + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            let b = Bytes::from(v);
+            versions.push((ObjectId::of_blob(&b), b));
+        }
+        // Plus two >1 MiB (<=8 MiB) versions that put_many_with_bases packs & deltas instead of storing loose.
+        let big_base = noise(PACK_MAX_OBJECT + (256 << 10)).to_vec();
+        let mut big_prev = big_base.clone();
+        big_prev[1024] ^= 0xff;
+        let big_new_b = Bytes::from(big_base);
+        let big_old_b = Bytes::from(big_prev);
+        let big_new_id = ObjectId::of_blob(&big_new_b);
+        let big_old_id = ObjectId::of_blob(&big_old_b);
+
+        let mut writes: Vec<BlobWrite> = Vec::new();
+        for (i, (id, data)) in versions.iter().enumerate() {
+            writes.push(BlobWrite {
+                id: *id,
+                data: data.clone(),
+                base: i.checked_sub(1).map(|p| versions[p].0),
+            });
+        }
+        writes.push(BlobWrite {
+            id: big_new_id,
+            data: big_new_b.clone(),
+            base: None,
+        });
+        writes.push(BlobWrite {
+            id: big_old_id,
+            data: big_old_b.clone(),
+            base: Some(big_new_id),
+        });
+
+        let mut plain_objs = versions.clone();
+        plain_objs.push((big_new_id, big_new_b.clone()));
+        plain_objs.push((big_old_id, big_old_b.clone()));
+
+        s_delta.put_many_with_bases(&writes).await.expect("put_many_with_bases");
+        s_plain.put_many(&plain_objs).await.expect("put_many");
+
+        let dir_bytes = |root: &std::path::Path| -> u64 {
+            files(root, "packs")
+                .into_iter()
+                .chain(files(root, "objects"))
+                .map(|p| std::fs::metadata(p).expect("meta").len())
+                .sum()
+        };
+        let delta_bytes = dir_bytes(dir_delta.path());
+        let plain_bytes = dir_bytes(dir_plain.path());
+        assert_eq!(
+            files(dir_delta.path(), "objects").len(),
+            0,
+            "1-8 MiB blobs should be packed when using put_many_with_bases"
+        );
+        assert!(
+            delta_bytes * 3 < plain_bytes,
+            "expected >3x shrinkage with delta packing: delta={delta_bytes} vs plain={plain_bytes}"
+        );
+
+        // Fresh reader verifies every object (including depth-capped chain and >1 MiB delta) intact.
+        let reader = ObjectBlobStore::local(dir_delta.path())
+            .expect("open")
+            .with_packs(idx_delta);
+        for (id, data) in &plain_objs {
+            assert_eq!(reader.get(id).await.as_ref(), Ok(&Some(data.clone())));
+        }
+
+        // Corrupt id/data is rejected cleanly.
+        let bad = [BlobWrite {
+            id: versions[0].0,
+            data: Bytes::from_static(b"wrong bytes"),
+            base: None,
+        }];
+        assert!(s_delta.put_many_with_bases(&bad).await.is_err());
     }
 }
