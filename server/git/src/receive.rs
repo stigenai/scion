@@ -9,8 +9,8 @@ use scion_auth::Principal;
 use scion_object::git::{GitCommit, parse_commit, rebuilds};
 use scion_object::{Changeset, EntryMode, FileChange, ObjectId, Tree, validate_name};
 use scion_query::{
-    GIT_BLOB_ID_KIND, GIT_BLOB_KIND, GIT_OBJECT_VERSION, GIT_SHA1_EXTENSION, GIT_TREE_ID_KIND, GIT_TREE_KIND,
-    GITSHA_KIND, GITSHA_VERSION, git_hash, git_tree_body,
+    GIT_BLOB_ID_KIND, GIT_BLOB_KIND, GIT_COMMIT_KIND, GIT_OBJECT_VERSION, GIT_SHA1_EXTENSION, GIT_TREE_ID_KIND,
+    GIT_TREE_KIND, GITSHA_KIND, GITSHA_VERSION, git_hash, git_tree_body,
 };
 use scion_store::{BlobStore, ChangesetRecord, MetaStore};
 
@@ -729,19 +729,27 @@ impl<'a> Converter<'a> {
                 )));
             }
         }
-        scion_store::timed("write_maps", self.write_maps(&win.blob_shas, new.keys())).await?;
+        let commit_shas: Vec<(ObjectId, [u8; 20])> = win
+            .pushed
+            .iter()
+            .zip(&created)
+            .map(|(pushed, c)| (c.record.id, pushed.sha))
+            .collect();
+        scion_store::timed("write_maps", self.write_maps(&commit_shas, &win.blob_shas, new.keys())).await?;
         self.live.absorb(&win.pushed, &created, &new);
         Ok(())
     }
 
-    /// Writes the git SHA maps (both ways) of the new files and trees, one call for each map.
+    /// Writes the git SHA maps (both ways) of the new commits, files and trees, one call for each map.
     async fn write_maps<'t>(
         &self,
+        commit_shas: &[(ObjectId, [u8; 20])],
         blob_shas: &[(ObjectId, [u8; 20])],
         trees: impl Iterator<Item = &'t ObjectId>,
     ) -> Result<()> {
         let tree_shas: Vec<(ObjectId, [u8; 20])> = trees.map(|id| (*id, self.tree_shas[id])).collect();
         for (kind, pairs, reverse) in [
+            (GIT_COMMIT_KIND, commit_shas, false),
             (GIT_BLOB_KIND, blob_shas, false),
             (GIT_BLOB_ID_KIND, blob_shas, true),
             (GIT_TREE_KIND, &tree_shas[..], false),
@@ -1903,6 +1911,29 @@ mod tests {
         let reads = counting.records.load(Ordering::SeqCst);
         eprintln!("clone of 100 commits: {reads} commit record reads");
         assert!(reads <= 2, "{reads} commit record reads");
+    }
+
+    /// The first clone right after a push does not fall back to per-commit `derive_git_sha`
+    /// lookups or writes.
+    #[tokio::test]
+    async fn first_clone_after_push_needs_no_single_derived_reads() {
+        let (pack, commits) = chain(40);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), mem.clone()));
+        let mut conv = Converter::new(mem.as_ref(), mem.as_ref(), "r", &pack);
+        conv.convert(&Principal::anonymous(), &backend, commits[39])
+            .await
+            .expect("convert");
+        let counting = Counting::new(mem.clone());
+        let ofs = crate::upload::PackOptions { thin: false, ofs: true };
+        let (cloned, _) = clone_with(&counting, &counting, commits[39], ofs).await;
+        assert_eq!(cloned.len(), pack.len());
+        let [single, many, _] = counting.reads();
+        assert_eq!(
+            single, 0,
+            "first clone made {single} single get_derived calls (many={many})"
+        );
     }
 
     /// The clone has every object of the history, byte for byte, and no other.

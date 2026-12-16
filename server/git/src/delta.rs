@@ -1,8 +1,6 @@
 //! Computing git deltas (the format [`crate::unpack::apply_delta`] reads): the base is indexed by
-//! 16-byte blocks, the target is scanned for blocks it shares, and each match is extended both
-//! ways into a copy; the bytes between matches are inserts.
-
-use std::collections::HashMap;
+//! 16-byte blocks in a flat bucket table, the target is scanned for blocks it shares, and each
+//! match is extended both ways into a copy; the bytes between matches are inserts.
 
 /// Matches shorter than this are not worth a copy instruction.
 const BLOCK: usize = 16;
@@ -10,13 +8,51 @@ const BLOCK: usize = 16;
 pub const MAX_DELTA_INPUT: usize = 32 << 20;
 /// A copy instruction carries at most three size bytes.
 const MAX_COPY: usize = 0x00ff_ffff;
-/// Candidates kept per block hash: enough for repeated text, bounded for pathological input.
+/// Candidates checked per bucket: enough for repeated text, bounded for pathological input.
 const MAX_CANDIDATES: usize = 8;
+const EMPTY: u32 = u32::MAX;
 
+#[inline]
 fn block_hash(b: &[u8]) -> u64 {
     let v = u128::from_le_bytes(b[..BLOCK].try_into().expect("a block"));
     let x = (v as u64) ^ ((v >> 64) as u64).rotate_left(29);
     x.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut off = 0;
+    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        if ca != cb {
+            return off + ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
+        }
+        off += 8;
+    }
+    off + a[off..].iter().zip(&b[off..]).take_while(|(x, y)| x == y).count()
+}
+
+#[inline]
+fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let a = &a[a.len() - n..];
+    let b = &b[b.len() - n..];
+    let mut matched = 0;
+    for (ca, cb) in a.rchunks_exact(8).zip(b.rchunks_exact(8)) {
+        if ca != cb {
+            return matched + ca.iter().rev().zip(cb.iter().rev()).take_while(|(x, y)| x == y).count();
+        }
+        matched += 8;
+    }
+    let rem = n - matched;
+    matched
+        + a[..rem]
+            .iter()
+            .rev()
+            .zip(b[..rem].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count()
 }
 
 fn varint(out: &mut Vec<u8>, mut v: usize) {
@@ -42,12 +78,14 @@ fn copy(out: &mut Vec<u8>, mut off: usize, mut len: usize) {
     while len > 0 {
         let n = len.min(MAX_COPY);
         let mut op = 0x80u8;
-        let mut args = Vec::with_capacity(7);
+        let mut args = [0u8; 7];
+        let mut nargs = 0usize;
         for i in 0..4 {
             let b = ((off >> (8 * i)) & 0xff) as u8;
             if b != 0 {
                 op |= 1 << i;
-                args.push(b);
+                args[nargs] = b;
+                nargs += 1;
             }
         }
         // A size of 0x10000 is written as no size bytes
@@ -56,12 +94,13 @@ fn copy(out: &mut Vec<u8>, mut off: usize, mut len: usize) {
                 let b = ((n >> (8 * i)) & 0xff) as u8;
                 if b != 0 {
                     op |= 1 << (4 + i);
-                    args.push(b);
+                    args[nargs] = b;
+                    nargs += 1;
                 }
             }
         }
         out.push(op);
-        out.extend_from_slice(&args);
+        out.extend_from_slice(&args[..nargs]);
         off += n;
         len -= n;
     }
@@ -73,61 +112,96 @@ pub fn delta(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
     if base.len() < BLOCK || target.len() < BLOCK || base.len() > MAX_DELTA_INPUT || target.len() > MAX_DELTA_INPUT {
         return None;
     }
-    let mut index: HashMap<u64, Vec<usize>> = HashMap::with_capacity(base.len() / BLOCK + 1);
-    for start in (0..=base.len() - BLOCK).step_by(BLOCK) {
-        let c = index.entry(block_hash(&base[start..])).or_default();
-        if c.len() < MAX_CANDIDATES {
-            c.push(start);
-        }
-    }
-    let mut out = Vec::with_capacity(target.len() / 4);
+    let mut out = Vec::with_capacity(64);
     varint(&mut out, base.len());
     varint(&mut out, target.len());
     // The budget: give up once the delta is no longer worth sending
     let limit = target.len() - target.len() / 8;
-    let mut pending: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < target.len() {
-        let mut best: Option<(usize, usize, usize)> = None; // (base start, target start, length)
-        if i + BLOCK <= target.len()
-            && let Some(cands) = index.get(&block_hash(&target[i..]))
-        {
-            for &b in cands {
-                if base[b..b + BLOCK] != target[i..i + BLOCK] {
-                    continue;
-                }
-                let mut len = BLOCK;
-                while b + len < base.len() && i + len < target.len() && base[b + len] == target[i + len] {
-                    len += 1;
-                }
-                // Extend backwards into bytes waiting to be inserted
-                let mut back = 0;
-                while back < pending.len() && back < b && base[b - back - 1] == target[i - back - 1] {
-                    back += 1;
-                }
-                if best.is_none_or(|(_, _, l)| len + back > l) {
-                    best = Some((b - back, i - back, len + back));
-                }
-            }
-        }
-        match best {
-            Some((b, t, len)) => {
-                pending.truncate(pending.len() - (i - t));
-                flush_insert(&mut out, &pending);
-                pending.clear();
-                copy(&mut out, b, len);
-                i = t + len;
-            }
-            None => {
-                pending.push(target[i]);
-                i += 1;
-            }
-        }
-        if out.len() + pending.len() > limit {
+
+    // Strip matching prefix and suffix before indexing: localized edits in large files (such as
+    // JSONL logs or generated files) then avoid allocating and hashing a multi-megabyte index.
+    let raw_prefix = common_prefix_len(base, target);
+    let prefix = if raw_prefix >= BLOCK { raw_prefix } else { 0 };
+    let raw_suffix = common_suffix_len(&base[prefix..], &target[prefix..]);
+    let suffix = if raw_suffix >= BLOCK { raw_suffix } else { 0 };
+
+    if prefix > 0 {
+        copy(&mut out, 0, prefix);
+    }
+
+    let base_mid = &base[prefix..base.len() - suffix];
+    let target_mid = &target[prefix..target.len() - suffix];
+
+    if target_mid.is_empty() {
+        // Pure deletion in the middle.
+    } else if base_mid.len() < BLOCK || target_mid.len() < BLOCK {
+        flush_insert(&mut out, target_mid);
+        if out.len() > limit {
             return None;
         }
+    } else {
+        let num_blocks = base_mid.len() / BLOCK;
+        let buckets = (num_blocks * 2).next_power_of_two().max(16);
+        let mask = buckets - 1;
+        let mut head = vec![EMPTY; buckets];
+        let mut next = vec![EMPTY; num_blocks];
+        // Insert in reverse so bucket chains visit earlier offsets first.
+        for bi in (0..num_blocks).rev() {
+            let start = bi * BLOCK;
+            let slot = (block_hash(&base_mid[start..]) as usize) & mask;
+            next[bi] = head[slot];
+            head[slot] = bi as u32;
+        }
+        let mut pending: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < target_mid.len() {
+            let mut best: Option<(usize, usize, usize)> = None; // (base_mid start, target_mid start, length)
+            if i + BLOCK <= target_mid.len() {
+                let slot = (block_hash(&target_mid[i..]) as usize) & mask;
+                let mut idx = head[slot];
+                let mut tried = 0usize;
+                while idx != EMPTY && tried < MAX_CANDIDATES {
+                    let bi = idx as usize;
+                    idx = next[bi];
+                    tried += 1;
+                    let b = bi * BLOCK;
+                    if base_mid[b..b + BLOCK] != target_mid[i..i + BLOCK] {
+                        continue;
+                    }
+                    let len = BLOCK + common_prefix_len(&base_mid[b + BLOCK..], &target_mid[i + BLOCK..]);
+                    // Extend backwards into bytes waiting to be inserted
+                    let mut back = 0;
+                    while back < pending.len() && back < b && base_mid[b - back - 1] == target_mid[i - back - 1] {
+                        back += 1;
+                    }
+                    if best.is_none_or(|(_, _, l)| len + back > l) {
+                        best = Some((b - back, i - back, len + back));
+                    }
+                }
+            }
+            match best {
+                Some((b, t, len)) => {
+                    pending.truncate(pending.len() - (i - t));
+                    flush_insert(&mut out, &pending);
+                    pending.clear();
+                    copy(&mut out, prefix + b, len);
+                    i = t + len;
+                }
+                None => {
+                    pending.push(target_mid[i]);
+                    i += 1;
+                }
+            }
+            if out.len() + pending.len() > limit {
+                return None;
+            }
+        }
+        flush_insert(&mut out, &pending);
     }
-    flush_insert(&mut out, &pending);
+
+    if suffix > 0 {
+        copy(&mut out, base.len() - suffix, suffix);
+    }
     (out.len() <= limit).then_some(out)
 }
 
@@ -201,5 +275,27 @@ mod tests {
         d.extend_from_slice(&out);
         let base = vec![5u8; MAX_COPY + 10];
         assert_eq!(apply_delta(&base, &d, u64::MAX).expect("apply"), base);
+    }
+
+    #[test]
+    fn localized_edits_in_large_files_make_tiny_deltas() {
+        let base: Vec<u8> = (0..16_000)
+            .flat_map(|i| format!("{{\"id\":{i},\"status\":\"open\"}}\n").into_bytes())
+            .collect();
+        // Middle replacement
+        let mut edited = base.clone();
+        let mid = base.len() / 2;
+        edited.splice(mid..mid + 12, b"\"closed\"".iter().copied());
+        assert!(roundtrip(&base, &edited).expect("edit delta") < 64);
+        // Pure deletion in the middle
+        let mut deleted = base.clone();
+        deleted.drain(mid..mid + 500);
+        assert!(roundtrip(&base, &deleted).expect("delete delta") < 32);
+        // Pure insertion in the middle
+        let mut inserted = base.clone();
+        inserted.splice(mid..mid, b"{\"id\":999999}\n".iter().copied());
+        assert!(roundtrip(&base, &inserted).expect("insert delta") < 64);
+        // Identical content
+        assert!(roundtrip(&base, &base).expect("identical delta") < 32);
     }
 }
