@@ -2046,3 +2046,111 @@ async fn shallow_clone_survives_http2_proxy_idle_timeout_and_large_blob() {
         ok(&w, &["fsck", "--no-dangling"]).await;
     }
 }
+
+/// Server-side Land rebase of a signed git-pushed commit (which carries `git.commit`) strips the
+/// stale raw git object so git clients can clone and fetch the rebased commit with valid identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn land_rebase_of_signed_git_commit_is_cloneable() {
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    store.create_repo("mono").await.expect("repo");
+    let (url, _stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&url)
+        .repo("mono")
+        .build()
+        .await
+        .expect("connect");
+
+    let base = c
+        .changeset(None)
+        .put("a.txt", "1\n")
+        .put("b.txt", "1\n")
+        .message("base\n")
+        .create()
+        .await
+        .expect("base");
+    c.land("main", &base.id).await.expect("land base");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    let repo_url = format!("{url}/mono");
+    ok(root, &["clone", "-q", &repo_url, "w"]).await;
+    let w = root.join("w");
+    let base_sha = ok(&w, &["rev-parse", "HEAD"]).await;
+    let base_sha = base_sha.trim();
+
+    // Build a signed git commit on top of `base` (carrying gpgsig -> stored with git.commit)
+    // and push it to a feature branch.
+    std::fs::write(w.join("a.txt"), "2\n").expect("write a");
+    ok(&w, &["add", "a.txt"]).await;
+    let tree_sha = ok(&w, &["write-tree"]).await;
+    let tree_sha = tree_sha.trim();
+    let signed = format!(
+        "tree {tree_sha}\nparent {base_sha}\n\
+         author Grace <grace@x> 1600000000 +0000\n\
+         committer Grace <grace@x> 1600000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\n\
+         signed feature\n"
+    );
+    let signed_file = root.join("signed.txt");
+    std::fs::write(&signed_file, signed).expect("write signed");
+    let signed_sha = ok(
+        &w,
+        &["hash-object", "-t", "commit", "-w", signed_file.to_str().expect("path")],
+    )
+    .await;
+    let signed_sha = signed_sha.trim();
+    ok(
+        &w,
+        &["push", "-q", "origin", &format!("{signed_sha}:refs/heads/feature")],
+    )
+    .await;
+    assert_eq!(
+        c.git_sha("feature").await.expect("feature sha").as_deref(),
+        Some(signed_sha)
+    );
+
+    // Advance `main` with a disjoint commit so landing `feature` requires server-side rebase.
+    let head = c
+        .changeset(Some(base.id))
+        .put("b.txt", "2\n")
+        .message("main advance\n")
+        .create()
+        .await
+        .expect("head");
+    c.land("main", &head.id).await.expect("land head");
+    let head_sha = c.git_shas(&[head.id]).await.expect("head sha").remove(0);
+
+    // Server-side rebase the signed commit onto `main`.
+    let signed_id = store
+        .get_ref("mono", "feature")
+        .await
+        .expect("get feature ref")
+        .expect("feature ref exists")
+        .target;
+    c.land("main", &signed_id).await.expect("land rebase signed");
+    let landed_sha = c.git_sha("main").await.expect("main sha").expect("main sha some");
+    assert_ne!(landed_sha, signed_sha, "rebased commit must get a new git SHA");
+
+    // Git clients must be able to clone and fetch the rebased commit cleanly.
+    ok(root, &["clone", "-q", &repo_url, "fresh"]).await;
+    let fresh = root.join("fresh");
+    assert_eq!(ok(&fresh, &["rev-parse", "HEAD"]).await.trim(), landed_sha);
+    assert_eq!(ok(&fresh, &["rev-parse", "HEAD^"]).await.trim(), head_sha);
+    assert_eq!(std::fs::read_to_string(fresh.join("a.txt")).expect("read a"), "2\n");
+    assert_eq!(std::fs::read_to_string(fresh.join("b.txt")).expect("read b"), "2\n");
+    let raw_rebased = ok(&fresh, &["cat-file", "commit", "HEAD"]).await;
+    assert!(
+        !raw_rebased.contains("gpgsig"),
+        "rebased commit must not carry stale gpgsig"
+    );
+    ok(&fresh, &["fsck", "--strict", "--no-dangling"]).await;
+
+    ok(&w, &["fetch", "-q", "origin", "main"]).await;
+    assert_eq!(ok(&w, &["rev-parse", "FETCH_HEAD"]).await.trim(), landed_sha);
+    ok(&w, &["fsck", "--strict", "--no-dangling"]).await;
+}
