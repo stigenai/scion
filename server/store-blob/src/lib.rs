@@ -62,7 +62,7 @@ pub struct S3Config {
     pub virtual_hosted_style: Option<bool>,
     /// key 前缀，多个部署共用一个 bucket 时用来隔离，如 `scion/`。
     pub prefix: String,
-    /// 单个请求的最大重试次数；`None` 使用默认值（10 次，指数退避）。
+    /// 单个请求的最大重试次数；`None` 使用默认值（5 次，指数退避）。
     pub max_retries: Option<usize>,
 }
 
@@ -341,6 +341,21 @@ const REPACK_RAW_CACHE: u64 = 256 << 20;
 const PARALLEL_PUTS: usize = 16;
 /// Packs uploaded at the same time during a bulk write.
 const PARALLEL_PACK_PUTS: usize = 4;
+/// Payloads larger than this use S3 multipart upload instead of a single PUT so slow or
+/// constrained links upload bounded chunks instead of timing out and retrying the whole object.
+const MULTIPART_THRESHOLD: usize = 8 << 20;
+/// Size of each multipart upload chunk (>= S3's 5 MiB minimum for non-final parts).
+const MULTIPART_PART_SIZE: usize = 8 << 20;
+/// Maximum multipart parts uploaded concurrently for one object.
+const MULTIPART_CONCURRENCY: usize = 4;
+/// Upper bound on best-effort multipart abort cleanup after an upload error.
+const MULTIPART_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Default S3 retry count per HTTP request/part (bounded instead of object_store's 10).
+const S3_DEFAULT_MAX_RETRIES: usize = 5;
+/// Per-request S3 HTTP timeout (60s so 8 MiB multipart parts finish on slow links without retry loops).
+const S3_REQUEST_TIMEOUT: &str = "60s";
+/// S3 TCP/TLS connect timeout.
+const S3_CONNECT_TIMEOUT: &str = "5s";
 /// Maximum ids queried per `pack_locations` lookup during a bulk write.
 const PACK_LOOKUP_CHUNK: usize = 10_000;
 /// Objects smaller than this many bytes are still delta-compressed if a base hint is provided
@@ -512,14 +527,14 @@ impl ObjectBlobStore {
 
     /// S3 兼容存储。只构造客户端，不发起网络请求；用 [`ObjectBlobStore::self_test`] 检查连通性。
     pub fn s3(cfg: &S3Config) -> Result<Self> {
-        let mut retry = RetryConfig::default();
-        if let Some(n) = cfg.max_retries {
-            retry.max_retries = n;
-        }
+        let retry = RetryConfig {
+            max_retries: cfg.max_retries.unwrap_or(S3_DEFAULT_MAX_RETRIES),
+            ..RetryConfig::default()
+        };
         Self::s3_with_retry(cfg, retry)
     }
 
-    fn s3_with_retry(cfg: &S3Config, retry: RetryConfig) -> Result<Self> {
+    fn s3_builder(cfg: &S3Config, retry: RetryConfig) -> Result<(AmazonS3Builder, S3Provider)> {
         if cfg.bucket.trim().is_empty() {
             return Err(Error::Backend("s3 bucket must not be empty".into()));
         }
@@ -538,6 +553,14 @@ impl ObjectBlobStore {
             .virtual_hosted_style
             .unwrap_or_else(|| provider.default_virtual_hosted());
         let mut b = s3_credentials(cfg)?
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(object_store::ClientConfigKey::Timeout),
+                S3_REQUEST_TIMEOUT,
+            )
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(object_store::ClientConfigKey::ConnectTimeout),
+                S3_CONNECT_TIMEOUT,
+            )
             .with_retry(retry)
             .with_bucket_name(&cfg.bucket)
             .with_region(&cfg.region)
@@ -547,6 +570,11 @@ impl ObjectBlobStore {
                 .with_endpoint(endpoint)
                 .with_allow_http(endpoint.starts_with("http://"));
         }
+        Ok((b, provider))
+    }
+
+    fn s3_with_retry(cfg: &S3Config, retry: RetryConfig) -> Result<Self> {
+        let (b, provider) = Self::s3_builder(cfg, retry)?;
         let store = b.build().map_err(|e| backend("configure s3", e))?;
         Ok(Self {
             store: Arc::new(store),
@@ -1219,16 +1247,134 @@ impl ObjectBlobStore {
         Ok(())
     }
 
+    /// Uploads `bytes` to `path`, switching to concurrent S3-compatible multipart upload above
+    /// [`MULTIPART_THRESHOLD`] so large packs and blobs never rely on one long-running PUT.
+    async fn put_bytes(
+        &self,
+        path: &Path,
+        bytes: Bytes,
+        context: &'static str,
+        progress: Option<&AtomicU64>,
+    ) -> Result<()> {
+        if bytes.len() <= MULTIPART_THRESHOLD {
+            self.store
+                .put(path, PutPayload::from_bytes(bytes))
+                .await
+                .map_err(|e| backend(context, e))?;
+            if let Some(p) = progress {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        self.put_multipart_bytes(path, bytes, context, progress).await
+    }
+
+    async fn put_multipart_bytes(
+        &self,
+        path: &Path,
+        bytes: Bytes,
+        context: &'static str,
+        progress: Option<&AtomicU64>,
+    ) -> Result<()> {
+        let mut upload = self.store.put_multipart(path).await.map_err(|e| backend(context, e))?;
+        let mut in_flight: tokio::task::JoinSet<object_store::Result<()>> = tokio::task::JoinSet::new();
+        let mut offset = 0usize;
+        let mut upload_err: Option<object_store::Error> = None;
+
+        while offset < bytes.len() {
+            while in_flight.len() >= MULTIPART_CONCURRENCY {
+                match in_flight.join_next().await {
+                    Some(Ok(Ok(()))) => {
+                        if let Some(p) = progress {
+                            p.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Some(Ok(Err(e))) => {
+                        upload_err = Some(e);
+                        break;
+                    }
+                    Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Some(Err(e)) => {
+                        upload_err = Some(object_store::Error::Generic {
+                            store: "multipart",
+                            source: Box::new(e),
+                        });
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if upload_err.is_some() {
+                break;
+            }
+            let end = (offset + MULTIPART_PART_SIZE).min(bytes.len());
+            let chunk = bytes.slice(offset..end);
+            offset = end;
+            in_flight.spawn(upload.put_part(PutPayload::from_bytes(chunk)));
+        }
+
+        if upload_err.is_none() {
+            while let Some(res) = in_flight.join_next().await {
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(p) = progress {
+                            p.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        upload_err = Some(e);
+                        break;
+                    }
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => {
+                        upload_err = Some(object_store::Error::Generic {
+                            store: "multipart",
+                            source: Box::new(e),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = upload_err {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
+            abort_multipart(upload.as_mut(), path).await;
+            return Err(backend(context, e));
+        }
+
+        match upload.complete().await {
+            Ok(_) => {
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                abort_multipart(upload.as_mut(), path).await;
+                Err(backend(context, e))
+            }
+        }
+    }
+
     /// Stores a pack, then records where its objects are (bytes before index).
     /// Returns the pack's size and name.
     async fn write_pack(&self, packs: &Packs, builder: pack::PackBuilder) -> Result<(u64, [u8; 32])> {
+        self.write_pack_with_progress(packs, builder, None).await
+    }
+
+    async fn write_pack_with_progress(
+        &self,
+        packs: &Packs,
+        builder: pack::PackBuilder,
+        progress: Option<&AtomicU64>,
+    ) -> Result<(u64, [u8; 32])> {
         let approx = builder.data_len();
         let (bytes, name, placed) = off_runtime(approx, move || builder.finish()).await;
         let size = bytes.len() as u64;
-        self.store
-            .put(&self.pack_path(&name), PutPayload::from_bytes(bytes.clone()))
-            .await
-            .map_err(|e| backend("put pack", e))?;
+        self.put_bytes(&self.pack_path(&name), bytes.clone(), "put pack", progress)
+            .await?;
         packs.index.put_pack_locations(&name, &placed).await?;
         // Objects just written are likely read soon (rebase at land, clients fetching)
         self.remember_pack(packs, &name, &placed, Some(bytes));
@@ -1359,14 +1505,14 @@ impl ObjectBlobStore {
             stats.packed += 1;
             if builder.data_len() >= REPACK_TARGET {
                 let full = std::mem::replace(&mut builder, pack::PackBuilder::new());
-                let (bytes, name) = self.write_pack(packs, full).await?;
+                let (bytes, name) = self.write_pack_with_progress(packs, full, progress).await?;
                 stats.bytes += bytes;
                 stats.written.push(name);
                 stats.packs += 1;
             }
         }
         if !builder.is_empty() {
-            let (bytes, name) = self.write_pack(packs, builder).await?;
+            let (bytes, name) = self.write_pack_with_progress(packs, builder, progress).await?;
             stats.bytes += bytes;
             stats.written.push(name);
             stats.packs += 1;
@@ -1698,6 +1844,14 @@ fn normalize_prefix(p: &str) -> String {
     if p.is_empty() { String::new() } else { format!("{p}/") }
 }
 
+async fn abort_multipart(upload: &mut dyn object_store::MultipartUpload, path: &Path) {
+    match tokio::time::timeout(MULTIPART_ABORT_TIMEOUT, upload.abort()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, path = %path, "failed to abort multipart upload"),
+        Err(_) => tracing::warn!(path = %path, "timed out aborting multipart upload"),
+    }
+}
+
 fn backend(context: &'static str, e: object_store::Error) -> Error {
     tracing::warn!(error = %e, context, "blobstore error");
     Error::Backend(format!("{context}: {}", short(&e)))
@@ -1901,10 +2055,7 @@ impl BlobStore for ObjectBlobStore {
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(backend("head object", e)),
         }
-        self.store
-            .put(&key, PutPayload::from_bytes(stored))
-            .await
-            .map_err(|e| backend("put object", e))?;
+        self.put_bytes(&key, stored, "put object", None).await?;
         Ok(())
     }
 
@@ -3914,5 +4065,308 @@ mod tests {
         assert_eq!(got[versions.len()].as_ref(), Some(&loose_bytes));
         assert_eq!(got[versions.len() + 1], None);
         assert_eq!(got[versions.len() + 2].as_ref(), Some(&versions[0].1));
+    }
+
+    #[derive(Debug, Default)]
+    struct UploadRecorder {
+        single_puts: std::sync::Mutex<Vec<usize>>,
+        multipart_starts: std::sync::atomic::AtomicUsize,
+        multipart_parts: std::sync::Mutex<Vec<usize>>,
+        multipart_completes: std::sync::atomic::AtomicUsize,
+        multipart_aborts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct RecordingMultipart {
+        inner: Box<dyn object_store::MultipartUpload>,
+        recorder: Arc<UploadRecorder>,
+        fail_part: Option<usize>,
+        part_idx: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for RecordingMultipart {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            let idx = self.part_idx;
+            self.part_idx += 1;
+            let len = data.content_length();
+            self.recorder.multipart_parts.lock().expect("parts").push(len);
+            if self.fail_part == Some(idx) {
+                return Box::pin(async move {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: format!("injected failure on part {idx}").into(),
+                    })
+                });
+            }
+            self.inner.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.recorder.multipart_completes.fetch_add(1, Ordering::SeqCst);
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.recorder.multipart_aborts.fetch_add(1, Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    /// Rejects single-shot PUTs larger than `max_single_put`, simulating S3 PUT timeouts on
+    /// multi-tens-of-MiB packs unless multipart upload is used.
+    #[derive(Debug)]
+    struct RejectLargeSinglePut {
+        inner: Arc<dyn ObjectStore>,
+        max_single_put: usize,
+        fail_part: Option<usize>,
+        recorder: Arc<UploadRecorder>,
+    }
+
+    impl std::fmt::Display for RejectLargeSinglePut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "reject-large-put({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RejectLargeSinglePut {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let len = payload.content_length();
+            self.recorder.single_puts.lock().expect("puts").push(len);
+            if len > self.max_single_put {
+                return Err(object_store::Error::Generic {
+                    store: "S3",
+                    source: format!("single PUT of {len} bytes exceeded timeout limit").into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.recorder.multipart_starts.fetch_add(1, Ordering::SeqCst);
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(RecordingMultipart {
+                inner,
+                recorder: self.recorder.clone(),
+                fail_part: self.fail_part,
+                part_idx: 0,
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Regression test (ent-78i.22): repacking into a pack larger than the multipart threshold
+    /// (e.g. ~69 MiB packs in prod) must use multipart upload in bounded parts rather than one
+    /// single-shot PUT that times out over constrained S3 links.
+    #[tokio::test]
+    async fn repack_uploads_large_packs_via_multipart_not_single_put() {
+        const THRESHOLD: usize = 8 << 20;
+        const S3_MIN_PART: usize = 5 << 20;
+        let backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let index = Arc::new(scion_store::MemStore::new());
+        let seed = ObjectBlobStore {
+            store: backing.clone(),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index.clone());
+
+        // Three 4 MiB incompressible blobs -> ~12 MiB repacked pack (> 8 MiB threshold).
+        let mut blobs = Vec::new();
+        for i in 0..3u8 {
+            let mut raw = noise(4 << 20).to_vec();
+            raw[0] = i;
+            let data = Bytes::from(raw);
+            let id = ObjectId::of_blob(&data);
+            seed.put(id, data.clone()).await.expect("seed loose blob");
+            blobs.push((id, data));
+        }
+
+        let recorder = Arc::new(UploadRecorder::default());
+        let store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: backing.clone(),
+                max_single_put: THRESHOLD,
+                fail_part: None,
+                recorder: recorder.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index.clone());
+
+        let items: Vec<RepackItem> = blobs.iter().map(|(id, _)| RepackItem { id: *id, base: None }).collect();
+        let progress = AtomicU64::new(0);
+        let stats = store
+            .repack_with_progress(&items, &progress)
+            .await
+            .expect("large pack must use multipart upload");
+        assert_eq!(stats.packs, 1);
+        assert_eq!(stats.packed, 3);
+        assert!(
+            progress.load(Ordering::Relaxed) >= 3 + 2,
+            "repack_with_progress should tick progress across multipart part completions"
+        );
+        assert_eq!(recorder.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.multipart_completes.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.multipart_aborts.load(Ordering::SeqCst), 0);
+        let parts = recorder.multipart_parts.lock().expect("parts").clone();
+        assert!(parts.len() >= 2, "expected multiple parts, got {parts:?}");
+        for &part_len in &parts {
+            assert!(part_len <= THRESHOLD, "part {part_len} exceeds max part size");
+        }
+        for &part_len in &parts[..parts.len() - 1] {
+            assert!(part_len >= S3_MIN_PART, "non-final S3 part {part_len} must be >= 5 MiB");
+        }
+
+        // Fresh reader verifies every object in the multipart-uploaded pack reads back cleanly.
+        let fresh = ObjectBlobStore {
+            store: backing,
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index);
+        for (id, expected) in &blobs {
+            assert_eq!(fresh.get(id).await.as_ref(), Ok(&Some(expected.clone())));
+        }
+    }
+
+    #[tokio::test]
+    async fn put_large_loose_object_uses_multipart_and_aborts_on_part_failure() {
+        const THRESHOLD: usize = 8 << 20;
+        let backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let big = noise(10 << 20);
+        let big_id = ObjectId::of_blob(&big);
+
+        // Success path: large loose object uploads via multipart and reads back intact.
+        let ok_rec = Arc::new(UploadRecorder::default());
+        let ok_store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: backing.clone(),
+                max_single_put: THRESHOLD,
+                fail_part: None,
+                recorder: ok_rec.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        };
+        ok_store
+            .put(big_id, big.clone())
+            .await
+            .expect("large loose object must use multipart upload");
+        assert_eq!(ok_rec.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_rec.multipart_completes.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_rec.multipart_aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(ok_store.get(&big_id).await, Ok(Some(big.clone())));
+
+        // Failure path: if a part fails, multipart upload is aborted and error is surfaced.
+        let fail_backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let fail_rec = Arc::new(UploadRecorder::default());
+        let fail_store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: fail_backing,
+                max_single_put: THRESHOLD,
+                fail_part: Some(1),
+                recorder: fail_rec.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        };
+        assert!(fail_store.put(big_id, big).await.is_err());
+        assert_eq!(fail_rec.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_rec.multipart_completes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fail_rec.multipart_aborts.load(Ordering::SeqCst),
+            1,
+            "failed multipart upload must be aborted"
+        );
+    }
+
+    #[test]
+    fn s3_client_defaults_bound_retries_and_set_request_timeout() {
+        let cfg = S3Config {
+            bucket: "b".into(),
+            region: "us-east-2".into(),
+            access_key_id: "k".into(),
+            secret_access_key: "s".into(),
+            ..Default::default()
+        };
+        let retry = RetryConfig {
+            max_retries: cfg.max_retries.unwrap_or(S3_DEFAULT_MAX_RETRIES),
+            ..RetryConfig::default()
+        };
+        assert_eq!(retry.max_retries, S3_DEFAULT_MAX_RETRIES);
+        let (builder, _) = ObjectBlobStore::s3_builder(&cfg, retry).expect("builder");
+        assert_eq!(
+            builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::Timeout
+                ))
+                .as_deref(),
+            Some(S3_REQUEST_TIMEOUT)
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::ConnectTimeout
+                ))
+                .as_deref(),
+            Some(S3_CONNECT_TIMEOUT)
+        );
+        builder.build().expect("valid s3 client options");
     }
 }
