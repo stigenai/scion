@@ -2,6 +2,8 @@
 //! and ref updates through the same services as `scn`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +16,10 @@ use scion_query::{
 };
 use scion_store::{BlobStore, BlobWrite, ChangesetRecord, DerivedWrite, IndexedObject, MetaStore};
 
-use crate::objects::{GIT_COMMIT_EXTENSION, Objects};
+use crate::objects::{
+    GIT_COMMIT_EXTENSION, GIT_GITLINKS_EXTENSION, GIT_GITLINKS_KIND, GitTreeEntryMode, GitlinkNode, Objects,
+    decode_gitlinks, encode_gitlinks, git_tree_body_raw,
+};
 use crate::pkt;
 use crate::unpack::{ObjType, Unpacked};
 use crate::upload::{Advertised, TAG_PREFIX};
@@ -276,6 +281,15 @@ fn one_line(s: &str) -> String {
 /// The mode of a directory in a git tree.
 const GIT_TREE_MODE: u32 = 0o40000;
 
+/// The mode of a submodule (gitlink) entry in a git tree.
+const GIT_GITLINK_MODE: u32 = 0o160000;
+
+fn submodule_error(path: &str) -> Error {
+    Error::Unsupported(format!(
+        "path {path} is a submodule; Scion repositories cannot hold submodules"
+    ))
+}
+
 /// A pushed git tree's entry.
 struct GitEntry {
     name: String,
@@ -312,9 +326,7 @@ fn entry_mode(mode: u32, path: &str) -> Result<EntryMode> {
         0o100644 => Ok(EntryMode::File),
         0o100755 => Ok(EntryMode::Executable),
         0o120000 => Ok(EntryMode::Symlink),
-        0o160000 => Err(Error::Unsupported(format!(
-            "path {path} is a submodule; Scion repositories cannot hold submodules"
-        ))),
+        GIT_GITLINK_MODE => Err(submodule_error(path)),
         m => Err(Error::Unsupported(format!(
             "path {path} has mode {m:o}, which Scion cannot store"
         ))),
@@ -348,6 +360,7 @@ struct PushedCommit {
     sha: [u8; 20],
     tree: [u8; 20],
     first_parent: Option<[u8; 20]>,
+    gitlinks: BTreeMap<String, [u8; 20]>,
 }
 
 /// The commits that one `create_many` call writes.
@@ -553,6 +566,10 @@ pub struct Converter<'a> {
     indexed: HashSet<ObjectId>,
     /// git commit SHA → its git tree SHA, for the commits converted or read as a base.
     trees: HashMap<[u8; 20], [u8; 20]>,
+    /// git commit SHA → opaque gitlink entries in that commit's tree.
+    commit_gitlinks: HashMap<[u8; 20], BTreeMap<String, [u8; 20]>>,
+    /// Overlaid git tree SHA → raw git tree body for pre-existing parent commits with gitlinks.
+    overlaid_base_trees: HashMap<[u8; 20], Vec<u8>>,
 }
 
 impl<'a> Converter<'a> {
@@ -578,6 +595,8 @@ impl<'a> Converter<'a> {
             tree_shas: HashMap::new(),
             indexed: HashSet::new(),
             trees: HashMap::new(),
+            commit_gitlinks: HashMap::new(),
+            overlaid_base_trees: HashMap::new(),
         }
     }
 
@@ -699,17 +718,39 @@ impl<'a> Converter<'a> {
     }
 
     /// Makes the Scion commits for `tip` and returns its Scion commit. The commits are written
-    /// in windows, one `create_many` call for each.
+    /// in windows, one `create_many` call for each. Refuses branch tips whose tree contains a
+    /// submodule (gitlink), while accepting historical gitlinks that `tip` no longer has.
     pub async fn convert(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
-        let res = self.convert_inner(p, backend, tip).await;
+        self.convert_for_ref(p, backend, tip, false).await
+    }
+
+    /// Like [`Converter::convert`], optionally allowing gitlinks on `tip` itself (for tags
+    /// pointing at historical commits).
+    pub async fn convert_for_ref(
+        &mut self,
+        p: &Principal,
+        backend: &dyn PushBackend,
+        tip: [u8; 20],
+        allow_tip_gitlinks: bool,
+    ) -> Result<ObjectId> {
+        let res = self.convert_inner(p, backend, tip, allow_tip_gitlinks).await;
         self.live.clear();
         Arc::make_mut(&mut self.records).clear();
         res
     }
 
-    async fn convert_inner(&mut self, p: &Principal, backend: &dyn PushBackend, tip: [u8; 20]) -> Result<ObjectId> {
+    async fn convert_inner(
+        &mut self,
+        p: &Principal,
+        backend: &dyn PushBackend,
+        tip: [u8; 20],
+        allow_tip_gitlinks: bool,
+    ) -> Result<ObjectId> {
         // `order` also resolves `tip`: it gives no commits when the repository has it
         let ordered = scion_store::timed("order", self.order(tip)).await?;
+        // Validate tip and pack trees BEFORE writing any blobs to storage so rejected pushes do
+        // not leave unreferenced objects behind.
+        scion_store::timed("validate", self.validate_push(tip, &ordered, allow_tip_gitlinks)).await?;
         if !ordered.is_empty() {
             self.pre_store_pack_blobs(p, backend).await?;
         }
@@ -722,7 +763,7 @@ impl<'a> Converter<'a> {
         self.live.reset(fp_uses, self.max_live_tree_bytes);
         let mut prev_maps: Option<Vec<DerivedWrite<'static>>> = None;
         for sha in ordered {
-            self.add_commit(sha).await?;
+            self.add_commit(sha, !allow_tip_gitlinks && sha == tip).await?;
             if self.win.css.len() >= self.max_commits
                 || self.win.bytes >= self.max_bytes
                 || self.win.path_changes >= WINDOW_PATH_CHANGES
@@ -737,6 +778,100 @@ impl<'a> Converter<'a> {
         self.known(&tip)
             .await?
             .ok_or_else(|| Error::Internal("tip not converted".into()))
+    }
+
+    /// Validates `tip` (rejecting gitlinks when `!allow_tip_gitlinks`) and all pack trees
+    /// reachable from `ordered` (rejecting invalid modes, non-UTF-8 paths, and invalid Scion
+    /// entry names) before any blob is written to storage.
+    async fn validate_push(&mut self, tip: [u8; 20], ordered: &[[u8; 20]], allow_tip_gitlinks: bool) -> Result<()> {
+        if !allow_tip_gitlinks {
+            if let Some(&id) = self.commits.get(&tip) {
+                let gl = self.parent_gitlinks(tip, id).await?;
+                if let Some(path) = gl.keys().next() {
+                    return Err(submodule_error(path));
+                }
+            } else {
+                let c = self.git_commit(&tip)?;
+                let mut seen: HashSet<[u8; 20]> = HashSet::new();
+                let mut stack = vec![(c.tree, String::new())];
+                while let Some((tree_sha, prefix)) = stack.pop() {
+                    if !seen.insert(tree_sha) {
+                        continue;
+                    }
+                    let Some((kind, body)) = self.pack.get(&tree_sha)? else {
+                        continue;
+                    };
+                    if kind != ObjType::Tree {
+                        return Err(Error::Protocol(format!("{} is not a tree", hex::encode(tree_sha))));
+                    }
+                    for e in parse_tree(&body)? {
+                        let path = format!("{prefix}{}", e.name);
+                        validate_name(&e.name).map_err(|err| Error::Unsupported(format!("path {path:?}: {err}")))?;
+                        if e.mode == GIT_GITLINK_MODE {
+                            return Err(submodule_error(&path));
+                        }
+                        if e.mode == GIT_TREE_MODE {
+                            stack.push((e.sha, format!("{path}/")));
+                        } else {
+                            entry_mode(e.mode, &path)?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut checked_trees: HashSet<[u8; 20]> = HashSet::new();
+        for sha in ordered {
+            let c = self.git_commit(sha)?;
+            let mut stack = vec![(c.tree, String::new())];
+            while let Some((tree_sha, prefix)) = stack.pop() {
+                if !checked_trees.insert(tree_sha) {
+                    continue;
+                }
+                let Some((kind, body)) = self.pack.get(&tree_sha)? else {
+                    continue;
+                };
+                if kind != ObjType::Tree {
+                    return Err(Error::Protocol(format!("{} is not a tree", hex::encode(tree_sha))));
+                }
+                for e in parse_tree(&body)? {
+                    let path = format!("{prefix}{}", e.name);
+                    validate_name(&e.name).map_err(|err| Error::Unsupported(format!("path {path:?}: {err}")))?;
+                    if e.mode == GIT_TREE_MODE {
+                        stack.push((e.sha, format!("{path}/")));
+                    } else if e.mode != GIT_GITLINK_MODE {
+                        entry_mode(e.mode, &path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the opaque gitlinks of parent commit `ps` (Scion commit `id`), reading derived
+    /// metadata when `ps` was already in the repository before this push (0 blob reads when absent).
+    async fn parent_gitlinks(&mut self, ps: [u8; 20], id: ObjectId) -> Result<BTreeMap<String, [u8; 20]>> {
+        if let Some(gl) = self.commit_gitlinks.get(&ps) {
+            return Ok(gl.clone());
+        }
+        let gl = match self
+            .meta
+            .get_derived(self.repo, GIT_GITLINKS_KIND, GIT_OBJECT_VERSION, &id.to_bytes())
+            .await?
+        {
+            Some(raw) => decode_gitlinks(&raw)?,
+            None => BTreeMap::new(),
+        };
+        if !gl.is_empty() {
+            let root = self.record(id).await?.root_tree;
+            let node = GitlinkNode::from_map(&gl);
+            let (root_sha, built) = self.objects.overlaid_trees(root, &node).await?;
+            self.trees.insert(ps, root_sha);
+            for (tree_sha, body) in built {
+                self.overlaid_base_trees.insert(tree_sha, body);
+            }
+        }
+        self.commit_gitlinks.insert(ps, gl.clone());
+        Ok(gl)
     }
 
     /// Pre-stores pack blobs into the global content-addressed BlobStore in Git delta-tree order
@@ -844,7 +979,7 @@ impl<'a> Converter<'a> {
 
     /// Builds the changeset of a pushed commit and adds it to the window. Its later children
     /// find it through `commits` and `trees`, so they need no store read.
-    async fn add_commit(&mut self, sha: [u8; 20]) -> Result<()> {
+    async fn add_commit(&mut self, sha: [u8; 20], reject_gitlinks: bool) -> Result<()> {
         let raw = match self.pack.get(&sha)? {
             Some((ObjType::Commit, raw)) => raw,
             Some(_) => return Err(Error::Protocol(format!("{} is not a commit", hex::encode(sha)))),
@@ -859,15 +994,26 @@ impl<'a> Converter<'a> {
                 .ok_or_else(|| Error::Internal(format!("parent {} not converted", hex::encode(ps))))?;
             parents.push(id);
         }
-        let root = match (c.parents.first(), parents.first()) {
-            (Some(ps), Some(id)) => Some(self.base_tree(*ps, *id).await?),
-            _ => None,
+        let (root, mut gitlinks) = match (c.parents.first(), parents.first()) {
+            (Some(ps), Some(id)) => {
+                let gl = self.parent_gitlinks(*ps, *id).await?;
+                let base = self.base_tree(*ps, *id).await?;
+                (Some(base), gl)
+            }
+            _ => (None, BTreeMap::new()),
         };
         let mut delta = Vec::new();
-        self.diff(c.tree, root, parents.first().copied(), &mut delta).await?;
+        self.diff(c.tree, root, parents.first().copied(), &mut delta, &mut gitlinks)
+            .await?;
+        if reject_gitlinks && let Some(path) = gitlinks.keys().next() {
+            return Err(submodule_error(path));
+        }
         let mut ext = BTreeMap::from([(GIT_SHA1_EXTENSION.to_string(), sha.to_vec())]);
         if !rebuilds(&raw, &c) {
             ext.insert(GIT_COMMIT_EXTENSION.to_string(), raw.to_vec());
+        }
+        if !gitlinks.is_empty() {
+            ext.insert(GIT_GITLINKS_EXTENSION.to_string(), encode_gitlinks(&gitlinks));
         }
         let change_id: [u8; 16] = sha[..16].try_into().expect("16 of 20 bytes");
         let delta_len = delta.len();
@@ -876,11 +1022,13 @@ impl<'a> Converter<'a> {
         let id = cs.id();
         self.commits.insert(sha, id);
         self.trees.insert(sha, c.tree);
+        self.commit_gitlinks.insert(sha, gitlinks.clone());
         self.win.ids.insert(id, cs.parents.first().copied());
         self.win.pushed.push(PushedCommit {
             sha,
             tree: c.tree,
             first_parent: c.parents.first().copied(),
+            gitlinks,
         });
         self.win.path_changes += delta_len;
         self.win.css.push(cs);
@@ -930,9 +1078,15 @@ impl<'a> Converter<'a> {
         let (new, tree_order) = decode_trees(&created)?;
         let roots: Vec<ObjectId> = created.iter().map(|c| c.record.root_tree).collect();
         scion_store::timed("tree_shas", self.tree_shas_of(&new, &tree_order, &roots)).await?;
-        // The SHA git sees must be the SHA of what Scion stores
+        // The SHA git sees must be the SHA of what Scion stores (with opaque gitlinks overlaid)
         for (pushed, c) in win.pushed.iter().zip(&created) {
-            if self.tree_shas.get(&c.record.root_tree) != Some(&pushed.tree) {
+            let actual = if pushed.gitlinks.is_empty() {
+                self.tree_shas.get(&c.record.root_tree).copied()
+            } else {
+                let node = GitlinkNode::from_map(&pushed.gitlinks);
+                Some(self.overlaid_root_sha(Some(c.record.root_tree), &node, &new).await?)
+            };
+            if actual != Some(pushed.tree) {
                 return Err(Error::Unsupported(format!(
                     "commit {}: its tree cannot be stored exactly (an unusual entry order or mode)",
                     hex::encode(pushed.sha)
@@ -945,7 +1099,14 @@ impl<'a> Converter<'a> {
             .zip(&created)
             .map(|(pushed, c)| (c.record.id, pushed.sha))
             .collect();
-        let next_maps = self.build_map_batches(&commit_shas, &win.blob_shas, new.keys());
+        let commit_gitlinks: Vec<(ObjectId, Vec<u8>)> = win
+            .pushed
+            .iter()
+            .zip(&created)
+            .filter(|(pushed, _)| !pushed.gitlinks.is_empty())
+            .map(|(pushed, c)| (c.record.id, encode_gitlinks(&pushed.gitlinks)))
+            .collect();
+        let next_maps = self.build_map_batches(&commit_shas, &win.blob_shas, new.keys(), commit_gitlinks);
         self.live.absorb(&win.pushed, &created, &new);
         let recs = Arc::make_mut(&mut self.records);
         for c in created {
@@ -954,15 +1115,89 @@ impl<'a> Converter<'a> {
         Ok((!next_maps.is_empty()).then_some(next_maps))
     }
 
-    /// Builds the git SHA map batches (both ways) of the new commits, files and trees.
+    /// Computes the git tree SHA of `scion_tree_id` overlaid with `node`'s opaque gitlinks, using
+    /// `new` window trees, live trees, and cached/stored SHAs.
+    fn overlaid_root_sha<'b>(
+        &'b mut self,
+        scion_tree_id: Option<ObjectId>,
+        node: &'b GitlinkNode,
+        new: &'b HashMap<ObjectId, Arc<Tree>>,
+    ) -> Pin<Box<dyn Future<Output = Result<[u8; 20]>> + Send + 'b>> {
+        Box::pin(async move {
+            let scion_tree: Option<Arc<Tree>> = match scion_tree_id {
+                Some(id) => Some(match new.get(&id) {
+                    Some(t) => Arc::clone(t),
+                    None => Arc::new(self.load(id).await?),
+                }),
+                None => None,
+            };
+
+            let mut child_overlaid: HashMap<String, [u8; 20]> = HashMap::with_capacity(node.dirs.len());
+            for (dir_name, child_node) in &node.dirs {
+                let child_scion = scion_tree
+                    .as_ref()
+                    .and_then(|t| t.get(dir_name).filter(|e| e.mode == EntryMode::Tree).map(|e| e.id));
+                let child_sha = self.overlaid_root_sha(child_scion, child_node, new).await?;
+                child_overlaid.insert(dir_name.clone(), child_sha);
+            }
+
+            let mut entries: Vec<(String, GitTreeEntryMode, [u8; 20])> = Vec::new();
+            if let Some(tree) = &scion_tree {
+                for e in tree.entries() {
+                    if e.mode == EntryMode::Tree && child_overlaid.contains_key(&e.name) {
+                        continue;
+                    }
+                    let sha = if e.mode == EntryMode::Tree {
+                        if let Some(&sha) = self.tree_shas.get(&e.id) {
+                            sha
+                        } else {
+                            let sha = self.objects.tree_sha(e.id).await?;
+                            self.tree_shas.insert(e.id, sha);
+                            sha
+                        }
+                    } else if let Some(&sha) = self.blob_shas.get(&e.id) {
+                        sha
+                    } else {
+                        let cached = self.objects.cached_many(GIT_BLOB_KIND, &[e.id]).await?;
+                        let sha = match cached.into_iter().next() {
+                            Some((_, sha)) => sha,
+                            None => {
+                                let content = self
+                                    .blobs
+                                    .get(&e.id)
+                                    .await?
+                                    .ok_or_else(|| Error::Internal(format!("file {} is missing", e.id)))?;
+                                git_hash("blob", &content)
+                            }
+                        };
+                        self.blob_shas.insert(e.id, sha);
+                        sha
+                    };
+                    entries.push((e.name.clone(), GitTreeEntryMode::from(e.mode), sha));
+                }
+            }
+            for (dir_name, child_sha) in child_overlaid {
+                entries.push((dir_name, GitTreeEntryMode::Tree, child_sha));
+            }
+            for (link_name, link_sha) in &node.links {
+                entries.push((link_name.clone(), GitTreeEntryMode::Gitlink, *link_sha));
+            }
+
+            Ok(git_hash("tree", &git_tree_body_raw(&entries)))
+        })
+    }
+
+    /// Builds the git SHA map batches (both ways) of the new commits, files and trees, plus
+    /// derived `git-gitlinks` entries for historical commits carrying opaque gitlinks.
     fn build_map_batches<'t>(
         &self,
         commit_shas: &[(ObjectId, [u8; 20])],
         blob_shas: &[(ObjectId, [u8; 20])],
         trees: impl Iterator<Item = &'t ObjectId>,
+        commit_gitlinks: Vec<(ObjectId, Vec<u8>)>,
     ) -> Vec<DerivedWrite<'static>> {
         let tree_shas: Vec<(ObjectId, [u8; 20])> = trees.map(|id| (*id, self.tree_shas[id])).collect();
-        let mut batches: Vec<DerivedWrite<'static>> = Vec::with_capacity(5);
+        let mut batches: Vec<DerivedWrite<'static>> = Vec::with_capacity(6);
         for (kind, pairs, reverse) in [
             (GIT_COMMIT_KIND, commit_shas, false),
             (GIT_BLOB_KIND, blob_shas, false),
@@ -979,6 +1214,13 @@ impl<'a> Converter<'a> {
                 .map(|(id, sha)| if reverse { (sha, id) } else { (id, sha) })
                 .collect();
             batches.push((kind, GIT_OBJECT_VERSION, mapped));
+        }
+        if !commit_gitlinks.is_empty() {
+            let mapped: Vec<(Vec<u8>, Vec<u8>)> = commit_gitlinks
+                .into_iter()
+                .map(|(id, bytes)| (id.to_bytes().to_vec(), bytes))
+                .collect();
+            batches.push((GIT_GITLINKS_KIND, GIT_OBJECT_VERSION, mapped));
         }
         batches
     }
@@ -1078,13 +1320,17 @@ impl<'a> Converter<'a> {
         Ok(tree)
     }
 
-    /// A git tree's entries: from the pack, or rebuilt from a Scion directory with that SHA.
+    /// A git tree's entries: from the pack, from a pre-existing parent's overlaid gitlink trees,
+    /// or rebuilt from a Scion directory with that SHA.
     async fn git_tree(&mut self, sha: [u8; 20], base_commit: Option<ObjectId>) -> Result<Vec<GitEntry>> {
         if let Some((t, body)) = self.pack.get(&sha)? {
             if t != ObjType::Tree {
                 return Err(Error::Protocol(format!("{} is not a tree", hex::encode(sha))));
             }
             return parse_tree(&body);
+        }
+        if let Some(body) = self.overlaid_base_trees.get(&sha) {
+            return parse_tree(body);
         }
         let id = self.lookup(GIT_TREE_ID_KIND, sha, base_commit).await?;
         self.tree_shas.insert(id, sha);
@@ -1169,12 +1415,16 @@ impl<'a> Converter<'a> {
     /// The changes from the git tree `base` (the first parent's) to the git tree `git`. Both
     /// come from the pack when the parent was pushed too, so equal SHAs prune the walk and no
     /// store read is needed; a tree not in the pack is rebuilt from the store.
+    ///
+    /// `gitlinks` starts as the first parent's opaque gitlinks and is updated in place to reflect
+    /// `git`. Unchanged subtrees keep their inherited gitlinks automatically.
     async fn diff(
         &mut self,
         git: [u8; 20],
         base: Option<[u8; 20]>,
         base_commit: Option<ObjectId>,
         out: &mut Vec<FileChange>,
+        gitlinks: &mut BTreeMap<String, [u8; 20]>,
     ) -> Result<()> {
         // An explicit stack of (git tree, base git tree, path prefix)
         let mut stack = vec![(git, base, String::new())];
@@ -1195,20 +1445,38 @@ impl<'a> Converter<'a> {
                 names.insert(e.name.as_str());
                 let was = old.get(e.name.as_str()).copied();
                 let was_dir = was.is_some_and(|w| w.mode == GIT_TREE_MODE);
+                let was_gitlink = was.is_some_and(|w| w.mode == GIT_GITLINK_MODE);
                 if e.mode == GIT_TREE_MODE {
-                    if was.is_some() && !was_dir {
+                    if was_gitlink {
+                        gitlinks.remove(&path);
+                    } else if was.is_some() && !was_dir {
                         out.push(FileChange::delete(&path));
                     }
                     stack.push((e.sha, was.filter(|_| was_dir).map(|w| w.sha), format!("{path}/")));
                     continue;
                 }
+                if e.mode == GIT_GITLINK_MODE {
+                    if let Some(w) = was {
+                        if was_dir {
+                            self.delete_all(w.sha, &format!("{path}/"), base_commit, out, gitlinks)
+                                .await?;
+                        } else if !was_gitlink {
+                            out.push(FileChange::delete(&path));
+                        }
+                    }
+                    gitlinks.insert(path, e.sha);
+                    continue;
+                }
                 let mode = entry_mode(e.mode, &path)?;
                 if let Some(w) = was {
-                    if !was_dir && w.mode == e.mode && w.sha == e.sha {
+                    if !was_dir && !was_gitlink && w.mode == e.mode && w.sha == e.sha {
                         continue;
                     }
                     if was_dir {
-                        self.delete_all(w.sha, &format!("{path}/"), base_commit, out).await?;
+                        self.delete_all(w.sha, &format!("{path}/"), base_commit, out, gitlinks)
+                            .await?;
+                    } else if was_gitlink {
+                        gitlinks.remove(&path);
                     }
                 }
                 let (id, size) = self.file(e.sha, base_commit).await?;
@@ -1220,7 +1488,10 @@ impl<'a> Converter<'a> {
                 }
                 let path = format!("{prefix}{}", e.name);
                 if e.mode == GIT_TREE_MODE {
-                    self.delete_all(e.sha, &format!("{path}/"), base_commit, out).await?;
+                    self.delete_all(e.sha, &format!("{path}/"), base_commit, out, gitlinks)
+                        .await?;
+                } else if e.mode == GIT_GITLINK_MODE {
+                    gitlinks.remove(&path);
                 } else {
                     out.push(FileChange::delete(&path));
                 }
@@ -1229,21 +1500,24 @@ impl<'a> Converter<'a> {
         Ok(())
     }
 
-    /// Deletes every file under a git tree (Scion's directories exist only through their files).
+    /// Deletes every file under a git tree (Scion's directories exist only through their files)
+    /// and clears any opaque gitlinks under `prefix`.
     async fn delete_all(
         &mut self,
         dir: [u8; 20],
         prefix: &str,
         base_commit: Option<ObjectId>,
         out: &mut Vec<FileChange>,
+        gitlinks: &mut BTreeMap<String, [u8; 20]>,
     ) -> Result<()> {
+        gitlinks.retain(|k, _| !k.starts_with(prefix));
         let mut stack = vec![(dir, prefix.to_string())];
         while let Some((sha, prefix)) = stack.pop() {
             for e in self.git_tree(sha, base_commit).await? {
                 let path = format!("{prefix}{}", e.name);
                 if e.mode == GIT_TREE_MODE {
                     stack.push((e.sha, format!("{path}/")));
-                } else {
+                } else if e.mode != GIT_GITLINK_MODE {
                     out.push(FileChange::delete(&path));
                 }
             }
@@ -1971,9 +2245,11 @@ mod tests {
         let mut conv = Converter::new(&counting, &counting, "r", &pack);
         for i in 1..50 {
             let mut out = Vec::new();
-            conv.diff(trees[i], Some(trees[i - 1]), None, &mut out)
+            let mut gitlinks = BTreeMap::new();
+            conv.diff(trees[i], Some(trees[i - 1]), None, &mut out, &mut gitlinks)
                 .await
                 .expect("diff");
+            assert!(gitlinks.is_empty());
             assert_eq!(out.len(), 1, "{out:?}");
             assert_eq!(out[0].path, "a/b/c/d/f.txt");
         }
@@ -2596,6 +2872,87 @@ mod tests {
         );
         let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), tip).await;
         assert_eq!(wants, vec![id]);
+        assert_same_objects(&h, &cloned);
+    }
+
+    /// Multi-window push with historical gitlinks (and zero live-tree cache so tree verification
+    /// falls back to the blob store) clones back every commit, tree, and blob identically through
+    /// the non-spooled `upload::plan` path.
+    #[tokio::test]
+    async fn multi_window_historical_gitlinks_roundtrip_without_spool() {
+        let mut h = History::default();
+        let a_v1 = h.add(crate::pack::Kind::Blob, ObjType::Blob, b"v1\n".to_vec());
+        let a_v2 = h.add(crate::pack::Kind::Blob, ObjType::Blob, b"v2\n".to_vec());
+        let sub_a = [0x11; 20];
+        let sub_b = [0x22; 20];
+
+        // c0: plain file
+        let t0 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[("100644", "a.txt", a_v1)]),
+        );
+        let c0 = h.commit(t0, &[], 0);
+        // c1: adds root gitlink + nested gitlink-only directory
+        let vendor1 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[("160000", "nested", sub_a)]),
+        );
+        let t1 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[
+                ("100644", "a.txt", a_v1),
+                ("160000", "sub", sub_a),
+                ("40000", "vendor", vendor1),
+            ]),
+        );
+        let c1 = h.commit(t1, &[c0], 1);
+        // c2: edits a.txt across window boundary while keeping gitlinks
+        let t2 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[
+                ("100644", "a.txt", a_v2),
+                ("160000", "sub", sub_a),
+                ("40000", "vendor", vendor1),
+            ]),
+        );
+        let c2 = h.commit(t2, &[c1], 2);
+        // c3: bumps root gitlink only (same Scion tree as c2)
+        let t3 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[
+                ("100644", "a.txt", a_v2),
+                ("160000", "sub", sub_b),
+                ("40000", "vendor", vendor1),
+            ]),
+        );
+        let c3 = h.commit(t3, &[c2], 3);
+        // c4: removes all gitlinks (clean tip)
+        let t4 = h.add(
+            crate::pack::Kind::Tree,
+            ObjType::Tree,
+            tree_of(&[("100644", "a.txt", a_v2)]),
+        );
+        let c4 = h.commit(t4, &[c3], 4);
+
+        let pack = h.pack_from(0);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), mem.clone()));
+        let mut conv = Converter::new(mem.as_ref(), mem.as_ref(), "r", &pack);
+        conv.max_commits = 2;
+        conv.max_live_tree_bytes = 0;
+        let tip = conv
+            .convert(&Principal::anonymous(), &backend, c4)
+            .await
+            .expect("convert");
+
+        let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), c4).await;
+        assert_eq!(wants, vec![tip]);
         assert_same_objects(&h, &cloned);
     }
 }

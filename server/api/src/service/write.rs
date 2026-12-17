@@ -532,6 +532,7 @@ impl WriteService for WriteSvc {
         let reserved = [
             scion_query::GIT_SHA1_EXTENSION,
             scion_git::objects::GIT_COMMIT_EXTENSION,
+            scion_git::objects::GIT_GITLINKS_EXTENSION,
         ]
         .into_iter()
         .find(|e| cs.extensions.contains_key(*e));
@@ -651,6 +652,19 @@ pub(crate) mod tests {
         let err = w.create_changeset(raw("alice", 4)).await.expect_err("reserved");
         assert!(err.message().contains("git.commit"), "{err:?}");
         assert!(w.create_changeset(raw("importer", 5)).await.is_ok());
+        // Opaque historical gitlinks are reserved the same way
+        let gitlinks = |who: &str, n: u8| {
+            let mut r = call(who, false, n);
+            let sp = r.get_mut().changeset.as_mut().expect("spec");
+            sp.extensions.insert(
+                scion_git::objects::GIT_GITLINKS_EXTENSION.into(),
+                Bytes::from_static(b""),
+            );
+            r
+        };
+        let err = w.create_changeset(gitlinks("alice", 6)).await.expect_err("reserved");
+        assert!(err.message().contains("git.gitlinks"), "{err:?}");
+        assert!(w.create_changeset(gitlinks("importer", 7)).await.is_ok());
     }
     /// The git gateway batch refuses all commits when one of them writes a path the pusher cannot
     /// write, and writes nothing. A batch the pusher can write is admitted one time.
