@@ -1,0 +1,100 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/main.rs",
+])
+
+_WORKSPACE_DEPS = [
+    "//client/daemon:scion_daemon",
+    "//client/gitimport:scion_gitimport",
+    "//client/sdk:scion_client",
+    "//client/wc:scion_wc",
+    "//common/protocol:scion_proto",
+]
+
+_WORKSPACE_DEV_DEPS = [
+    "//server/store:scion_store",
+]
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    edition = "2024",
+    version = "0.1.12",
+)
+
+rust_binary(
+    name = "scn",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _WORKSPACE_DEPS + [":build_script"] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "scn_test",
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate = ":scn",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = _WORKSPACE_DEV_DEPS + [
+        "//server/api:scion_api",
+    ] + all_crate_deps(normal_dev = True),
+)
+
+_TESTING_API_TESTS = [
+    "cli",
+    "relative_config",
+    "saved_endpoint",
+]
+
+[
+    rust_test(
+        name = name,
+        srcs = ["tests/{}.rs".format(name)] + ([] if name == "saved_endpoint" else ["tests/common/mod.rs"]),
+        aliases = aliases(
+            normal = True,
+            normal_dev = True,
+        ),
+        crate_root = "tests/{}.rs".format(name),
+        data = [":scn"],
+        edition = "2024",
+        env = {
+            "CARGO_MANIFEST_DIR": "client/cli",
+        },
+        proc_macro_deps = all_crate_deps(
+            proc_macro = True,
+            proc_macro_dev = True,
+        ),
+        rustc_env = {
+            "CARGO_BIN_EXE_scn": "$(rootpath :scn)",
+        },
+        deps = _WORKSPACE_DEPS + _WORKSPACE_DEV_DEPS + [
+            "//server/api:scion_api_testing" if name in _TESTING_API_TESTS else "//server/api:scion_api",
+        ] + all_crate_deps(
+            normal = True,
+            normal_dev = True,
+        ),
+    )
+    for name in [
+        "agent_meta",
+        "bounded_input",
+        "cli",
+        "daemon_spawn",
+        "implicit_paths",
+        "mcp",
+        "oplog",
+        "relative_config",
+        "saved_endpoint",
+        "workspace",
+    ]
+]

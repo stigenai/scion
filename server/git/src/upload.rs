@@ -1666,6 +1666,15 @@ pub struct Out {
 
 impl Out {
     pub fn new(tx: mpsc::Sender<Bytes>, side_band: bool, progress: bool) -> Self {
+        Self::with_started(tx, side_band, progress, tokio::time::Instant::now())
+    }
+
+    pub fn with_started(
+        tx: mpsc::Sender<Bytes>,
+        side_band: bool,
+        progress: bool,
+        started: tokio::time::Instant,
+    ) -> Self {
         Self {
             tx,
             side_band,
@@ -1675,7 +1684,7 @@ impl Out {
             } else {
                 BytesMut::new()
             }),
-            started: tokio::time::Instant::now(),
+            started,
             last_sent_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }

@@ -86,9 +86,23 @@ pub fn tool(cwd: &Path, program: &str) -> Command {
     c
 }
 
+/// Absolute path to the `scn` binary so commands that change `current_dir` still find it
+/// when `CARGO_BIN_EXE_scn` is a relative runfiles path (e.g. under Bazel).
+pub fn scn_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let p = std::path::PathBuf::from(env!("CARGO_BIN_EXE_scn"));
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().expect("cwd").join(p)
+        }
+    })
+}
+
 /// A `scn` command set up by `isolate`, then with `env` applied.
 pub fn scn_cmd(cwd: &Path, env: &[(&str, &str)]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let mut c = Command::new(scn_bin());
     isolate(&mut c, cwd).envs(env.iter().copied());
     c
 }

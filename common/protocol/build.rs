@@ -1,7 +1,7 @@
 //! 用纯 Rust 的 protox 编译 proto，不依赖系统 protoc。
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("../../proto");
     let files = [
         "scion/v1/common.proto",
         "scion/v1/server_info.proto",

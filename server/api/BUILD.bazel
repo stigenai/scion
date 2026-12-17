@@ -1,0 +1,107 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/lib.rs",
+])
+
+_COMMON_WORKSPACE_DEPS = [
+    "//common/object:scion_object",
+    "//common/protocol:scion_proto",
+    "//server/land:scion_land",
+    "//server/merge:scion_merge",
+    "//server/obs:scion_obs",
+    "//server/query:scion_query",
+    "//server/store:scion_store",
+    "//server/tree:scion_tree",
+]
+
+_WORKSPACE_DEV_DEPS = [
+    "//client/gitimport:scion_gitimport",
+    "//client/sdk:scion_client",
+]
+
+rust_library(
+    name = "scion_api",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _COMMON_WORKSPACE_DEPS + [
+        "//server/auth:scion_auth",
+        "//server/git:scion_git",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_library(
+    name = "scion_api_testing",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "scion_api",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _COMMON_WORKSPACE_DEPS + [
+        "//server/auth:scion_auth_testing",
+        "//server/git:scion_git_testing",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "scion_api_test",
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate = ":scion_api",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = _WORKSPACE_DEV_DEPS + all_crate_deps(normal_dev = True),
+)
+
+[
+    rust_test(
+        name = name,
+        srcs = ["tests/{}.rs".format(name)],
+        aliases = aliases(
+            normal = True,
+            normal_dev = True,
+        ),
+        edition = "2024",
+        proc_macro_deps = all_crate_deps(
+            proc_macro = True,
+            proc_macro_dev = True,
+        ),
+        deps = [
+            ":scion_api_testing" if name == "authz_chain" else ":scion_api",
+            "//server/auth:scion_auth_testing" if name == "authz_chain" else "//server/auth:scion_auth",
+            "//server/git:scion_git_testing" if name == "authz_chain" else "//server/git:scion_git",
+        ] + _COMMON_WORKSPACE_DEPS + _WORKSPACE_DEV_DEPS + all_crate_deps(
+            normal = True,
+            normal_dev = True,
+        ),
+    )
+    for name in [
+        "auth",
+        "authz_chain",
+        "cluster",
+        "connection_age",
+        "events",
+        "exchange_binding",
+        "git",
+        "idle_watch",
+        "nats_sink",
+        "orgs",
+        "prehook",
+        "recheck_frees_slot",
+        "redaction",
+        "repos",
+        "revalidate",
+        "serve",
+        "stream_limits",
+    ]
+]

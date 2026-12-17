@@ -1,0 +1,59 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/lib.rs",
+])
+
+_WORKSPACE_DEPS = [
+    "//client/sdk:scion_client",
+    "//common/object:scion_object",
+]
+
+_WORKSPACE_DEV_DEPS = [
+    "//common/protocol:scion_proto",
+    "//server/api:scion_api",
+    "//server/store:scion_store",
+]
+
+rust_library(
+    name = "scion_wc",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _WORKSPACE_DEPS + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "scion_wc_test",
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate = ":scion_wc",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = _WORKSPACE_DEV_DEPS + all_crate_deps(normal_dev = True),
+)
+
+rust_test(
+    name = "wc",
+    srcs = ["tests/wc.rs"],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [":scion_wc"] + _WORKSPACE_DEPS + _WORKSPACE_DEV_DEPS + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

@@ -14,7 +14,7 @@ mod common;
 use common::{SCN_DEADLINE, run_captured, run_captured_input};
 
 fn scn_in(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> std::process::Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let mut c = Command::new(common::scn_bin());
     c.current_dir(dir)
         .args(args)
         .env_remove("SCION_ENDPOINT")
@@ -93,7 +93,7 @@ async fn trailers_mark_an_agents_commits_and_log_finds_them() {
         }
 
         // The same through MCP: trailers on the commit tool, grep on the log tool
-        let mut mcp = Command::new(env!("CARGO_BIN_EXE_scn"));
+        let mut mcp = Command::new(common::scn_bin());
         mcp.args(["mcp", "--repo", &repo])
             .env("SCION_NO_DAEMON", "1")
             .env("SCION_AUTHOR", "Mcp Agent <mcp@agents>")

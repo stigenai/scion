@@ -10,3 +10,7 @@ lcov.info
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Bazel
+/bazel-*
+/user.bazelrc
