@@ -43,7 +43,15 @@ async fn server(subject: &str, oidc_issuer: Option<String>) -> (String, String, 
 }
 
 fn scn(root: &Path, cwd: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let bin = {
+        let p = PathBuf::from(env!("CARGO_BIN_EXE_scn"));
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().expect("cwd").join(p)
+        }
+    };
+    let mut command = Command::new(bin);
     command
         .env_clear()
         .env("HOME", root)

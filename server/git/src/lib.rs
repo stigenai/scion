@@ -499,14 +499,20 @@ async fn fetch(
         }
     };
     let mut head = Some(head);
+    let mut last_sent = tokio::time::Instant::now();
+    let mut tick = if req.side_band {
+        let mut t = tokio::time::interval(UPLOAD_KEEPALIVE);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate t=0 tick so fast errors still go out as top-level `ERR` packets.
+        t.tick().await;
+        Some(t)
+    } else {
+        None
+    };
     let start_res = {
         let fut = start_pack(meta, blobs, repo, &sel, opts);
         tokio::pin!(fut);
-        if req.side_band {
-            let mut tick = tokio::time::interval(UPLOAD_KEEPALIVE);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip the immediate t=0 tick so fast errors still go out as top-level `ERR` packets.
-            tick.tick().await;
+        if let Some(tick) = tick.as_mut() {
             loop {
                 tokio::select! {
                     res = &mut fut => break Some(res),
@@ -520,6 +526,7 @@ async fn fetch(
                         if tx.send(pkt::band(2, b"")).await.is_err() {
                             break None;
                         }
+                        last_sent = tokio::time::Instant::now();
                     }
                 }
             }
@@ -546,17 +553,18 @@ async fn fetch(
             return;
         }
     };
-    if let Some(h) = head.take()
-        && tx.send(h).await.is_err()
-    {
-        return;
+    if let Some(h) = head.take() {
+        if tx.send(h).await.is_err() {
+            return;
+        }
+        last_sent = tokio::time::Instant::now();
+        if let Some(tick) = tick.as_mut() {
+            tick.reset();
+        }
     }
-    let out = Out::new(tx.clone(), req.side_band, !req.no_progress);
-    let write_res = if req.side_band {
+    let out = Out::with_started(tx.clone(), req.side_band, !req.no_progress, last_sent);
+    let write_res = if let Some(tick) = tick.as_mut() {
         let mut write_fut = std::pin::pin!(upload::write_pack(started, &out, opts));
-        let mut tick = tokio::time::interval(UPLOAD_KEEPALIVE);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
         loop {
             tokio::select! {
                 res = &mut write_fut => break res,

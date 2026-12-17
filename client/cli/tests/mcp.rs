@@ -27,7 +27,7 @@ async fn server(repo: &str) -> String {
 
 /// Sends `messages` to one `scn mcp` and returns its replies, in order.
 fn session(args: &[&str], author: &str, messages: &[Value]) -> Vec<Value> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let mut cmd = Command::new(common::scn_bin());
     cmd.arg("mcp")
         .args(args)
         .env_remove("SCION_ENDPOINT")
