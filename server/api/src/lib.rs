@@ -350,7 +350,13 @@ pub async fn serve(
         )
     });
     // 从外到内：git → 追踪 → 指标 → 全局过载丢弃 → 认证 → 按租户限流 → deadline → 各服务（§5.3）
-    let builder = tonic::transport::Server::builder();
+    // Enable HTTP/2 keepalive PINGs and adaptive BDP flow-control windows so long-running git
+    // upload-pack/receive-pack and gRPC streams through Envoy/proxies stay alive and avoid
+    // 64 KiB fixed-window stalls.
+    let builder = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+        .http2_adaptive_window(Some(true));
     // At the lifetime, tonic starts a graceful shutdown of the connection: hyper sends GOAWAY,
     // calls in flight finish, and the client opens new calls on a new connection. Do not set
     // a connection age grace: with a grace, tonic only closes the connection and sends no
@@ -366,8 +372,13 @@ pub async fn serve(
         .config
         .max_stream_lifetime
         .map(|l| age::hard_age(l, app.config.max_request_timeout));
+    // `serve_with_incoming_shutdown` ignores tonic's `tcp_nodelay`, so set it on each accepted
+    // socket directly to avoid Nagle/Delayed-ACK stalls on small HTTP/2 frames and pkt-lines.
     let incoming = tokio_stream::StreamExt::map(TcpListenerStream::new(listener), move |io| {
-        io.map(|io| age::Aged::new(io, hard_age))
+        io.map(|io| {
+            let _ = io.set_nodelay(true);
+            age::Aged::new(io, hard_age)
+        })
     });
     let result = builder
         .accept_http1(app.config.git)
