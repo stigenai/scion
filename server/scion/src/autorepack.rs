@@ -26,6 +26,10 @@ const LEASE_TTL: Duration = Duration::from_secs(600);
 const STALL_TIMEOUT: Duration = LEASE_TTL;
 /// Hard ceiling on a single automatic repack so a livelocked run cannot renew the lease forever.
 const MAX_REPACK_DURATION: Duration = Duration::from_secs(6 * 3600);
+/// Maximum consecutive automatic repack failures before stopping the background loop.
+const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+/// Ceiling on exponential backoff between failed automatic repack attempts.
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(4 * 3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
@@ -74,21 +78,58 @@ fn hours(d: Duration) -> String {
     format!("{:.1}h", d.as_secs_f64() / 3600.0)
 }
 
-/// Runs the schedule until the process exits.
+/// Runs the schedule until the process exits or consecutive failures hit [`MAX_CONSECUTIVE_FAILURES`].
 pub fn spawn(meta: Arc<dyn MetaStore>, objects: Arc<ObjectBlobStore>, schedule: Schedule) {
     let holder = format!("repack-{}-{}", std::process::id(), rand_suffix());
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(schedule.check);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick fires at once; let the server settle first
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            if let Err(e) = check(&meta, &objects, &schedule, &holder).await {
-                tracing::warn!(error = %e, "automatic repack failed; trying again at the next check");
+        run_loop(schedule.check, MAX_CONSECUTIVE_FAILURES, MAX_FAILURE_BACKOFF, || {
+            check(&meta, &objects, &schedule, &holder)
+        })
+        .await;
+    });
+}
+
+fn failure_backoff(base: Duration, consecutive_failures: u32, max_backoff: Duration) -> Duration {
+    let mult = 1u32.checked_shl(consecutive_failures).unwrap_or(u32::MAX);
+    base.saturating_mul(mult).min(max_backoff.max(base))
+}
+
+async fn run_loop<F, Fut>(check_interval: Duration, max_consecutive_failures: u32, max_backoff: Duration, mut step: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<bool>>,
+{
+    let mut consecutive_failures = 0u32;
+    let mut delay = check_interval;
+    loop {
+        // Wait before the first check as well so the server can settle first.
+        tokio::time::sleep(delay).await;
+        match step().await {
+            Ok(_) => {
+                consecutive_failures = 0;
+                delay = check_interval;
+            }
+            Err(e) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= max_consecutive_failures {
+                    tracing::error!(
+                        error = %e,
+                        failures = consecutive_failures,
+                        "automatic repack stopped after consecutive failures; run `scion admin repack` or restart after resolving the underlying error"
+                    );
+                    break;
+                }
+                delay = failure_backoff(check_interval, consecutive_failures, max_backoff);
+                tracing::warn!(
+                    error = %e,
+                    failures = consecutive_failures,
+                    max_failures = max_consecutive_failures,
+                    retry_in_s = delay.as_secs(),
+                    "automatic repack failed; backing off before retry"
+                );
             }
         }
-    });
+    }
 }
 
 fn rand_suffix() -> u64 {
@@ -575,5 +616,105 @@ mod tests {
             .await
             .expect("other acquire");
         assert_eq!(next.holder, "other", "lease must be released after panic");
+    }
+
+    #[tokio::test]
+    async fn repeated_autorepack_failures_are_bounded_and_do_not_loop_forever() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let meta: Arc<dyn MetaStore> = Arc::new(MemStore::new());
+        let cfg = scion_store_blob::S3Config {
+            endpoint: Some(format!("http://{addr}")),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            access_key_id: "k".into(),
+            secret_access_key: "s".into(),
+            provider: scion_store_blob::S3Provider::Generic,
+            virtual_hosted_style: Some(false),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        let objects = Arc::new(ObjectBlobStore::s3(&cfg).expect("s3").with_packs(meta.clone()));
+        let s = Schedule {
+            check: Duration::from_millis(5),
+            after_bytes: 1,
+            every: Duration::ZERO,
+            full_every: Duration::ZERO,
+        };
+        spawn(meta, objects, s);
+        // 5ms * (1 + 2 + 4 + 8 + 16) = 155ms covers 5 backed-off failures; wait 350ms to confirm
+        // autorepack stops retrying instead of looping every 5ms.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        server.abort();
+        let n = attempts.load(Ordering::SeqCst);
+        assert!(
+            (1..=5).contains(&n),
+            "autorepack must stop after bounded retries instead of looping forever (got {n} attempts)"
+        );
+    }
+
+    #[test]
+    fn failure_backoff_doubles_and_caps() {
+        let base = Duration::from_secs(15 * 60);
+        let max = Duration::from_secs(4 * 3600);
+        assert_eq!(failure_backoff(base, 1, max), Duration::from_secs(30 * 60));
+        assert_eq!(failure_backoff(base, 2, max), Duration::from_secs(60 * 60));
+        assert_eq!(failure_backoff(base, 3, max), Duration::from_secs(120 * 60));
+        assert_eq!(failure_backoff(base, 4, max), max);
+        assert_eq!(failure_backoff(base, 32, max), max);
+        // If base exceeds max, never shrink below base.
+        assert_eq!(
+            failure_backoff(Duration::from_secs(6 * 3600), 1, max),
+            Duration::from_secs(6 * 3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_failures_reset_retry_budget_after_success() {
+        let mut calls = 0usize;
+        // Fails twice, succeeds once (resetting consecutive failures), then fails 3 times and stops.
+        let outcomes = [false, false, true, false, false, false];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_loop(Duration::from_millis(2), 3, Duration::from_millis(20), || {
+                let idx = calls;
+                calls += 1;
+                let ok = outcomes.get(idx).copied().unwrap_or(false);
+                async move {
+                    if ok {
+                        Ok(true)
+                    } else {
+                        anyhow::bail!("transient failure #{idx}")
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("run_loop must exit after hitting max_consecutive_failures");
+        assert_eq!(
+            calls, 6,
+            "2 failures + 1 success (reset) + 3 consecutive failures = 6 total attempts"
+        );
     }
 }
