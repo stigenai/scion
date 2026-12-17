@@ -21,7 +21,7 @@ use crate::{Error, Result};
 pub const REVERSE_INDEXED_KIND: &str = "git-reverse-indexed";
 
 /// The extension holding a commit's git object exactly as git wrote it.
-pub const GIT_COMMIT_EXTENSION: &str = "git.commit";
+pub use scion_query::GIT_COMMIT_EXTENSION;
 
 /// The extension holding a historical commit's opaque gitlink (submodule, mode `160000`) entries,
 /// encoded as repeated `<20-byte-sha><utf8-path>\0` in sorted path order.

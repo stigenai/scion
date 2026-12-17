@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use scion_merge::{Limits, Outcome, rebase_delta};
 use scion_object::{Changeset, ObjectId};
-use scion_query::{GIT_SHA1_EXTENSION, is_ancestor, load_changeset};
+use scion_query::{GIT_COMMIT_EXTENSION, GIT_SHA1_EXTENSION, is_ancestor, load_changeset};
 use scion_store::ChangesetRecord;
 
 use crate::create::Built;
@@ -324,9 +324,10 @@ impl<'a> Batch<'a> {
                     });
                 }
             };
-            // 内容已不同于导入时的 git 提交，不再携带 git sha
+            // 内容已不同于导入时的 git 提交，不再携带 git sha 或原始 git commit 对象
             let mut extensions = cs.extensions.clone();
             extensions.remove(GIT_SHA1_EXTENSION);
+            extensions.remove(GIT_COMMIT_EXTENSION);
             // Which commit this was before the rebase, for history and watchers
             extensions.insert(
                 scion_object::REBASED_FROM_EXTENSION.to_string(),

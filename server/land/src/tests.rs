@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use scion_merge::ConflictKind;
 use scion_object::{Changeset, EntryMode, FileChange, ObjectId, ObjectKind, REBASED_FROM_EXTENSION, Signature};
-use scion_query::{GIT_SHA1_EXTENSION, load_changeset};
+use scion_query::{GIT_COMMIT_EXTENSION, GIT_SHA1_EXTENSION, load_changeset};
 use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore};
 use scion_tree::{BlobTreeSource, lookup};
 
@@ -294,6 +294,35 @@ async fn prepare_rebases_disjoint_stack() {
     assert_eq!(r1.extensions.get("other").map(Vec::as_slice), Some(&b"kept"[..]));
     // 相同输入得到相同结果（rebase 是确定的）
     assert_eq!(fx.prepare(s2, Some(head)).await.expect("again").tip, p.tip);
+}
+
+#[tokio::test]
+async fn prepare_rebase_strips_git_commit_extension() {
+    let fx = Fx::new().await;
+    let base = fx.commit(&[], &[("a", Some("1")), ("b", Some("1"))]).await;
+    let head = fx.commit(&[base], &[("b", Some("2"))]).await;
+    let mut ext = BTreeMap::new();
+    ext.insert(GIT_SHA1_EXTENSION.to_string(), vec![7; 20]);
+    ext.insert(
+        GIT_COMMIT_EXTENSION.to_string(),
+        b"tree 0000000000000000000000000000000000000000\n\
+          author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\
+          gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nc2\n"
+            .to_vec(),
+    );
+    ext.insert("other".to_string(), b"kept".to_vec());
+    let cs1 = fx.changeset_ext(&[base], &[("a", Some("2"))], ext).await;
+    let s1 = fx.w.create(REPO, &cs1).await.expect("s1").id;
+
+    let p = fx.prepare(s1, Some(head)).await.expect("rebase");
+    assert_eq!(p.landed.len(), 1);
+    assert_ne!(p.landed[0].original, p.landed[0].landed);
+    let r1 = load_changeset(fx.store.as_ref(), p.landed[0].landed)
+        .await
+        .expect("load");
+    assert!(!r1.extensions.contains_key(GIT_SHA1_EXTENSION));
+    assert!(!r1.extensions.contains_key(GIT_COMMIT_EXTENSION));
+    assert_eq!(r1.extensions.get("other").map(Vec::as_slice), Some(&b"kept"[..]));
 }
 
 #[tokio::test]
