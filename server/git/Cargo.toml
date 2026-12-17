@@ -30,6 +30,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 scion-land.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -1744,3 +1744,305 @@ async fn rejected_git_push_with_head_submodule_writes_no_blobs() {
         "rejected receive-pack must not write unreferenced blobs to blob storage"
     );
 }
+
+/// An HTTP/2 reverse proxy that mirrors Envoy's `stream_idle_timeout` behavior: once upstream
+/// sends `200 OK` response headers, if no DATA frame arrives within `idle_timeout`, the proxy
+/// resets the downstream HTTP/2 stream with `INTERNAL_ERROR`.
+async fn start_h2_idle_proxy(upstream_addr: String, idle_timeout: std::time::Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((downstream, _)) = listener.accept().await {
+            let upstream_addr = upstream_addr.clone();
+            tokio::spawn(async move {
+                let Ok(mut server) = h2::server::handshake(downstream).await else {
+                    return;
+                };
+                let Ok(upstream_tcp) = tokio::net::TcpStream::connect(&upstream_addr).await else {
+                    return;
+                };
+                let Ok((client, conn)) = h2::client::handshake(upstream_tcp).await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                while let Some(Ok((req, mut respond))) = server.accept().await {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let (parts, mut req_body) = req.into_parts();
+                        let mut body_bytes = Vec::new();
+                        while let Some(Ok(chunk)) = req_body.data().await {
+                            let _ = req_body.flow_control().release_capacity(chunk.len());
+                            body_bytes.extend_from_slice(&chunk);
+                        }
+                        let Ok(mut ready) = client.ready().await else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        let fwd = http::Request::from_parts(parts, ());
+                        let end_of_stream = body_bytes.is_empty();
+                        let Ok((resp_fut, mut send_req)) = ready.send_request(fwd, end_of_stream) else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        if !end_of_stream {
+                            let _ = send_req.send_data(bytes::Bytes::from(body_bytes), true);
+                        }
+                        let Ok(Ok(up_resp)) = tokio::time::timeout(idle_timeout, resp_fut).await else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        let (up_parts, mut up_body) = up_resp.into_parts();
+                        let down_resp = http::Response::from_parts(up_parts, ());
+                        let Ok(mut down_send) = respond.send_response(down_resp, false) else {
+                            return;
+                        };
+                        loop {
+                            match tokio::time::timeout(idle_timeout, up_body.data()).await {
+                                Ok(Some(Ok(chunk))) => {
+                                    let _ = up_body.flow_control().release_capacity(chunk.len());
+                                    if down_send.send_data(chunk, false).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {
+                                    let _ = down_send.send_data(bytes::Bytes::new(), true);
+                                    return;
+                                }
+                                Ok(Some(Err(_))) | Err(_) => {
+                                    down_send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn pkt_line(line: &str) -> Vec<u8> {
+    format!("{:04x}{line}\n", line.len() + 5).into_bytes()
+}
+
+/// Regression test for ent-78i.23: `git clone --depth 1` over HTTP/2 through an Envoy-like proxy
+/// with a stream idle timeout must not reset stream 5 with `INTERNAL_ERROR` during slow planning
+/// or large-blob pack generation, and real `git` must accept the emitted side-band-2 keepalives.
+#[tokio::test(flavor = "multi_thread")]
+async fn shallow_clone_survives_http2_proxy_idle_timeout_and_large_blob() {
+    use std::time::Duration;
+
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+
+    struct SlowBlobs {
+        inner: Arc<MemStore>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl scion_store::BlobStore for SlowBlobs {
+        async fn put(&self, id: scion_object::ObjectId, data: bytes::Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &scion_object::ObjectId) -> scion_store::Result<Option<bytes::Bytes>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get(id).await
+        }
+        async fn get_many(&self, ids: &[scion_object::ObjectId]) -> scion_store::Result<Vec<Option<bytes::Bytes>>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get_many(ids).await
+        }
+        async fn exists(&self, id: &scion_object::ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    let store = Arc::new(MemStore::new());
+    store.create_repo("infra").await.expect("repo");
+
+    // Seed two commits with a 3-level tree and a blob larger than INLINE_PREPARE_BYTES (4 KiB).
+    let (seed_url, _seed_stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&seed_url)
+        .repo("infra")
+        .build()
+        .await
+        .expect("connect");
+    let c1 = c
+        .changeset(None)
+        .put("base.txt", "base\n")
+        .message("first\n")
+        .create()
+        .await
+        .expect("c1");
+    c.land("main", &c1.id).await.expect("land c1");
+    let big_payload = "schema-metadata-line-0123456789abcdef\n".repeat(4096);
+    let c2 = c
+        .changeset(Some(c1.id))
+        .put("shapefile/generated/aws/schema_metadata.json", big_payload.clone())
+        .message("second\n")
+        .create()
+        .await
+        .expect("c2");
+    c.land("main", &c2.id).await.expect("land c2");
+    let tip_sha = c.git_shas(&[c2.id]).await.expect("shas").remove(0);
+
+    // Serve the same repo with a slow blob store so `plan_with_options` (3 tree levels x 2.1 s
+    // = ~6.3 s) exceeds the proxy's 5.8 s stream idle timeout (while exceeding the 5 s keepalive).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+    let slow_addr = listener.local_addr().expect("addr").to_string();
+    let slow_url = format!("http://{slow_addr}");
+    let app = App {
+        config: Arc::new(ServerConfig {
+            warm_record_cache: false,
+            ..ServerConfig::default()
+        }),
+        meta: store.clone(),
+        blobs: Arc::new(SlowBlobs {
+            inner: store.clone(),
+            delay: Duration::from_millis(2100),
+        }),
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve(listener, app, async {
+        let _ = stop_rx.await;
+    }));
+    let _stop = stop_tx;
+
+    let proxy_addr = start_h2_idle_proxy(slow_addr, Duration::from_millis(5800)).await;
+
+    // 1. Replay the exact 3-stream HTTP/2 `git clone --depth 1` exchange over one h2 connection:
+    //    stream 1 = GET /info/refs, stream 3 = POST ls-refs, stream 5 = POST fetch (deepen 1).
+    let tcp = tokio::net::TcpStream::connect(&proxy_addr)
+        .await
+        .expect("connect proxy");
+    let (client, conn) = h2::client::handshake(tcp).await.expect("h2");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Stream 1: info/refs
+    let mut ready = client.clone().ready().await.expect("ready 1");
+    let (r1, _) = ready
+        .send_request(
+            http::Request::get(format!("http://{proxy_addr}/infra/info/refs?service=git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .body(())
+                .expect("r1"),
+            true,
+        )
+        .expect("send 1");
+    let r1 = r1.await.expect("resp 1");
+    assert_eq!(r1.status(), http::StatusCode::OK);
+    let mut b1 = r1.into_body();
+    while let Some(c) = b1.data().await {
+        let c = c.expect("chunk 1");
+        let _ = b1.flow_control().release_capacity(c.len());
+    }
+
+    // Stream 3: ls-refs
+    let mut ls_body = Vec::new();
+    ls_body.extend_from_slice(&pkt_line("command=ls-refs"));
+    ls_body.extend_from_slice(b"0001");
+    ls_body.extend_from_slice(&pkt_line("symrefs"));
+    ls_body.extend_from_slice(b"0000");
+    let mut ready = client.clone().ready().await.expect("ready 3");
+    let (r3, mut s3) = ready
+        .send_request(
+            http::Request::post(format!("http://{proxy_addr}/infra/git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(())
+                .expect("r3"),
+            false,
+        )
+        .expect("send 3");
+    s3.send_data(bytes::Bytes::from(ls_body), true).expect("data 3");
+    let r3 = r3.await.expect("resp 3");
+    assert_eq!(r3.status(), http::StatusCode::OK);
+    let mut b3 = r3.into_body();
+    while let Some(c) = b3.data().await {
+        let c = c.expect("chunk 3");
+        let _ = b3.flow_control().release_capacity(c.len());
+    }
+
+    // Stream 5: fetch --depth 1
+    let mut fetch_body = Vec::new();
+    fetch_body.extend_from_slice(&pkt_line("command=fetch"));
+    fetch_body.extend_from_slice(&pkt_line("agent=git/2.54.0"));
+    fetch_body.extend_from_slice(b"0001");
+    fetch_body.extend_from_slice(&pkt_line("thin-pack"));
+    fetch_body.extend_from_slice(&pkt_line("ofs-delta"));
+    fetch_body.extend_from_slice(&pkt_line(&format!("want {tip_sha}")));
+    fetch_body.extend_from_slice(&pkt_line("deepen 1"));
+    fetch_body.extend_from_slice(&pkt_line("done"));
+    fetch_body.extend_from_slice(b"0000");
+    let mut ready = client.clone().ready().await.expect("ready 5");
+    let (r5, mut s5) = ready
+        .send_request(
+            http::Request::post(format!("http://{proxy_addr}/infra/git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(())
+                .expect("r5"),
+            false,
+        )
+        .expect("send 5");
+    s5.send_data(bytes::Bytes::from(fetch_body), true).expect("data 5");
+    let r5 = r5.await.expect("resp 5");
+    assert_eq!(r5.status(), http::StatusCode::OK);
+    let mut b5 = r5.into_body();
+    let mut received = Vec::new();
+    let mut keepalives = 0usize;
+    while let Some(chunk) = b5.data().await {
+        let chunk = chunk.expect("HTTP/2 stream 5 must not reset with INTERNAL_ERROR");
+        if chunk.as_ref() == b"0005\x02" {
+            keepalives += 1;
+        }
+        let _ = b5.flow_control().release_capacity(chunk.len());
+        received.extend_from_slice(&chunk);
+    }
+    assert!(
+        keepalives >= 1,
+        "expected at least one side-band-2 keepalive on stream 5"
+    );
+    assert!(
+        received.windows(b"packfile\n".len()).any(|w| w == b"packfile\n"),
+        "expected packfile header in stream 5 response"
+    );
+
+    // 2. Verify real `git clone --depth 1` (both normal and `-q` / `no-progress`, v2 and v0)
+    //    cleanly accepts the side-band-2 keepalive frames emitted during slow planning.
+    let tmp = tempfile::tempdir().expect("tmp");
+    for (dir, extra) in [
+        ("v2-default", vec!["-c", "protocol.version=2", "clone", "--depth", "1"]),
+        (
+            "v2-quiet",
+            vec!["-c", "protocol.version=2", "clone", "-q", "--depth", "1"],
+        ),
+        ("v0-default", vec!["-c", "protocol.version=0", "clone", "--depth", "1"]),
+    ] {
+        let mut args = extra;
+        let repo_url = format!("{slow_url}/infra");
+        args.push(&repo_url);
+        args.push(dir);
+        ok(tmp.path(), &args).await;
+        let w = tmp.path().join(dir);
+        assert_eq!(ok(&w, &["rev-list", "--count", "HEAD"]).await.trim(), "1");
+        assert_eq!(
+            std::fs::read_to_string(w.join(".git/shallow")).expect("shallow").trim(),
+            tip_sha
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.join("shapefile/generated/aws/schema_metadata.json")).expect("read big"),
+            big_payload
+        );
+        ok(&w, &["fsck", "--no-dangling"]).await;
+    }
+}

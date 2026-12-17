@@ -1620,6 +1620,7 @@ pub async fn shallow(
         depth = depth.saturating_add(1);
     }
     let mut objects = Objects::new(meta, blobs, repo);
+    objects.prefetch(&boundary, &[]).await?;
     let mut out = Shallow::default();
     for id in boundary {
         out.cut.insert(id);
@@ -1659,6 +1660,8 @@ pub struct Out {
     side_band: bool,
     progress: bool,
     buf: Mutex<BytesMut>,
+    started: tokio::time::Instant,
+    last_sent_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Out {
@@ -1672,12 +1675,44 @@ impl Out {
             } else {
                 BytesMut::new()
             }),
+            started: tokio::time::Instant::now(),
+            last_sent_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn mark_sent(&self) {
+        self.last_sent_ms
+            .store(self.elapsed_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long since the last frame was queued onto the response stream.
+    pub fn idle_for(&self) -> std::time::Duration {
+        let last = self.last_sent_ms.load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_millis(self.elapsed_ms().saturating_sub(last))
+    }
+
+    /// Emits an empty side-band-2 keepalive packet (`0005\x02`) if side-bands are active and the
+    /// channel is not already backpressured with queued pack data.
+    pub fn try_keepalive(&self) {
+        if !self.side_band {
+            return;
+        }
+        if self.tx.try_send(pkt::band(2, b"")).is_ok() {
+            self.mark_sent();
         }
     }
 
     /// Sends bytes as they are (`false` when the client went away).
     pub async fn raw(&self, b: Bytes) -> bool {
-        self.tx.send(b).await.is_ok()
+        let ok = self.tx.send(b).await.is_ok();
+        if ok {
+            self.mark_sent();
+        }
+        ok
     }
 
     pub async fn data(&self, b: Bytes) -> bool {
@@ -2479,8 +2514,12 @@ async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) ->
             };
 
             type PreparedFile = (ObjectId, bool, Prepared, Option<(ObjectId, Option<[u8; 20]>)>);
-            let prepared_list: Vec<PreparedFile> = if heavy_count <= 1 || jobs.len() <= 2 {
+            let prepared_list: Vec<PreparedFile> = if heavy_count == 0 {
                 jobs.into_iter().map(build_one).collect()
+            } else if jobs.len() == 1 || heavy_count == 1 {
+                tokio::task::spawn_blocking(move || jobs.into_iter().map(build_one).collect::<Vec<_>>())
+                    .await
+                    .map_err(|e| Error::Internal(format!("file pack worker failed: {e}")))?
             } else {
                 // Split into at most `workers` chunks so we bound blocking-pool thread count.
                 let chunk_len = jobs.len().div_ceil(workers);
