@@ -385,8 +385,9 @@ impl Gateway {
             Some((commit, raw)) => (commit, Some(raw)),
             None => (c.new, None),
         };
+        let allow_tip_gitlinks = name.starts_with(upload::TAG_PREFIX);
         let new = conv
-            .convert(identity.principal, backend, tip)
+            .convert_for_ref(identity.principal, backend, tip, allow_tip_gitlinks)
             .await
             .map_err(|e| e.to_string())?;
         let update = match current {

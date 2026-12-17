@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
 use scion_object::{Changeset, EntryMode, ObjectId, Tree, TreeEntry};
-use scion_query::{GITSHA_KIND, GITSHA_VERSION};
+use scion_query::{GIT_OBJECT_VERSION, GITSHA_KIND, GITSHA_VERSION};
 use scion_store::{BlobStore, ChangesetRecord, MetaStore, RefState};
 use tokio::sync::mpsc;
 
-use crate::objects::{Objects, check_blob};
+use crate::objects::{GIT_GITLINKS_KIND, GitlinkNode, Objects, check_blob, decode_gitlinks};
 use crate::pack::{Kind, PackWriter, Prepared};
 use crate::pkt::{self, MAX_BAND_DATA, Pkt, Reader};
 use crate::{Error, Result};
@@ -660,6 +660,8 @@ impl TreeSpool {
 pub struct Plan {
     pub commits: Vec<ChangesetRecord>,
     pub trees: Vec<(ObjectId, Option<ObjectId>)>,
+    /// Gitlink-overlaid git tree objects (`(sha1, raw_tree_body)`) for commits carrying `git.gitlinks`.
+    pub extra_trees: Vec<([u8; 20], Bytes)>,
     pub files: Vec<(ObjectId, Option<ObjectId>)>,
     /// Annotated tags' objects, written after the commits.
     pub tags: Vec<Bytes>,
@@ -668,11 +670,17 @@ pub struct Plan {
     /// When planning spooled trees in one pass, the compressed tree section and its object count.
     tree_spool: Option<TreeSpool>,
     spooled_trees: usize,
+    /// Pre-computed overlaid git root tree SHAs for commits carrying `git.gitlinks`.
+    overlaid_roots: HashMap<ObjectId, [u8; 20]>,
 }
 
 impl Plan {
     pub fn len(&self) -> usize {
-        self.commits.len() + self.trees.len().max(self.spooled_trees) + self.files.len() + self.tags.len()
+        self.commits.len()
+            + self.trees.len().max(self.spooled_trees)
+            + self.extra_trees.len()
+            + self.files.len()
+            + self.tags.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1048,15 +1056,19 @@ struct WalkState {
     file_delta_base: HashMap<ObjectId, ObjectId>,
 }
 
+type TreeBase = (ObjectId, bool, Option<Arc<GitlinkNode>>);
+type TreeWalkJob = (ObjectId, Vec<TreeBase>, Option<Arc<GitlinkNode>>);
+type BaseEntryMap<'a> = (HashMap<&'a str, &'a TreeEntry>, bool, Option<&'a Arc<GitlinkNode>>);
+
 impl WalkState {
-    fn normalized_bases(bases: &[(ObjectId, bool)]) -> Vec<ObjectId> {
-        let mut ids: Vec<ObjectId> = bases.iter().map(|(id, _)| *id).collect();
+    fn normalized_bases(bases: &[TreeBase]) -> Vec<ObjectId> {
+        let mut ids: Vec<ObjectId> = bases.iter().map(|(id, _, _)| *id).collect();
         ids.sort_unstable();
         ids.dedup();
         ids
     }
 
-    fn already_walked(&self, tree: ObjectId, bases: &[(ObjectId, bool)]) -> bool {
+    fn already_walked(&self, tree: ObjectId, bases: &[TreeBase]) -> bool {
         if self.fully_walked.contains(&tree) {
             return true;
         }
@@ -1074,7 +1086,7 @@ impl WalkState {
         }
     }
 
-    fn mark_walked(&mut self, tree: ObjectId, bases: &[(ObjectId, bool)]) -> bool {
+    fn mark_walked(&mut self, tree: ObjectId, bases: &[TreeBase]) -> bool {
         if self.fully_walked.contains(&tree) {
             return false;
         }
@@ -1097,79 +1109,101 @@ impl WalkState {
 /// sharing decoded trees across commits in the window and skipping subtrees already walked.
 async fn prefetch_window_trees(
     blobs: &dyn BlobStore,
-    window: &[(ObjectId, Vec<(ObjectId, bool)>)],
+    window: &[TreeWalkJob],
     walk: &WalkState,
 ) -> Result<HashMap<ObjectId, Arc<Tree>>> {
     let mut loaded: HashMap<ObjectId, Arc<Tree>> = HashMap::new();
     let mut seen_full: HashSet<ObjectId> = HashSet::new();
     let mut seen_one: HashSet<(ObjectId, ObjectId)> = HashSet::new();
     let mut seen_many: HashSet<(ObjectId, Vec<ObjectId>)> = HashSet::new();
-    let mut level: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = window.to_vec();
+    let mut level: Vec<TreeWalkJob> = window.to_vec();
     while !level.is_empty() {
-        let mut active: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::new();
+        let mut active: Vec<TreeWalkJob> = Vec::new();
         let mut to_load: Vec<ObjectId> = Vec::new();
         let mut queued: HashSet<ObjectId> = HashSet::new();
-        for (tree, bases) in level {
-            if bases.iter().any(|(b, _)| *b == tree) || walk.already_walked(tree, &bases) {
+        for (tree, bases, overlay) in level {
+            if bases
+                .iter()
+                .any(|(b, _, b_ov)| *b == tree && GitlinkNode::covers_tree(overlay.as_deref(), b_ov.as_deref()))
+            {
                 continue;
             }
-            let fresh = if bases.is_empty() {
-                seen_full.insert(tree)
-            } else if bases.len() == 1 {
-                !seen_full.contains(&tree) && seen_one.insert((tree, bases[0].0))
-            } else {
-                let ids = WalkState::normalized_bases(&bases);
-                if seen_full.contains(&tree) {
-                    false
-                } else if ids.len() == 1 {
-                    seen_one.insert((tree, ids[0]))
-                } else {
-                    seen_many.insert((tree, ids))
-                }
-            };
-            if !fresh {
+            let has_overlay = overlay.is_some() || bases.iter().any(|(_, _, b_ov)| b_ov.is_some());
+            if !has_overlay && walk.already_walked(tree, &bases) {
                 continue;
+            }
+            if !has_overlay {
+                let fresh = if bases.is_empty() {
+                    seen_full.insert(tree)
+                } else if bases.len() == 1 {
+                    !seen_full.contains(&tree) && seen_one.insert((tree, bases[0].0))
+                } else {
+                    let ids = WalkState::normalized_bases(&bases);
+                    if seen_full.contains(&tree) {
+                        false
+                    } else if ids.len() == 1 {
+                        seen_one.insert((tree, ids[0]))
+                    } else {
+                        seen_many.insert((tree, ids))
+                    }
+                };
+                if !fresh {
+                    continue;
+                }
             }
             if !loaded.contains_key(&tree) && queued.insert(tree) {
                 to_load.push(tree);
             }
-            for &(b, _) in &bases {
-                if !loaded.contains_key(&b) && queued.insert(b) {
-                    to_load.push(b);
+            for (b, _, _) in &bases {
+                if !loaded.contains_key(b) && queued.insert(*b) {
+                    to_load.push(*b);
                 }
             }
-            active.push((tree, bases));
+            active.push((tree, bases, overlay));
         }
         if !to_load.is_empty() {
             for (id, t) in load_trees_batch(blobs, &to_load).await? {
                 loaded.insert(id, t);
             }
         }
-        let mut next: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::new();
-        for (tree, bases) in active {
+        let mut next: Vec<TreeWalkJob> = Vec::new();
+        for (tree, bases, overlay) in active {
             let t = &loaded[&tree];
-            let mut base_entries: Vec<(HashMap<&str, &TreeEntry>, bool)> = Vec::with_capacity(bases.len());
-            for &(b, is_have) in &bases {
-                let bt = &loaded[&b];
-                base_entries.push((bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(), is_have));
+            let mut base_entries: Vec<BaseEntryMap<'_>> = Vec::with_capacity(bases.len());
+            for (b, is_have, b_ov) in &bases {
+                let bt = &loaded[b];
+                base_entries.push((
+                    bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(),
+                    *is_have,
+                    b_ov.as_ref(),
+                ));
             }
             for e in t.entries() {
                 if e.mode != EntryMode::Tree {
                     continue;
                 }
-                let same: Vec<(&TreeEntry, bool)> = base_entries
+                let child_ov = overlay.as_ref().and_then(|n| n.dirs.get(&e.name)).cloned();
+                let same: Vec<(&TreeEntry, bool, Option<Arc<GitlinkNode>>)> = base_entries
                     .iter()
-                    .filter_map(|(m, is_have)| m.get(e.name.as_str()).copied().map(|te| (te, *is_have)))
+                    .filter_map(|(m, is_have, b_ov)| {
+                        m.get(e.name.as_str())
+                            .copied()
+                            .map(|te| (te, *is_have, b_ov.and_then(|n| n.dirs.get(&e.name)).cloned()))
+                    })
                     .collect();
-                if same.iter().any(|(b, _)| b.id == e.id && b.mode == EntryMode::Tree) {
+                if same.iter().any(|(b, _, b_child_ov)| {
+                    b.id == e.id
+                        && b.mode == EntryMode::Tree
+                        && GitlinkNode::covers_tree(child_ov.as_deref(), b_child_ov.as_deref())
+                }) {
                     continue;
                 }
-                let sub: Vec<(ObjectId, bool)> = same
-                    .iter()
-                    .filter(|(b, _)| b.mode == EntryMode::Tree)
-                    .map(|(b, is_have)| (b.id, *is_have))
+                let sub: Vec<TreeBase> = same
+                    .into_iter()
+                    .filter(|(b, _, _)| b.mode == EntryMode::Tree)
+                    .map(|(b, is_have, b_child_ov)| (b.id, is_have, b_child_ov))
                     .collect();
-                next.push((e.id, sub));
+                next.push((e.id, sub, child_ov));
             }
         }
         level = next;
@@ -1186,23 +1220,25 @@ async fn walk_tree_newest_first(
     blobs: &dyn BlobStore,
     window_trees: &mut HashMap<ObjectId, Arc<Tree>>,
     root: ObjectId,
-    root_bases: Vec<(ObjectId, bool)>,
+    root_bases: Vec<TreeBase>,
+    root_overlay: Option<Arc<GitlinkNode>>,
     filter: Filter,
     walk: &mut WalkState,
     plan: &mut Plan,
     pending_trees: Option<&mut Vec<PendingTree>>,
 ) -> Result<()> {
     let mut pending_trees = pending_trees;
-    let mut stack = vec![(root, root_bases)];
-    while let Some((tree, bases)) = stack.pop() {
-        if bases.iter().any(|(b, _)| *b == tree) || !walk.mark_walked(tree, &bases) {
+    let mut stack = vec![(root, root_bases, root_overlay)];
+    while let Some((tree, bases, overlay)) = stack.pop() {
+        if bases
+            .iter()
+            .any(|(b, _, b_ov)| *b == tree && GitlinkNode::covers_tree(overlay.as_deref(), b_ov.as_deref()))
+        {
             continue;
         }
-        // Record this newer tree as the in-pack delta base for any older in-pack parent tree.
-        for &(b, is_have) in &bases {
-            if !is_have && b != tree && !walk.emitted_trees.contains(&b) {
-                walk.tree_delta_base.entry(b).or_insert(tree);
-            }
+        let any_base_overlay = bases.iter().any(|(_, _, b_ov)| b_ov.is_some());
+        if overlay.is_none() && !any_base_overlay && !walk.mark_walked(tree, &bases) {
+            continue;
         }
         let t = match window_trees.get(&tree) {
             Some(t) => t.clone(),
@@ -1212,22 +1248,31 @@ async fn walk_tree_newest_first(
                 loaded
             }
         };
-        if walk.emitted_trees.insert(tree) {
-            let chosen_base = match walk.tree_delta_base.remove(&tree) {
-                Some(b) => Some((b, false)),
-                None => bases
-                    .iter()
-                    .find(|(b, is_have)| *is_have && !walk.emitted_trees.contains(b))
-                    .map(|(b, _)| (*b, true)),
-            };
-            if let Some(pending) = pending_trees.as_mut() {
-                pending.push((tree, chosen_base, t.clone()));
-            } else {
-                plan.trees.push((tree, chosen_base.map(|(b, _)| b)));
+        if overlay.is_none() {
+            // Record this newer tree as the in-pack delta base for any older in-pack parent tree
+            // that is also emitted as a normal (non-overlaid) Scion tree.
+            for (b, is_have, b_ov) in &bases {
+                if !is_have && b_ov.is_none() && *b != tree && !walk.emitted_trees.contains(b) {
+                    walk.tree_delta_base.entry(*b).or_insert(tree);
+                }
+            }
+            if walk.emitted_trees.insert(tree) {
+                let chosen_base = match walk.tree_delta_base.remove(&tree) {
+                    Some(b) => Some((b, false)),
+                    None => bases
+                        .iter()
+                        .find(|(b, is_have, b_ov)| *is_have && b_ov.is_none() && !walk.emitted_trees.contains(b))
+                        .map(|(b, _, _)| (*b, true)),
+                };
+                if let Some(pending) = pending_trees.as_mut() {
+                    pending.push((tree, chosen_base, t.clone()));
+                } else {
+                    plan.trees.push((tree, chosen_base.map(|(b, _)| b)));
+                }
             }
         }
-        let mut base_trees: Vec<(Arc<Tree>, bool)> = Vec::with_capacity(bases.len());
-        for &(b, is_have) in &bases {
+        let mut base_trees: Vec<(Arc<Tree>, bool, Option<Arc<GitlinkNode>>)> = Vec::with_capacity(bases.len());
+        for (b, is_have, b_ov) in bases {
             let bt = match window_trees.get(&b) {
                 Some(bt) => bt.clone(),
                 None => {
@@ -1236,50 +1281,96 @@ async fn walk_tree_newest_first(
                     loaded
                 }
             };
-            base_trees.push((bt, is_have));
+            base_trees.push((bt, is_have, b_ov));
         }
-        let base_maps: Vec<(HashMap<&str, &TreeEntry>, bool)> = base_trees
+        let base_maps: Vec<BaseEntryMap<'_>> = base_trees
             .iter()
-            .map(|(bt, is_have)| (bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(), *is_have))
+            .map(|(bt, is_have, b_ov)| {
+                (
+                    bt.entries().iter().map(|e| (e.name.as_str(), e)).collect(),
+                    *is_have,
+                    b_ov.as_ref(),
+                )
+            })
             .collect();
         for e in t.entries() {
-            let same: Vec<(&TreeEntry, bool)> = base_maps
-                .iter()
-                .filter_map(|(m, is_have)| m.get(e.name.as_str()).copied().map(|te| (te, *is_have)))
-                .collect();
-            if same
-                .iter()
-                .any(|(b, _)| b.id == e.id && (b.mode == EntryMode::Tree) == (e.mode == EntryMode::Tree))
-            {
-                continue;
-            }
             if e.mode == EntryMode::Tree {
-                let sub: Vec<(ObjectId, bool)> = same
+                let child_ov = overlay.as_ref().and_then(|n| n.dirs.get(&e.name)).cloned();
+                let same: Vec<(&TreeEntry, bool, Option<Arc<GitlinkNode>>)> = base_maps
                     .iter()
-                    .filter(|(b, _)| b.mode == EntryMode::Tree)
-                    .map(|(b, is_have)| (b.id, *is_have))
+                    .filter_map(|(m, is_have, b_ov)| {
+                        m.get(e.name.as_str())
+                            .copied()
+                            .map(|te| (te, *is_have, b_ov.and_then(|n| n.dirs.get(&e.name)).cloned()))
+                    })
                     .collect();
-                stack.push((e.id, sub));
-            } else if filter.keeps(e.size) {
-                for &(b, is_have) in &same {
-                    if !is_have && b.mode != EntryMode::Tree && b.id != e.id && !walk.emitted_files.contains(&b.id) {
-                        walk.file_delta_base.entry(b.id).or_insert(e.id);
-                    }
+                if same.iter().any(|(b, _, b_child_ov)| {
+                    b.id == e.id
+                        && b.mode == EntryMode::Tree
+                        && GitlinkNode::covers_tree(child_ov.as_deref(), b_child_ov.as_deref())
+                }) {
+                    continue;
                 }
-                if walk.emitted_files.insert(e.id) {
-                    check_blob(e.id)?;
-                    let base = walk.file_delta_base.remove(&e.id).or_else(|| {
-                        same.iter()
-                            .find(|(b, is_have)| *is_have && b.mode != EntryMode::Tree)
-                            .map(|(b, _)| b.id)
-                    });
-                    plan.files.push((e.id, base));
-                    plan.file_sizes.push(e.size);
+                let sub: Vec<TreeBase> = same
+                    .into_iter()
+                    .filter(|(b, _, _)| b.mode == EntryMode::Tree)
+                    .map(|(b, is_have, b_child_ov)| (b.id, is_have, b_child_ov))
+                    .collect();
+                stack.push((e.id, sub, child_ov));
+            } else {
+                let same: Vec<(&TreeEntry, bool)> = base_maps
+                    .iter()
+                    .filter_map(|(m, is_have, _)| m.get(e.name.as_str()).copied().map(|te| (te, *is_have)))
+                    .collect();
+                if same.iter().any(|(b, _)| b.id == e.id && b.mode != EntryMode::Tree) {
+                    continue;
+                }
+                if filter.keeps(e.size) {
+                    for &(b, is_have) in &same {
+                        if !is_have && b.mode != EntryMode::Tree && b.id != e.id && !walk.emitted_files.contains(&b.id)
+                        {
+                            walk.file_delta_base.entry(b.id).or_insert(e.id);
+                        }
+                    }
+                    if walk.emitted_files.insert(e.id) {
+                        check_blob(e.id)?;
+                        let base = walk.file_delta_base.remove(&e.id).or_else(|| {
+                            same.iter()
+                                .find(|(b, is_have)| *is_have && b.mode != EntryMode::Tree)
+                                .map(|(b, _)| b.id)
+                        });
+                        plan.files.push((e.id, base));
+                        plan.file_sizes.push(e.size);
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Batched lookup of derived `git-gitlinks` entries for commits in this fetch.
+async fn load_commit_gitlinks(
+    meta: &dyn MetaStore,
+    repo: &str,
+    ids: &[ObjectId],
+) -> Result<HashMap<ObjectId, Arc<GitlinkNode>>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(1000) {
+        let keys: Vec<Vec<u8>> = chunk.iter().map(|id| id.to_bytes().to_vec()).collect();
+        let values = meta
+            .get_derived_many(repo, GIT_GITLINKS_KIND, GIT_OBJECT_VERSION, &keys)
+            .await?;
+        for (&id, value) in chunk.iter().zip(values) {
+            if let Some(raw) = value {
+                let map = decode_gitlinks(&raw)?;
+                if !map.is_empty() {
+                    out.insert(id, Arc::new(GitlinkNode::from_map(&map)));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Chooses the objects to send (design §4), newest commit first, matching Scion's repacked delta
@@ -1330,20 +1421,35 @@ async fn plan_inner(
     blobs.prefetch(&ids).await?;
     let wanted_commits: HashSet<ObjectId> = commits.iter().map(|c| c.id).collect();
     let roots: HashMap<ObjectId, ObjectId> = commits.iter().map(|c| (c.id, c.root_tree)).collect();
-    let mut jobs: Vec<(ObjectId, Vec<(ObjectId, bool)>)> = Vec::with_capacity(commits.len());
+    let mut gitlink_lookup_ids: Vec<ObjectId> = commits
+        .iter()
+        .flat_map(|c| {
+            let ps: &[ObjectId] = if cut.contains(&c.id) { &[] } else { &c.parents };
+            std::iter::once(c.id).chain(ps.iter().copied())
+        })
+        .collect();
+    gitlink_lookup_ids.sort_unstable();
+    gitlink_lookup_ids.dedup();
+    let commit_gitlinks = load_commit_gitlinks(meta, repo, &gitlink_lookup_ids).await?;
+    let mut have_gitlink_roots: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let mut jobs: Vec<TreeWalkJob> = Vec::with_capacity(commits.len());
     for c in &commits {
         // A shallow commit's parents are not on the client: its whole tree goes.
         let parents: &[ObjectId] = if cut.contains(&c.id) { &[] } else { &c.parents };
-        let mut parent_trees = Vec::with_capacity(parents.len());
+        let mut parent_trees: Vec<TreeBase> = Vec::with_capacity(parents.len());
         for p in parents {
             let is_have = !wanted_commits.contains(p);
             let root = match roots.get(p) {
                 Some(r) => *r,
                 None => recs.get(*p).await?.root_tree,
             };
-            parent_trees.push((root, is_have));
+            let p_ov = commit_gitlinks.get(p).cloned();
+            if is_have && p_ov.is_some() {
+                have_gitlink_roots.insert(*p, root);
+            }
+            parent_trees.push((root, is_have, p_ov));
         }
-        jobs.push((c.root_tree, parent_trees));
+        jobs.push((c.root_tree, parent_trees, commit_gitlinks.get(&c.id).cloned()));
     }
     drop(recs);
     drop(roots);
@@ -1358,16 +1464,16 @@ async fn plan_inner(
 
     // Trees a partial clone asks for go whole, as roots without parents.
     if !wants.trees.is_empty() {
-        let roots_wanted: Vec<(ObjectId, Vec<(ObjectId, bool)>)> =
-            wants.trees.iter().map(|t| (*t, Vec::new())).collect();
+        let roots_wanted: Vec<TreeWalkJob> = wants.trees.iter().map(|t| (*t, Vec::new(), None)).collect();
         let mut window_trees = prefetch_window_trees(blobs, &roots_wanted, &walk).await?;
         let mut pending = spooler.as_ref().map(|_| Vec::new());
-        for (tree, bases) in roots_wanted {
+        for (tree, bases, overlay) in roots_wanted {
             walk_tree_newest_first(
                 blobs,
                 &mut window_trees,
                 tree,
                 bases,
+                overlay,
                 filter,
                 &mut walk,
                 &mut plan,
@@ -1389,12 +1495,13 @@ async fn plan_inner(
     for chunk in jobs.chunks(COMMIT_WINDOW) {
         let mut window_trees = prefetch_window_trees(blobs, chunk, &walk).await?;
         let mut pending = spooler.as_ref().map(|_| Vec::new());
-        for (root, bases) in chunk {
+        for (root, bases, overlay) in chunk {
             walk_tree_newest_first(
                 blobs,
                 &mut window_trees,
                 *root,
                 bases.clone(),
+                overlay.clone(),
                 filter,
                 &mut walk,
                 &mut plan,
@@ -1404,6 +1511,36 @@ async fn plan_inner(
         }
         if let (Some(s), Some(items)) = (spooler.as_mut(), pending) {
             s.flush(items, &window_trees).await?;
+        }
+    }
+    if !commit_gitlinks.is_empty() {
+        let mut fallback_objects;
+        let objects = match spooler.as_mut() {
+            Some(s) => &mut s.objects,
+            None => {
+                fallback_objects = Objects::new(meta, blobs, repo);
+                &mut fallback_objects
+            }
+        };
+        let mut seen_extra: HashSet<[u8; 20]> = HashSet::new();
+        for (have_id, have_root) in have_gitlink_roots {
+            if let Some(node) = commit_gitlinks.get(&have_id) {
+                let (_, built) = objects.overlaid_trees(have_root, node).await?;
+                for (sha, _) in built {
+                    seen_extra.insert(sha);
+                }
+            }
+        }
+        for c in &commits {
+            if let Some(node) = commit_gitlinks.get(&c.id) {
+                let (root_sha, built) = objects.overlaid_trees(c.root_tree, node).await?;
+                plan.overlaid_roots.insert(c.id, root_sha);
+                for (sha, body) in built {
+                    if seen_extra.insert(sha) {
+                        plan.extra_trees.push((sha, Bytes::from(body)));
+                    }
+                }
+            }
         }
     }
     if let Some(s) = spooler {
@@ -1939,6 +2076,9 @@ pub async fn start<'a>(
     ids.dedup();
     let roots: Vec<ObjectId> = plan.commits.iter().map(|c| c.root_tree).collect();
     objects.prefetch(&ids, &roots).await?;
+    for (&id, &sha) in &plan.overlaid_roots {
+        objects.insert_overlaid_root_sha(id, sha);
+    }
     populate_missing_commit_shas(blobs, &mut objects, &plan.commits).await?;
     let mut commits = Vec::new();
     let mut size = 0;
@@ -2175,6 +2315,14 @@ async fn write_pack_inner(started: Started<'_>, out: &Out, opts: PackOptions) ->
         plan.trees.clear();
         plan.trees.shrink_to_fit();
     }
+
+    for (_, body) in &plan.extra_trees {
+        if !out.data(w.object(Kind::Tree, body)).await {
+            return Ok(());
+        }
+    }
+    plan.extra_trees.clear();
+    plan.extra_trees.shrink_to_fit();
 
     if plan.files.is_empty() {
         out.data(w.finish()).await;

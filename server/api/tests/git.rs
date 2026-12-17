@@ -1175,3 +1175,572 @@ async fn authenticated_git_push_through_follower_reauthenticates_on_leader() {
         );
     }
 }
+
+/// A repository whose history contains gitlinks (submodules) that HEAD no longer has can be pushed
+/// unmodified, served by git with identical object SHAs (passing `git fsck --strict`), and read by
+/// `scn` / native Scion clients. Pushing a branch whose tip still holds a gitlink is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_push_and_clone_with_historical_submodules() {
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    store.create_repo("infra").await.expect("repo");
+    let (url, _stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&url)
+        .repo("infra")
+        .build()
+        .await
+        .expect("connect");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    let src = root.join("src");
+    std::fs::create_dir(&src).expect("mkdir");
+    ok(&src, &["init", "-q", "-b", "main"]).await;
+
+    // C0: initial regular files (including a file that will become a gitlink and back)
+    std::fs::create_dir_all(src.join("src")).expect("mkdir");
+    std::fs::create_dir_all(src.join("libs")).expect("mkdir");
+    std::fs::write(src.join("README.md"), "v0\n").expect("write");
+    std::fs::write(src.join("src/old.txt"), "regular file\n").expect("write");
+    std::fs::write(src.join("libs/keep.txt"), "keep\n").expect("write");
+    std::fs::write(src.join("infra-blocks-specs-extra.txt"), "sort order check\n").expect("write");
+    commit_all(&src, "c0: initial").await;
+
+    // C1: add root gitlink, gitlink-only nested dir, and gitlink alongside files
+    let sub1 = "1111111111111111111111111111111111111111";
+    let sub2 = "2222222222222222222222222222222222222222";
+    let sub3 = "3333333333333333333333333333333333333333";
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub1},infra-blocks-specs"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub2},vendor/nested-sub"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub3},libs/sub"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c1: add submodules",
+        ],
+    )
+    .await;
+    let c1_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+    // C2: modify README.md without touching gitlinks (tests inheritance across unchanged subtrees)
+    std::fs::write(src.join("README.md"), "v2\n").expect("write");
+    ok(&src, &["add", "README.md"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c2: edit readme while keeping submodules",
+        ],
+    )
+    .await;
+
+    // C3: update ONLY root gitlink SHA (identical Scion root_tree, different git root tree)
+    let sub1_v2 = "4444444444444444444444444444444444444444";
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub1_v2},infra-blocks-specs"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c3: bump submodule pointer only",
+        ],
+    )
+    .await;
+
+    // C4: replace gitlink `libs/sub` with a real directory `libs/sub/inlined.txt`, and replace
+    // regular file `src/old.txt` with a gitlink.
+    ok(&src, &["rm", "-q", "--cached", "libs/sub"]).await;
+    std::fs::create_dir_all(src.join("libs/sub")).expect("mkdir");
+    std::fs::write(src.join("libs/sub/inlined.txt"), "inlined\n").expect("write");
+    ok(&src, &["add", "libs/sub/inlined.txt"]).await;
+    ok(&src, &["rm", "-q", "-f", "src/old.txt"]).await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub2},src/old.txt"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c4: gitlink to dir and file to gitlink",
+        ],
+    )
+    .await;
+
+    // C5: signed commit while gitlinks are present
+    let raw = ok(&src, &["cat-file", "commit", "HEAD"]).await;
+    let (headers, _) = raw.split_once("\n\n").expect("commit");
+    let tree = headers.lines().next().expect("tree");
+    let signed = format!(
+        "{tree}\nparent {}\nauthor Grace <grace@x> 1600000000 +0000\ncommitter Grace <grace@x> 1600000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nc5: signed with submodules\n",
+        ok(&src, &["rev-parse", "HEAD"]).await.trim()
+    );
+    std::fs::write(root.join("signed-sub.txt"), signed).expect("write");
+    let signed_sha = ok(
+        &src,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            root.join("signed-sub.txt").to_str().expect("path"),
+        ],
+    )
+    .await;
+    ok(&src, &["reset", "-q", "--soft", signed_sha.trim()]).await;
+
+    // C6: replace `src/old.txt` gitlink back to a regular file, and remove remaining gitlinks
+    ok(&src, &["rm", "-q", "--cached", "src/old.txt"]).await;
+    std::fs::create_dir_all(src.join("src")).expect("mkdir");
+    std::fs::write(src.join("src/old.txt"), "back to file\n").expect("write");
+    ok(&src, &["add", "src/old.txt"]).await;
+    ok(&src, &["rm", "-q", "--cached", "infra-blocks-specs"]).await;
+    ok(&src, &["rm", "-q", "--cached", "vendor/nested-sub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c6: remove all submodules",
+        ],
+    )
+    .await;
+    let head_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+    // Push unmodified main (HEAD has no submodules; history has several)
+    ok(&src, &["remote", "add", "origin", &format!("{url}/infra")]).await;
+    ok(&src, &["push", "-q", "origin", "main"]).await;
+
+    // Verify Scion sees the exact HEAD SHA and HEAD files (without removed submodules)
+    assert_eq!(
+        c.git_sha("main").await.expect("sha").as_deref(),
+        Some(head_sha.as_str())
+    );
+    assert_eq!(c.read_file("main", "README.md").await.expect("read").as_ref(), b"v2\n");
+    assert_eq!(
+        c.read_file("main", "libs/sub/inlined.txt")
+            .await
+            .expect("read")
+            .as_ref(),
+        b"inlined\n"
+    );
+    assert_eq!(
+        c.read_file("main", "src/old.txt").await.expect("read").as_ref(),
+        b"back to file\n"
+    );
+    assert!(c.read_file("main", "infra-blocks-specs").await.is_err());
+
+    // Clone back over both protocol v2 and v0 and verify every git object matches byte-for-byte
+    let src_objects = ok(&src, &["cat-file", "--batch-all-objects", "--batch-check"]).await;
+    for (dir, version) in [("mirror-v2", "2"), ("mirror-v0", "0")] {
+        ok(
+            root,
+            &[
+                "-c",
+                &format!("protocol.version={version}"),
+                "clone",
+                "-q",
+                "--mirror",
+                &format!("{url}/infra"),
+                dir,
+            ],
+        )
+        .await;
+        let m = root.join(dir);
+        ok(&m, &["fsck", "--strict"]).await;
+        assert_eq!(
+            ok(&m, &["cat-file", "--batch-all-objects", "--batch-check"]).await,
+            src_objects,
+            "protocol {version} mirror objects must match original repo identically"
+        );
+        let ls = ok(&m, &["ls-tree", "-r", &c1_sha]).await;
+        assert!(
+            ls.contains(&format!("160000 commit {sub1}\tinfra-blocks-specs")),
+            "{ls}"
+        );
+        assert!(ls.contains(&format!("160000 commit {sub2}\tvendor/nested-sub")), "{ls}");
+        assert!(ls.contains(&format!("160000 commit {sub3}\tlibs/sub")), "{ls}");
+    }
+
+    // Shallow clone + unshallow pulls historical gitlinks cleanly
+    ok(
+        root,
+        &["clone", "-q", "--depth", "1", &format!("{url}/infra"), "shallow"],
+    )
+    .await;
+    let shallow = root.join("shallow");
+    ok(&shallow, &["fetch", "-q", "--unshallow", "origin"]).await;
+    ok(&shallow, &["fsck", "--strict"]).await;
+    assert_eq!(ok(&shallow, &["rev-parse", "HEAD"]).await.trim(), head_sha);
+
+    // Partial clone (--filter=blob:none) + checkout + log -p works cleanly
+    ok(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &format!("{url}/infra"),
+            "partial",
+        ],
+    )
+    .await;
+    let partial = root.join("partial");
+    ok(&partial, &["checkout", "-q", "main"]).await;
+    assert_eq!(
+        std::fs::read_to_string(partial.join("libs/sub/inlined.txt")).expect("read"),
+        "inlined\n"
+    );
+    let diff = ok(&partial, &["log", "-p", "--format=%s"]).await;
+    assert!(diff.contains("c6: remove all submodules"), "{diff}");
+
+    // Landing a new native Scion commit on top of main works and git pull receives it
+    let head_cs = c.resolve_ref("main").await.expect("main").expect("main").changeset;
+    let next = c
+        .changeset(Some(head_cs))
+        .put("README.md", "v7 from scn\n")
+        .message("c7: native scion commit\n")
+        .create()
+        .await
+        .expect("commit");
+    c.land("main", &next.id).await.expect("land");
+    ok(&shallow, &["pull", "-q", "--ff-only"]).await;
+    assert_eq!(
+        std::fs::read_to_string(shallow.join("README.md")).expect("read"),
+        "v7 from scn\n"
+    );
+    ok(&shallow, &["fsck", "--strict"]).await;
+
+    // Pushing a branch whose tip STILL contains a submodule is refused
+    let err = fails(&src, &["push", "origin", &format!("{c1_sha}:refs/heads/still-has-sub")]).await;
+    assert!(
+        err.contains("is a submodule; Scion repositories cannot hold submodules"),
+        "{err}"
+    );
+
+    // Historical tags pointing at commits with submodules are allowed, and an incremental fetch
+    // from a client that only has that historical gitlink commit to a commit that removes the
+    // gitlink (sharing the exact same Scion root tree!) must send the gitlink-free tree cleanly.
+    ok(&src, &["tag", "v-with-sub", &c1_sha]).await;
+    ok(&src, &["push", "-q", "origin", "v-with-sub"]).await;
+    // Create a branch off c1 that ONLY removes all submodules (identical Scion root_tree to c1!)
+    // and push it in a second push (so c1 is already stored in the repo before this push).
+    ok(&src, &["checkout", "-qb", "clean-from-c1", &c1_sha]).await;
+    ok(&src, &["rm", "-q", "--cached", "infra-blocks-specs"]).await;
+    ok(&src, &["rm", "-q", "--cached", "vendor/nested-sub"]).await;
+    ok(&src, &["rm", "-q", "--cached", "libs/sub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "remove submodules directly from stored c1",
+        ],
+    )
+    .await;
+    let clean_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+    ok(&src, &["push", "-q", "origin", "clean-from-c1"]).await;
+
+    // Incremental fetch: clone only v-with-sub (depth/single-branch), then fetch clean-from-c1
+    ok(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--branch",
+            "v-with-sub",
+            "--single-branch",
+            &format!("{url}/infra"),
+            "inc.git",
+        ],
+    )
+    .await;
+    let inc = root.join("inc.git");
+    ok(
+        &inc,
+        &[
+            "fetch",
+            "-q",
+            "origin",
+            "refs/heads/clean-from-c1:refs/heads/clean-from-c1",
+        ],
+    )
+    .await;
+    ok(&inc, &["fsck", "--strict"]).await;
+    assert_eq!(ok(&inc, &["rev-parse", "clean-from-c1"]).await.trim(), clean_sha);
+
+    // Merge commit involving a branch that had a gitlink, plus gitlink-only dir replaced by file
+    ok(&src, &["checkout", "-q", "main"]).await;
+    ok(&src, &["checkout", "-qb", "merge-side"]).await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub1},onlysub/mod"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "side adds gitlink-only dir",
+        ],
+    )
+    .await;
+    ok(&src, &["checkout", "-q", "main"]).await;
+    std::fs::write(src.join("main-only.txt"), "main\n").expect("write");
+    ok(&src, &["add", "main-only.txt"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "main diverges",
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "merge",
+            "-q",
+            "--no-edit",
+            "merge-side",
+        ],
+    )
+    .await;
+    // Replace gitlink-only dir `onlysub` with a regular file `onlysub`
+    ok(&src, &["rm", "-q", "--cached", "onlysub/mod"]).await;
+    let _ = std::fs::remove_dir_all(src.join("onlysub"));
+    std::fs::write(src.join("onlysub"), "now a regular file\n").expect("write");
+    ok(&src, &["add", "onlysub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "replace gitlink-only dir with regular file",
+        ],
+    )
+    .await;
+    let merged_head = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+    // Force-push main (since native scion commit c7 was landed earlier on main)
+    ok(&src, &["push", "-q", "--force", "origin", "main"]).await;
+    assert_eq!(
+        c.git_sha("main").await.expect("sha").as_deref(),
+        Some(merged_head.as_str())
+    );
+    assert_eq!(
+        c.read_file("main", "onlysub").await.expect("read").as_ref(),
+        b"now a regular file\n"
+    );
+    ok(
+        root,
+        &["clone", "-q", "--mirror", &format!("{url}/infra"), "mirror-merged"],
+    )
+    .await;
+    ok(&root.join("mirror-merged"), &["fsck", "--strict"]).await;
+}
+
+/// A rejected git push (such as one whose branch tip still contains a submodule) must not write
+/// unreferenced blobs to the blob store before failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_git_push_with_head_submodule_writes_no_blobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+
+    struct PutCountingBlobs {
+        inner: Arc<MemStore>,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl scion_store::BlobStore for PutCountingBlobs {
+        async fn put(&self, id: scion_object::ObjectId, data: bytes::Bytes) -> scion_store::Result<()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put(id, data).await
+        }
+        async fn put_many(&self, objects: &[(scion_object::ObjectId, bytes::Bytes)]) -> scion_store::Result<()> {
+            self.puts.fetch_add(objects.len(), Ordering::SeqCst);
+            self.inner.put_many(objects).await
+        }
+        async fn put_many_with_bases(&self, objects: &[scion_store::BlobWrite]) -> scion_store::Result<()> {
+            self.puts.fetch_add(objects.len(), Ordering::SeqCst);
+            self.inner.put_many_with_bases(objects).await
+        }
+        async fn get(&self, id: &scion_object::ObjectId) -> scion_store::Result<Option<bytes::Bytes>> {
+            self.inner.get(id).await
+        }
+        async fn exists(&self, id: &scion_object::ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    let meta = Arc::new(MemStore::new());
+    meta.create_repo("rejected").await.expect("repo");
+    let blobs = Arc::new(PutCountingBlobs {
+        inner: meta.clone(),
+        puts: AtomicUsize::new(0),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = App {
+        config: Arc::new(ServerConfig {
+            warm_record_cache: false,
+            ..ServerConfig::default()
+        }),
+        meta: meta.clone(),
+        blobs: blobs.clone(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve(listener, app, async {
+        let _ = rx.await;
+    }));
+    let _stop = tx;
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).expect("mkdir");
+    ok(&src, &["init", "-q", "-b", "main"]).await;
+    // Create > 64 unique files so bulk blob pre-store (`BULK_BLOB_THRESHOLD = 64`) would trigger
+    // if validation ran after pre-storing blobs.
+    for i in 0..80 {
+        std::fs::write(src.join(format!("f{i:03}.txt")), format!("blob payload {i}\n")).expect("write");
+    }
+    commit_all(&src, "many blobs").await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,live-sub",
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "head still has submodule",
+        ],
+    )
+    .await;
+
+    ok(&src, &["remote", "add", "origin", &format!("{url}/rejected")]).await;
+    let err = fails(&src, &["push", "origin", "main"]).await;
+    assert!(
+        err.contains("path live-sub is a submodule; Scion repositories cannot hold submodules"),
+        "{err}"
+    );
+    assert_eq!(
+        blobs.puts.load(Ordering::SeqCst),
+        0,
+        "rejected receive-pack must not write unreferenced blobs to blob storage"
+    );
+}
