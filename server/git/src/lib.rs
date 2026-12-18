@@ -390,16 +390,26 @@ impl Gateway {
             None => (c.new, None),
         };
         let allow_tip_gitlinks = name.starts_with(upload::TAG_PREFIX);
-        let new = conv
-            .convert_for_ref(identity.principal, backend, tip, allow_tip_gitlinks)
+        let (new, ff_in_memory) = conv
+            .convert_for_ref_with_base(
+                identity.principal,
+                backend,
+                tip,
+                allow_tip_gitlinks,
+                current.map(|s| s.target),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let update = match current {
             None => receive::RefUpdate::Create { name, new, annotation },
             Some(state) => {
-                let ff = scion_query::is_ancestor(self.meta.as_ref(), repo, state.target, new)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let ff = if ff_in_memory {
+                    true
+                } else {
+                    scion_query::is_ancestor(self.meta.as_ref(), repo, state.target, new)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
                 if ff {
                     receive::RefUpdate::Land { name, new }
                 } else {

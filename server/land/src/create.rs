@@ -295,6 +295,9 @@ impl ChangesetWriter {
     /// 批量写入构建好的提交（按顺序，父提交在前）。写入顺序保证不变式：对象字节 → 对象索引 →
     /// 路径索引 → 提交记录 → git sha 映射；记录存在即表示它引用的一切都已就绪。
     pub async fn persist(&self, repo: &str, built: &[Built]) -> Result<()> {
+        if built.is_empty() {
+            return Ok(());
+        }
         self.write_bulk(repo, &[], &[], built).await
     }
 

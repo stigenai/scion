@@ -69,6 +69,26 @@ impl Pending {
         self.records.contains_key(id)
     }
 
+    /// Returns a record already held in memory without hitting storage.
+    pub(crate) fn cached_record(&self, id: &ObjectId) -> Option<ChangesetRecord> {
+        if let Some(r) = self.records.get(id) {
+            return Some(r.clone());
+        }
+        if let Some(r) = self.known_records.get(id) {
+            return Some(r.clone());
+        }
+        self.stored.lock().ok().and_then(|s| s.get(id).cloned())
+    }
+
+    /// Inserts records prefetched from storage so subsequent lookups avoid per-commit reads.
+    pub(crate) fn add_stored(&self, recs: Vec<ChangesetRecord>) {
+        if let Ok(mut s) = self.stored.lock() {
+            for r in recs {
+                s.entry(r.id).or_insert(r);
+            }
+        }
+    }
+
     /// 读提交记录：批内的优先，其次存储。
     pub(crate) async fn record(&self, meta: &dyn MetaStore, repo: &str, id: ObjectId) -> Result<ChangesetRecord> {
         self.find_record(meta, repo, id)
