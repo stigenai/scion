@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use scion_object::ObjectId;
 use scion_store::{
     ChangesetRecord, CommitBatch, DerivedWrite, Error, IdempotencyRecord, IndexedObject, LandedChange, Lease,
-    MetaStore, OrgMember, OrgRecord, PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction,
-    RedactionFilter, RefEvent, RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result,
-    TagAnnotation, TokenRecord, prefix_upper_bound, validate_repo_name,
+    MetaStore, OrgMember, OrgRecord, PackLocation, PackedObject, PathChange, PathCommitHistory, PathHistoryEntry,
+    Redaction, RedactionFilter, RefEvent, RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result,
+    TagAnnotation, TokenRecord, ancestor_dirs, prefix_upper_bound, validate_repo_name,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -107,9 +107,9 @@ impl PgMetaStore {
             .map_err(|e| backend("drop invalid index", e))?;
         }
         let tables: &[&str] = if rewritten {
-            &["objects_index", "path_changes"]
+            &["objects_index", "path_changes", "dir_changes"]
         } else {
-            &["objects_index", "path_changes", "pack_locations"]
+            &["objects_index", "path_changes", "dir_changes", "pack_locations"]
         };
         for table in tables {
             sqlx::query(sqlx::AssertSqlSafe(format!("REINDEX TABLE CONCURRENTLY {table}")))
@@ -1492,6 +1492,36 @@ impl MetaStore for PgMetaStore {
             Some(_) => Ok(None),
         }
     }
+    async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
+        type Row = (
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<i64>,
+            Option<Vec<u8>>,
+        );
+        let id_bytes: Vec<Vec<u8>> = ids.iter().map(|id| id.to_bytes().to_vec()).collect();
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT c.cs_id, c.root_tree, c.parents, c.generation, c.fp_depth, c.fp_jump FROM repos r \
+             LEFT JOIN changesets c ON c.repo_id = r.repo_id AND c.cs_id = ANY($2::bytea[]) \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .bind(id_bytes)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("get changesets", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
+        rows.into_iter()
+            .filter_map(|(cs, root, parents, generation, depth, jump)| {
+                Some((cs?, root?, parents?, generation?, depth?, jump))
+            })
+            .map(record_from_row)
+            .collect()
+    }
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         type Row = (
             Option<Vec<u8>>,
@@ -1605,6 +1635,76 @@ impl MetaStore for PgMetaStore {
             .collect()
     }
 
+    async fn path_commits(
+        &self,
+        repo: &str,
+        path: &str,
+        max_generation: u64,
+        limit: usize,
+    ) -> Result<PathCommitHistory> {
+        type Row = (bool, Option<Vec<u8>>, Option<i64>);
+        let mut file_paths: Vec<&str> = Vec::new();
+        file_paths.push(path);
+        file_paths.extend(ancestor_dirs(path));
+        let rows: Vec<Row> = sqlx::query_as(
+            "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+             hits AS ( \
+               (SELECT dh.cs_id, dh.generation \
+                FROM r \
+                CROSS JOIN LATERAL ( \
+                  SELECT d.cs_id, d.generation \
+                  FROM dir_changes d \
+                  WHERE d.repo_id = r.repo_id AND d.path = $2 AND d.generation <= $4 \
+                  ORDER BY d.generation DESC, d.cs_id DESC \
+                  LIMIT $5 \
+                ) dh) \
+               UNION \
+               (SELECT h.cs_id, h.generation \
+                FROM r \
+                CROSS JOIN UNNEST($3::text[]) AS target(p) \
+                CROSS JOIN LATERAL ( \
+                  SELECT pc.cs_id, pc.generation \
+                  FROM path_changes pc \
+                  WHERE pc.repo_id = r.repo_id AND pc.path = target.p AND pc.generation <= $4 \
+                  ORDER BY pc.generation DESC, pc.cs_id DESC \
+                  LIMIT $5 \
+                ) h) \
+             ), \
+             top_hits AS ( \
+               SELECT cs_id, generation FROM hits \
+               ORDER BY generation DESC, cs_id DESC \
+               LIMIT $5 \
+             ) \
+             SELECT \
+               CASE WHEN EXISTS(SELECT 1 FROM top_hits) THEN TRUE \
+                    ELSE EXISTS(SELECT 1 FROM path_changes pc WHERE pc.repo_id = r.repo_id) \
+               END AS has_index, \
+               t.cs_id, \
+               t.generation \
+             FROM r \
+             LEFT JOIN top_hits t ON TRUE \
+             ORDER BY t.generation DESC NULLS LAST, t.cs_id DESC NULLS LAST",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(file_paths)
+        .bind(version_to_db(max_generation.min(i64::MAX as u64))?)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("path commits", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
+        let indexed = rows[0].0;
+        let commits = rows
+            .into_iter()
+            .filter_map(|(_, cs, g)| Some((cs?, g?)))
+            .map(|(cs, g)| Ok((id_from_db(&cs)?, version_from_db(g)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PathCommitHistory { commits, indexed })
+    }
+
     // The derived calls run once or more for each pushed commit, so each resolves the repo in the
     // same statement (one round trip, not two). A read starts from `repos` (no row: no such repo)
     // and a write returns whether the repo exists.
@@ -1673,11 +1773,12 @@ impl MetaStore for PgMetaStore {
         insert_derived_batches(&self.pool, repo, batches).await
     }
 
-    /// One statement (implicit transaction, one round trip, one WAL flush) for all four metadata
+    /// One statement (implicit transaction, one round trip, one WAL flush) for all metadata
     /// writes of a window: all or nothing.
     async fn put_commit_batch(&self, repo: &str, batch: &CommitBatch<'_>) -> Result<()> {
         let (obj_ids, obj_sizes) = sorted_objects(batch.objects)?;
         let (paths, path_css, path_gens, path_deleted) = sorted_paths(batch.paths)?;
+        let (dir_paths, dir_gens, dir_css) = sorted_dirs(batch.paths)?;
         let (cs_ids, cs_roots, cs_firsts, cs_gens, cs_parents, cs_depths, cs_jumps) = sorted_changesets(batch.records)?;
         let (der_kinds, der_vers, der_keys, der_vals) = sorted_derived_batches(batch.derived);
         let n: i64 = sqlx::query_scalar(
@@ -1693,17 +1794,23 @@ impl MetaStore for PgMetaStore {
                FROM r, UNNEST($4::text[], $5::bytea[], $6::int8[], $7::bool[]) AS u (p, cs, g, d) \
                ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING \
              ), \
+             i_dir AS ( \
+               INSERT INTO dir_changes (repo_id, path, generation, cs_id) \
+               SELECT r.repo_id, u.p, u.g, u.cs \
+               FROM r, UNNEST($8::text[], $9::int8[], $10::bytea[]) AS u (p, g, cs) \
+               ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING \
+             ), \
              i_cs AS ( \
                INSERT INTO changesets (repo_id, cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump) \
                SELECT r.repo_id, u.cs, u.rt, u.fp, u.g, u.ps, u.fd, u.fj \
-               FROM r, UNNEST($8::bytea[], $9::bytea[], $10::bytea[], $11::int8[], $12::bytea[], $13::int8[], \
-                    $14::bytea[]) AS u (cs, rt, fp, g, ps, fd, fj) \
+               FROM r, UNNEST($11::bytea[], $12::bytea[], $13::bytea[], $14::int8[], $15::bytea[], $16::int8[], \
+                    $17::bytea[]) AS u (cs, rt, fp, g, ps, fd, fj) \
                ON CONFLICT (repo_id, cs_id) DO NOTHING \
              ), \
              i_der AS ( \
                INSERT INTO derived (repo_id, kind, version, key, value) \
                SELECT r.repo_id, u.knd, u.ver, u.k, u.v \
-               FROM r, UNNEST($15::text[], $16::int4[], $17::bytea[], $18::bytea[]) AS u (knd, ver, k, v) \
+               FROM r, UNNEST($18::text[], $19::int4[], $20::bytea[], $21::bytea[]) AS u (knd, ver, k, v) \
                ON CONFLICT (repo_id, kind, version, key) DO NOTHING \
              ) \
              SELECT count(*) FROM r",
@@ -1715,6 +1822,9 @@ impl MetaStore for PgMetaStore {
         .bind(path_css)
         .bind(path_gens)
         .bind(path_deleted)
+        .bind(dir_paths)
+        .bind(dir_gens)
+        .bind(dir_css)
         .bind(cs_ids)
         .bind(cs_roots)
         .bind(cs_firsts)
@@ -1882,26 +1992,73 @@ fn sorted_paths(entries: &[(ObjectId, u64, Vec<PathChange>)]) -> Result<PathColu
     Ok((paths, css, gens, deleted))
 }
 
+type DirColumns = (Vec<String>, Vec<i64>, Vec<Vec<u8>>);
+
+fn sorted_dirs(entries: &[(ObjectId, u64, Vec<PathChange>)]) -> Result<DirColumns> {
+    let mut rows: Vec<(&str, i64, ObjectId)> = Vec::new();
+    for (cs, generation, changes) in entries {
+        let generation = version_to_db(*generation)?;
+        for c in changes {
+            for dir in ancestor_dirs(&c.path) {
+                rows.push((dir, generation, *cs));
+            }
+        }
+    }
+    // Primary key is (repo_id, path COLLATE "C", generation, cs_id): sort and dedup to match it.
+    rows.sort_unstable_by(|a, b| {
+        a.0.as_bytes()
+            .cmp(b.0.as_bytes())
+            .then(a.1.cmp(&b.1))
+            .then(a.2.to_bytes().cmp(&b.2.to_bytes()))
+    });
+    rows.dedup();
+    let (mut paths, mut gens, mut css) = (
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+    );
+    for (p, g, cs) in rows {
+        paths.push(p.to_owned());
+        gens.push(g);
+        css.push(cs.to_bytes().to_vec());
+    }
+    Ok((paths, gens, css))
+}
+
 async fn insert_paths(
     ex: impl sqlx::PgExecutor<'_>,
     repo: &str,
     entries: &[(ObjectId, u64, Vec<PathChange>)],
 ) -> Result<()> {
     let (paths, css, gens, deleted) = sorted_paths(entries)?;
-    let sql = repo_insert(
-        "path_changes (repo_id, path, cs_id, generation, deleted)",
-        "u.* FROM r, UNNEST($2::text[], $3::bytea[], $4::int8[], $5::bool[]) AS u",
-        "ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING",
-    );
-    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(repo)
-        .bind(paths)
-        .bind(css)
-        .bind(gens)
-        .bind(deleted)
-        .fetch_one(ex)
-        .await
-        .map_err(|e| backend("index paths", e))?;
+    let (dir_paths, dir_gens, dir_css) = sorted_dirs(entries)?;
+    let n: i64 = sqlx::query_scalar(
+        "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+         i_path AS ( \
+           INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) \
+           SELECT r.repo_id, u.p, u.cs, u.g, u.d \
+           FROM r, UNNEST($2::text[], $3::bytea[], $4::int8[], $5::bool[]) AS u (p, cs, g, d) \
+           ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING \
+         ), \
+         i_dir AS ( \
+           INSERT INTO dir_changes (repo_id, path, generation, cs_id) \
+           SELECT r.repo_id, u.p, u.g, u.cs \
+           FROM r, UNNEST($6::text[], $7::int8[], $8::bytea[]) AS u (p, g, cs) \
+           ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING \
+         ) \
+         SELECT count(*) FROM r",
+    )
+    .bind(repo)
+    .bind(paths)
+    .bind(css)
+    .bind(gens)
+    .bind(deleted)
+    .bind(dir_paths)
+    .bind(dir_gens)
+    .bind(dir_css)
+    .fetch_one(ex)
+    .await
+    .map_err(|e| backend("index paths", e))?;
     repo_found(n, repo)
 }
 
@@ -2119,6 +2276,60 @@ mod tests {
         let got = s.pack_locations(&ids).await.expect("lookup");
         assert_eq!(got.len(), ids.len());
         assert!(got.values().all(|l| l.pack == [2; 32] && l.offset >= 20));
+    }
+
+    /// 0022 backfills dir_changes from pre-existing path_changes rows.
+    #[tokio::test]
+    async fn upgrade_backfills_dir_changes() {
+        let Ok(url) = std::env::var("SCION_TEST_PG_URL") else {
+            eprintln!("SCION_TEST_PG_URL not set; skipping");
+            return;
+        };
+        static N: AtomicU32 = AtomicU32::new(0);
+        let schema = format!("dirup{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let admin = PgPool::connect(&url).await.expect("connect admin");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .expect("create schema");
+        let opts = PgConnectOptions::from_str(&url)
+            .expect("url")
+            .options([("search_path", schema.as_str())]);
+        let before = sqlx::migrate::Migrator {
+            migrations: MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= 21)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        let cs1 = ObjectId::hash(scion_object::ObjectKind::Changeset, b"c1");
+        let cs2 = ObjectId::hash(scion_object::ObjectKind::Changeset, b"c2");
+        {
+            let pool = PgPool::connect_with(opts.clone()).await.expect("open");
+            before.run(&pool).await.expect("migrate to 0021");
+            sqlx::query("INSERT INTO repos (repo_id, name, created_at_ms) VALUES (1, 'r', 0)")
+                .execute(&pool)
+                .await
+                .expect("repo");
+            sqlx::query(
+                "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) \
+                 VALUES (1, 'a/b/c.rs', $1, 4, FALSE), (1, 'a/b/d.rs', $1, 4, FALSE), (1, 'a/x.rs', $2, 7, TRUE)",
+            )
+            .bind(cs1.to_bytes().to_vec())
+            .bind(cs2.to_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .expect("insert paths");
+            pool.close().await;
+        }
+        let s = PgMetaStore::connect_with(opts).await.expect("upgrade");
+        let da = s.path_commits("r", "a", u64::MAX >> 1, 10).await.expect("dir a");
+        assert_eq!((da.indexed, da.commits), (true, vec![(cs2, 7), (cs1, 4)]));
+        let dab = s.path_commits("r", "a/b", u64::MAX >> 1, 10).await.expect("dir a/b");
+        assert_eq!((dab.indexed, dab.commits), (true, vec![(cs1, 4)]));
     }
 
     /// 从 M1 升级：parents 为空、只有 first_parent 的旧行被修复，跳表被标记为未知；

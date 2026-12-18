@@ -1,6 +1,7 @@
 //! 内存后端：用于测试和 `scion server --meta mem`。进程退出即丢失全部数据。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -11,9 +12,9 @@ use crate::error::{Error, Result};
 use crate::repo::validate_repo_name;
 use crate::{
     BlobStore, ChangesetRecord, IdempotencyRecord, IndexedObject, LandedChange, Lease, MetaStore, OrgMember, OrgRecord,
-    PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction, RedactionFilter, RefEvent, RefExpect,
-    RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, TagAnnotation, TokenRecord, path_within,
-    prefix_upper_bound,
+    PackLocation, PackedObject, PathChange, PathCommitHistory, PathHistoryEntry, Redaction, RedactionFilter, RefEvent,
+    RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, TagAnnotation, TokenRecord, ancestor_dirs,
+    path_within, prefix_upper_bound,
 };
 
 #[derive(Clone)]
@@ -25,6 +26,8 @@ struct RepoData {
     derived: HashMap<(String, u32, Vec<u8>), Vec<u8>>,
     /// PathHistory：(路径, 提交) → (代数, 是否删除)。
     paths: BTreeMap<(String, ObjectId), (u64, bool)>,
+    /// Directory index: ancestor directory → generation → commits.
+    dirs: HashMap<String, BTreeMap<u64, BTreeSet<ObjectId>>>,
     /// (ref, change id) → 合入记录。
     landed: HashMap<(String, [u8; 16]), LandedChange>,
     /// request id → 请求结果。
@@ -44,6 +47,7 @@ impl RepoData {
             changesets: HashMap::new(),
             derived: HashMap::new(),
             paths: BTreeMap::new(),
+            dirs: HashMap::new(),
             landed: HashMap::new(),
             idempotency: HashMap::new(),
             ref_log: HashMap::new(),
@@ -758,6 +762,21 @@ impl MetaStore for MemStore {
         Ok(repo_ref(&inner, repo)?.changesets.get(id).cloned())
     }
 
+    async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
+        let inner = self.read()?;
+        let data = repo_ref(&inner, repo)?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(*id)
+                && let Some(rec) = data.changesets.get(id)
+            {
+                out.push(rec.clone());
+            }
+        }
+        Ok(out)
+    }
+
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         let inner = self.read()?;
         let mut recs: Vec<_> = repo_ref(&inner, repo)?
@@ -792,9 +811,19 @@ impl MetaStore for MemStore {
         let mut inner = self.write()?;
         let data = repo_mut(&mut inner, repo)?;
         for c in changes {
-            data.paths
+            let g = data
+                .paths
                 .entry((c.path.clone(), cs))
-                .or_insert((generation, c.deleted));
+                .or_insert((generation, c.deleted))
+                .0;
+            for dir in ancestor_dirs(&c.path) {
+                data.dirs
+                    .entry(dir.to_owned())
+                    .or_default()
+                    .entry(g)
+                    .or_default()
+                    .insert(cs);
+            }
         }
         Ok(())
     }
@@ -832,6 +861,57 @@ impl MetaStore for MemStore {
         out.sort_unstable_by(|a, b| b.generation.cmp(&a.generation).then_with(|| a.path.cmp(&b.path)));
         out.truncate(limit);
         Ok(out)
+    }
+
+    async fn path_commits(
+        &self,
+        repo: &str,
+        path: &str,
+        max_generation: u64,
+        limit: usize,
+    ) -> Result<PathCommitHistory> {
+        let inner = self.read()?;
+        let data = repo_ref(&inner, repo)?;
+        let min_id = ObjectId::new(
+            scion_object::HashAlgo::Blake3_256,
+            scion_object::ObjectKind::Blob,
+            [0; 32],
+        );
+        let mut hits: BTreeSet<(Reverse<u64>, Reverse<ObjectId>)> = BTreeSet::new();
+        if let Some(dir_map) = data.dirs.get(path) {
+            for (&g, ids) in dir_map.range(..=max_generation).rev() {
+                for &cs in ids.iter().rev() {
+                    hits.insert((Reverse(g), Reverse(cs)));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        for target in std::iter::once(path).chain(ancestor_dirs(path)) {
+            for ((p, cs), (g, _)) in data
+                .paths
+                .range((target.to_owned(), min_id)..)
+                .take_while(|((p, _), _)| p.as_str() == target)
+            {
+                let _ = p;
+                if *g <= max_generation {
+                    hits.insert((Reverse(*g), Reverse(*cs)));
+                }
+            }
+        }
+        let commits = hits
+            .into_iter()
+            .take(limit)
+            .map(|(Reverse(g), Reverse(cs))| (cs, g))
+            .collect();
+        Ok(PathCommitHistory {
+            commits,
+            indexed: !data.paths.is_empty(),
+        })
     }
 
     async fn get_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
