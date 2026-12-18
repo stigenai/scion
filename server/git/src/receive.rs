@@ -562,6 +562,10 @@ pub struct Converter<'a> {
     blob_shas: HashMap<ObjectId, [u8; 20]>,
     /// Directory id → git SHA, for the directories this push knows.
     tree_shas: HashMap<ObjectId, [u8; 20]>,
+    /// git tree SHA → Scion directory id, populated from base trees and resolved parent entries.
+    git_tree_ids: HashMap<[u8; 20], ObjectId>,
+    /// git blob SHA → Scion file id, populated from resolved parent entries.
+    git_blob_ids: HashMap<[u8; 20], ObjectId>,
     /// Commits whose trees were indexed by git SHA, when a lookup missed.
     indexed: HashSet<ObjectId>,
     /// git commit SHA → its git tree SHA, for the commits converted or read as a base.
@@ -593,6 +597,8 @@ impl<'a> Converter<'a> {
             stored: HashSet::new(),
             blob_shas: HashMap::new(),
             tree_shas: HashMap::new(),
+            git_tree_ids: HashMap::new(),
+            git_blob_ids: HashMap::new(),
             indexed: HashSet::new(),
             trees: HashMap::new(),
             commit_gitlinks: HashMap::new(),
@@ -733,10 +739,53 @@ impl<'a> Converter<'a> {
         tip: [u8; 20],
         allow_tip_gitlinks: bool,
     ) -> Result<ObjectId> {
+        let (id, _) = self
+            .convert_for_ref_with_base(p, backend, tip, allow_tip_gitlinks, None)
+            .await?;
+        Ok(id)
+    }
+
+    /// Like [`Converter::convert_for_ref`], also returning whether `base` is provably an ancestor
+    /// of the converted tip using only the commit records produced during this push (avoiding
+    /// metadata queries on fast-forward pushes).
+    pub async fn convert_for_ref_with_base(
+        &mut self,
+        p: &Principal,
+        backend: &dyn PushBackend,
+        tip: [u8; 20],
+        allow_tip_gitlinks: bool,
+        base: Option<ObjectId>,
+    ) -> Result<(ObjectId, bool)> {
         let res = self.convert_inner(p, backend, tip, allow_tip_gitlinks).await;
+        let is_ff = match (&res, base) {
+            (Ok(new), Some(target)) => self.reaches_in_memory(*new, target),
+            _ => false,
+        };
         self.live.clear();
         Arc::make_mut(&mut self.records).clear();
-        res
+        res.map(|id| (id, is_ff))
+    }
+
+    fn reaches_in_memory(&self, descendant: ObjectId, ancestor: ObjectId) -> bool {
+        if descendant == ancestor {
+            return true;
+        }
+        let mut stack = vec![descendant];
+        let mut seen = HashSet::from([descendant]);
+        while let Some(cur) = stack.pop() {
+            let Some(rec) = self.records.get(&cur) else {
+                continue;
+            };
+            for &parent in &rec.parents {
+                if parent == ancestor {
+                    return true;
+                }
+                if seen.insert(parent) {
+                    stack.push(parent);
+                }
+            }
+        }
+        false
     }
 
     async fn convert_inner(
@@ -1296,6 +1345,8 @@ impl<'a> Converter<'a> {
         let root = self.record(id).await?.root_tree;
         let t = self.objects.tree_sha(root).await?;
         self.trees.insert(sha, t);
+        self.tree_shas.insert(root, t);
+        self.git_tree_ids.insert(t, root);
         Ok(t)
     }
 
@@ -1332,11 +1383,48 @@ impl<'a> Converter<'a> {
         if let Some(body) = self.overlaid_base_trees.get(&sha) {
             return parse_tree(body);
         }
-        let id = self.lookup(GIT_TREE_ID_KIND, sha, base_commit).await?;
+        let id = match self.git_tree_ids.get(&sha).copied() {
+            Some(id) => id,
+            None => {
+                let id = self.lookup(GIT_TREE_ID_KIND, sha, base_commit).await?;
+                self.git_tree_ids.insert(sha, id);
+                id
+            }
+        };
         self.tree_shas.insert(id, sha);
         let tree = self.load(id).await?;
-        let body = self.objects.tree(id, &tree).await?;
-        parse_tree(&body)
+        let shas = self.objects.entry_git_shas(id, &tree).await?;
+        let mut entries = Vec::with_capacity(tree.entries().len());
+        for (e, entry_sha) in tree.entries().iter().zip(shas) {
+            let mode = match e.mode {
+                EntryMode::File => {
+                    self.blob_shas.insert(e.id, entry_sha);
+                    self.git_blob_ids.insert(entry_sha, e.id);
+                    0o100644
+                }
+                EntryMode::Executable => {
+                    self.blob_shas.insert(e.id, entry_sha);
+                    self.git_blob_ids.insert(entry_sha, e.id);
+                    0o100755
+                }
+                EntryMode::Symlink => {
+                    self.blob_shas.insert(e.id, entry_sha);
+                    self.git_blob_ids.insert(entry_sha, e.id);
+                    0o120000
+                }
+                EntryMode::Tree => {
+                    self.tree_shas.insert(e.id, entry_sha);
+                    self.git_tree_ids.insert(entry_sha, e.id);
+                    GIT_TREE_MODE
+                }
+            };
+            entries.push(GitEntry {
+                name: e.name.clone(),
+                mode,
+                sha: entry_sha,
+            });
+        }
+        Ok(entries)
     }
 
     /// A file by git SHA: from the pack (pre-stored or to be stored), or one the repository has.
@@ -1363,7 +1451,14 @@ impl<'a> Converter<'a> {
             }
             return Ok((id, len));
         }
-        let id = self.lookup(GIT_BLOB_ID_KIND, sha, base_commit).await?;
+        let id = match self.git_blob_ids.get(&sha).copied() {
+            Some(id) => id,
+            None => {
+                let id = self.lookup(GIT_BLOB_ID_KIND, sha, base_commit).await?;
+                self.git_blob_ids.insert(sha, id);
+                id
+            }
+        };
         self.blob_shas.insert(id, sha);
         let size = self
             .meta
@@ -2954,5 +3049,66 @@ mod tests {
         let (cloned, wants) = clone_of(mem.as_ref(), mem.as_ref(), c4).await;
         assert_eq!(wants, vec![tip]);
         assert_same_objects(&h, &cloned);
+    }
+
+    /// An incremental push editing a deeply nested file caches reverse git_tree_ids while walking
+    /// down the pre-existing parent tree, avoiding per-directory `get_derived(GIT_TREE_ID_KIND)`
+    /// round trips, and detects fast-forward ancestry in memory via `convert_for_ref_with_base`.
+    #[tokio::test]
+    async fn incremental_push_caches_tree_ids_and_detects_ff_in_memory() {
+        let mut h = History::default();
+        let mut files = BTreeMap::from([
+            ("a/b/c/d/f0.txt".to_string(), b"v0\n".to_vec()),
+            ("a/b/c/d/f1.txt".to_string(), b"stable\n".to_vec()),
+            ("top.txt".to_string(), b"root\n".to_vec()),
+        ]);
+        let base_git = h.snapshot(&files, &[], 0);
+        let init_pack = h.pack_from(0);
+        let mem = Arc::new(MemStore::new());
+        mem.create_repo("r").await.expect("repo");
+        let backend = Stub(scion_land::ChangesetWriter::new(mem.clone(), mem.clone()));
+        let base_id = {
+            let mut conv = Converter::new(mem.as_ref(), mem.as_ref(), "r", &init_pack);
+            conv.convert(&Principal::anonymous(), &backend, base_git)
+                .await
+                .expect("init")
+        };
+
+        let before_inc = h.objects.len();
+        let mut tip = base_git;
+        for i in 1..=5 {
+            files.insert("a/b/c/d/f0.txt".into(), format!("v{i}\n").into_bytes());
+            tip = h.snapshot(&files, &[tip], i);
+        }
+        let inc_pack = h.pack_from(before_inc);
+
+        let counting = Arc::new(Counting::new(mem.clone()));
+        let counted_backend = Stub(scion_land::ChangesetWriter::new(counting.clone(), mem.clone()));
+        let mut conv = Converter::new(counting.as_ref(), mem.as_ref(), "r", &inc_pack);
+        let (new_id, ff) = conv
+            .convert_for_ref_with_base(&Principal::anonymous(), &counted_backend, tip, false, Some(base_id))
+            .await
+            .expect("inc convert");
+        assert!(ff, "fast-forward ancestry should be proven in memory");
+        // Single-key get_derived calls on the incremental push should be only:
+        // 1 (git-gitlinks for pre-existing parent) + 1 (git-tree for pre-existing parent root).
+        // Zero per-directory git-tree-id lookups across the 5-level path (root/a/b/c/d)!
+        let single_derived = counting.reads()[0];
+        assert_eq!(
+            single_derived, 2,
+            "expected only 2 single get_derived reads (gitlinks + base root), got {single_derived}"
+        );
+
+        // Divergent commit (not descending from new_id) must report ff == false.
+        let before_div = h.objects.len();
+        files.insert("a/b/c/d/f0.txt".into(), b"divergent\n".to_vec());
+        let div_git = h.snapshot(&files, &[base_git], 99);
+        let div_pack = h.pack_from(before_div);
+        let mut conv2 = Converter::new(mem.as_ref(), mem.as_ref(), "r", &div_pack);
+        let (_, div_ff) = conv2
+            .convert_for_ref_with_base(&Principal::anonymous(), &backend, div_git, false, Some(new_id))
+            .await
+            .expect("div convert");
+        assert!(!div_ff, "divergent branch must not be reported as fast-forward");
     }
 }

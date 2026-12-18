@@ -15,11 +15,10 @@ use scion_store::{
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 use crate::common::{
-    CHANGESET_COLUMNS, ChangesetRow, FORK_TABLES, LOCATION_SELECT_ANY, LocationRow, MAX_IDS_PER_QUERY,
-    REDACTION_COLUMNS, REF_EVENT_COLUMNS, REPO_COLUMNS, REPO_TABLES, RedactionRow, RefEventRow, RepoRow, backend,
-    id_from_db, ids_to_db, is_unique_violation, list_limit, location_from_db, now_ms, pack_range_to_db, purge_limit,
-    record_from_row, redaction_from_row, ref_event_from_row, repo_from_row, size_to_db, subtract_present,
-    version_from_db, version_to_db,
+    CHANGESET_COLUMNS, FORK_TABLES, LOCATION_SELECT_ANY, LocationRow, REDACTION_COLUMNS, REF_EVENT_COLUMNS,
+    REPO_COLUMNS, REPO_TABLES, RedactionRow, RefEventRow, RepoRow, backend, id_from_db, ids_to_db, is_unique_violation,
+    list_limit, location_from_db, now_ms, pack_range_to_db, purge_limit, record_from_row, redaction_from_row,
+    ref_event_from_row, repo_from_row, size_to_db, subtract_present, version_from_db, version_to_db,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
@@ -196,36 +195,6 @@ impl PgMetaStore {
             Err(e) => backend("lookup repo", e),
         }
     }
-
-    /// 在事务中追加一条 ref 变化（分配下一个 seq）。
-    async fn insert_ref_event(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        repo: &str,
-        name: &str,
-        old: Option<&[u8]>,
-        new: Option<&[u8]>,
-        version: u64,
-    ) -> Result<()> {
-        let seq: i64 = sqlx::query_scalar("UPDATE ref_event_seq SET seq = seq + 1 WHERE id = 1 RETURNING seq")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|e| backend("allocate ref event seq", e))?;
-        sqlx::query(
-            "INSERT INTO ref_events (seq, repo, ref, old_target, new_target, version, created_at_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(seq)
-        .bind(repo)
-        .bind(name)
-        .bind(old)
-        .bind(new)
-        .bind(version_to_db(version)?)
-        .bind(now_ms())
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| backend("append ref event", e))?;
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -253,27 +222,37 @@ impl MetaStore for PgMetaStore {
     }
 
     async fn get_ref(&self, repo: &str, name: &str) -> Result<Option<RefState>> {
-        let repo_id = self.repo_id(repo).await?;
-        let row =
-            sqlx::query_as::<_, (Vec<u8>, i64)>("SELECT target, version FROM refs WHERE repo_id = $1 AND name = $2")
-                .bind(repo_id)
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| backend("get ref", e))?;
-        row.map(|(target, version)| {
-            Ok(RefState {
+        let row: Option<(i64, Option<Vec<u8>>, Option<i64>)> = sqlx::query_as(
+            "SELECT r.repo_id, rf.target, rf.version FROM repos r \
+             LEFT JOIN refs rf ON rf.repo_id = r.repo_id AND rf.name = $2 \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| backend("get ref", e))?;
+        match row {
+            None => Err(Error::RepoNotFound(repo.to_owned())),
+            Some((_, Some(target), Some(version))) => Ok(Some(RefState {
                 target: id_from_db(&target)?,
                 version: version_from_db(version)?,
-            })
-        })
-        .transpose()
+            })),
+            Some(_) => Ok(None),
+        }
     }
 
     async fn put_tag_annotation(&self, repo: &str, name: &str, a: &TagAnnotation) -> Result<()> {
-        let repo_id = self.repo_id(repo).await?;
-        sqlx::query("INSERT INTO tag_annotations (repo_id, name, target, tagger_name, tagger_email, time_ms, tz_offset_min, message, git_object) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (repo_id, name) DO UPDATE SET target = excluded.target, tagger_name = excluded.tagger_name, tagger_email = excluded.tagger_email, time_ms = excluded.time_ms, tz_offset_min = excluded.tz_offset_min, message = excluded.message, git_object = excluded.git_object")
-            .bind(repo_id)
+        let sql = repo_insert(
+            "tag_annotations (repo_id, name, target, tagger_name, tagger_email, time_ms, tz_offset_min, message, git_object)",
+            "$2, $3, $4, $5, $6, $7, $8, $9 FROM r",
+            "ON CONFLICT (repo_id, name) DO UPDATE SET target = excluded.target, \
+             tagger_name = excluded.tagger_name, tagger_email = excluded.tagger_email, \
+             time_ms = excluded.time_ms, tz_offset_min = excluded.tz_offset_min, \
+             message = excluded.message, git_object = excluded.git_object",
+        );
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(repo)
             .bind(name)
             .bind(a.target.to_bytes().to_vec())
             .bind(&a.tagger.name)
@@ -282,21 +261,48 @@ impl MetaStore for PgMetaStore {
             .bind(a.tagger.tz_offset_minutes)
             .bind(&a.message)
             .bind(a.git_object.as_deref())
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
             .map_err(|e| backend("put tag annotation", e))?;
-        Ok(())
+        repo_found(n, repo)
     }
 
     async fn tag_annotations(&self, repo: &str) -> Result<HashMap<String, TagAnnotation>> {
-        let repo_id = self.repo_id(repo).await?;
-        type Row = (String, Vec<u8>, String, String, i64, i32, String, Option<Vec<u8>>);
-        let rows: Vec<Row> = sqlx::query_as("SELECT name, target, tagger_name, tagger_email, time_ms, tz_offset_min, message, git_object FROM tag_annotations WHERE repo_id = $1")
-            .bind(repo_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| backend("read tag annotations", e))?;
+        type Row = (
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i32>,
+            Option<String>,
+            Option<Vec<u8>>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT t.name, t.target, t.tagger_name, t.tagger_email, t.time_ms, t.tz_offset_min, t.message, \
+             t.git_object FROM repos r LEFT JOIN tag_annotations t ON t.repo_id = r.repo_id \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("read tag annotations", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
         rows.into_iter()
+            .filter_map(|(name, target, tagger_name, email, time_ms, tz, message, git_object)| {
+                Some((
+                    name?,
+                    target?,
+                    tagger_name?,
+                    email?,
+                    time_ms?,
+                    tz?,
+                    message?,
+                    git_object,
+                ))
+            })
             .map(|(name, target, tagger_name, email, time_ms, tz, message, git_object)| {
                 let a = TagAnnotation {
                     target: id_from_db(&target)?,
@@ -315,16 +321,28 @@ impl MetaStore for PgMetaStore {
     }
 
     async fn ref_log(&self, repo: &str, name: &str, before: Option<u64>, limit: usize) -> Result<Vec<RefLogEntry>> {
-        let repo_id = self.repo_id(repo).await?;
-        let rows: Vec<(i64, Vec<u8>, i64, String)> = sqlx::query_as("SELECT version, target, updated_at_ms, actor FROM ref_log WHERE repo_id = $1 AND name = $2 AND version < $3 ORDER BY version DESC LIMIT $4")
-            .bind(repo_id)
-            .bind(name)
-            .bind(before.map_or(Ok(i64::MAX), version_to_db)?)
-            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| backend("read ref log", e))?;
+        type Row = (Option<i64>, Option<Vec<u8>>, Option<i64>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT l.version, l.target, l.updated_at_ms, l.actor FROM repos r \
+             LEFT JOIN LATERAL ( \
+               SELECT version, target, updated_at_ms, actor FROM ref_log \
+               WHERE repo_id = r.repo_id AND name = $2 AND version < $3 \
+               ORDER BY version DESC LIMIT $4 \
+             ) l ON TRUE \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .bind(name)
+        .bind(before.map_or(Ok(i64::MAX), version_to_db)?)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("read ref log", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
         rows.into_iter()
+            .filter_map(|(version, target, updated_at_ms, actor)| Some((version?, target?, updated_at_ms?, actor?)))
             .map(|(version, target, updated_at_ms, actor)| {
                 Ok(RefLogEntry {
                     version: version_from_db(version)?,
@@ -346,108 +364,178 @@ impl MetaStore for PgMetaStore {
         requests: &[IdempotencyRecord],
         actor: &str,
     ) -> Result<RefState> {
-        let repo_id = self.repo_id(repo).await?;
         let target_bytes = target.to_bytes().to_vec();
-        let mut tx = self.pool.begin().await.map_err(|e| backend("begin", e))?;
-        // 单行条件写：UPDATE 持有行锁，并发写者在行锁上排队，之后条件不再满足而失败，
-        // 在 READ COMMITTED 下即可保证线性一致，不需要 SERIALIZABLE
-        let (affected, new_version) = match expect {
+        let now = now_ms();
+        // Sort by PK for sequential B-tree inserts; keep first occurrence on duplicates.
+        let mut landed_rows: Vec<(usize, &LandedChange)> = landed.iter().enumerate().collect();
+        landed_rows.sort_by(|(ia, a), (ib, b)| a.change_id.cmp(&b.change_id).then(ia.cmp(ib)));
+        landed_rows.dedup_by(|a, b| a.1.change_id == b.1.change_id);
+        let (mut l_cids, mut l_css, mut l_landed, mut l_vers) = (
+            Vec::with_capacity(landed_rows.len()),
+            Vec::with_capacity(landed_rows.len()),
+            Vec::with_capacity(landed_rows.len()),
+            Vec::with_capacity(landed_rows.len()),
+        );
+        for (_, l) in landed_rows {
+            l_cids.push(l.change_id.to_vec());
+            l_css.push(l.changeset.to_bytes().to_vec());
+            l_landed.push(l.landed.to_bytes().to_vec());
+            l_vers.push(version_to_db(l.ref_version)?);
+        }
+
+        let mut req_rows: Vec<(usize, &IdempotencyRecord)> = requests.iter().enumerate().collect();
+        req_rows.sort_by(|(ia, a), (ib, b)| a.request_id.as_bytes().cmp(b.request_id.as_bytes()).then(ia.cmp(ib)));
+        req_rows.dedup_by(|a, b| a.1.request_id == b.1.request_id);
+        let (mut r_ids, mut r_fps, mut r_resps, mut r_ts) = (
+            Vec::with_capacity(req_rows.len()),
+            Vec::with_capacity(req_rows.len()),
+            Vec::with_capacity(req_rows.len()),
+            Vec::with_capacity(req_rows.len()),
+        );
+        for (_, r) in req_rows {
+            r_ids.push(r.request_id.as_str());
+            r_fps.push(r.fingerprint.as_slice());
+            r_resps.push(r.response.as_slice());
+            r_ts.push(r.created_at_ms);
+        }
+
+        // Single atomic data-modifying CTE: resolves repo_id, conditionally writes refs (with
+        // FOR UPDATE on the existing row for Version to preserve READ COMMITTED linearization and
+        // read old_target under EPQ), appends ref_log, ref_events, landed and idempotency in one
+        // round trip and one WAL flush.
+        let ((repo_id, updated), new_version) = match expect {
             RefExpect::Absent => {
-                let r = sqlx::query(
-                    "INSERT INTO refs (repo_id, name, target, version) VALUES ($1, $2, $3, 1) \
-                     ON CONFLICT (repo_id, name) DO NOTHING",
+                let res: (Option<i64>, i64) = sqlx::query_as(
+                    "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+                     w AS ( \
+                       INSERT INTO refs (repo_id, name, target, version) \
+                       SELECT r.repo_id, $2, $3, 1 FROM r \
+                       ON CONFLICT (repo_id, name) DO NOTHING \
+                       RETURNING repo_id \
+                     ), \
+                     rl AS ( \
+                       INSERT INTO ref_log (repo_id, name, version, target, updated_at_ms, actor) \
+                       SELECT w.repo_id, $2, 1, $3, $4, $5 FROM w \
+                     ), \
+                     seq AS ( \
+                       UPDATE ref_event_seq SET seq = seq + 1 \
+                       WHERE id = 1 AND EXISTS (SELECT 1 FROM w) \
+                       RETURNING seq \
+                     ), \
+                     ev AS ( \
+                       INSERT INTO ref_events (seq, repo, ref, old_target, new_target, version, created_at_ms) \
+                       SELECT seq.seq, $1, $2, NULL, $3, 1, $4 FROM seq \
+                     ), \
+                     ld AS ( \
+                       INSERT INTO landed (repo_id, ref, change_id, changeset, landed, ref_version, landed_at_ms) \
+                       SELECT w.repo_id, $2, u.cid, u.cs, u.ld, u.ver, $4 \
+                       FROM w, UNNEST($6::bytea[], $7::bytea[], $8::bytea[], $9::int8[]) AS u (cid, cs, ld, ver) \
+                       ON CONFLICT (repo_id, ref, change_id) DO NOTHING \
+                     ), \
+                     idemp AS ( \
+                       INSERT INTO idempotency (repo_id, request_id, fingerprint, response, created_at_ms) \
+                       SELECT w.repo_id, u.rid, u.fp, u.resp, u.ts \
+                       FROM w, UNNEST($10::text[], $11::bytea[], $12::bytea[], $13::int8[]) AS u (rid, fp, resp, ts) \
+                       ON CONFLICT (repo_id, request_id) DO NOTHING \
+                     ) \
+                     SELECT (SELECT repo_id FROM r), (SELECT count(*) FROM w)",
                 )
-                .bind(repo_id)
+                .bind(repo)
                 .bind(name)
                 .bind(&target_bytes)
-                .execute(&mut *tx)
+                .bind(now)
+                .bind(actor)
+                .bind(l_cids)
+                .bind(l_css)
+                .bind(l_landed)
+                .bind(l_vers)
+                .bind(r_ids)
+                .bind(r_fps)
+                .bind(r_resps)
+                .bind(r_ts)
+                .fetch_one(&self.pool)
                 .await
                 .map_err(|e| backend("create ref", e))?;
-                (r.rows_affected(), 1)
+                (res, 1u64)
             }
             RefExpect::Version(v) => {
                 let next = v
                     .checked_add(1)
                     .ok_or_else(|| Error::Backend("ref version overflow".into()))?;
-                let r = sqlx::query(
-                    "UPDATE refs SET target = $1, version = version + 1 \
-                     WHERE repo_id = $2 AND name = $3 AND version = $4",
+                let v_db = version_to_db(v)?;
+                let next_db = version_to_db(next)?;
+                let res: (Option<i64>, i64) = sqlx::query_as(
+                    "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+                     old_ref AS ( \
+                       SELECT rf.repo_id, rf.target \
+                       FROM refs rf JOIN r ON rf.repo_id = r.repo_id \
+                       WHERE rf.name = $2 AND rf.version = $4 \
+                       FOR UPDATE OF rf \
+                     ), \
+                     w AS ( \
+                       UPDATE refs SET target = $3, version = version + 1 \
+                       FROM old_ref \
+                       WHERE refs.repo_id = old_ref.repo_id AND refs.name = $2 AND refs.version = $4 \
+                       RETURNING refs.repo_id, old_ref.target AS old_target \
+                     ), \
+                     rl AS ( \
+                       INSERT INTO ref_log (repo_id, name, version, target, updated_at_ms, actor) \
+                       SELECT w.repo_id, $2, $5, $3, $6, $7 FROM w \
+                     ), \
+                     seq AS ( \
+                       UPDATE ref_event_seq SET seq = seq + 1 \
+                       WHERE id = 1 AND EXISTS (SELECT 1 FROM w) \
+                       RETURNING seq \
+                     ), \
+                     ev AS ( \
+                       INSERT INTO ref_events (seq, repo, ref, old_target, new_target, version, created_at_ms) \
+                       SELECT seq.seq, $1, $2, w.old_target, $3, $5, $6 FROM seq, w \
+                     ), \
+                     ld AS ( \
+                       INSERT INTO landed (repo_id, ref, change_id, changeset, landed, ref_version, landed_at_ms) \
+                       SELECT w.repo_id, $2, u.cid, u.cs, u.ld, u.ver, $6 \
+                       FROM w, UNNEST($8::bytea[], $9::bytea[], $10::bytea[], $11::int8[]) AS u (cid, cs, ld, ver) \
+                       ON CONFLICT (repo_id, ref, change_id) DO NOTHING \
+                     ), \
+                     idemp AS ( \
+                       INSERT INTO idempotency (repo_id, request_id, fingerprint, response, created_at_ms) \
+                       SELECT w.repo_id, u.rid, u.fp, u.resp, u.ts \
+                       FROM w, UNNEST($12::text[], $13::bytea[], $14::bytea[], $15::int8[]) AS u (rid, fp, resp, ts) \
+                       ON CONFLICT (repo_id, request_id) DO NOTHING \
+                     ) \
+                     SELECT (SELECT repo_id FROM r), (SELECT count(*) FROM w)",
                 )
-                .bind(&target_bytes)
-                .bind(repo_id)
+                .bind(repo)
                 .bind(name)
-                .bind(version_to_db(v)?)
-                .execute(&mut *tx)
+                .bind(&target_bytes)
+                .bind(v_db)
+                .bind(next_db)
+                .bind(now)
+                .bind(actor)
+                .bind(l_cids)
+                .bind(l_css)
+                .bind(l_landed)
+                .bind(l_vers)
+                .bind(r_ids)
+                .bind(r_fps)
+                .bind(r_resps)
+                .bind(r_ts)
+                .fetch_one(&self.pool)
                 .await
                 .map_err(|e| backend("update ref", e))?;
-                (r.rows_affected(), next)
+                (res, next)
             }
         };
-        if affected != 1 {
-            tx.rollback().await.map_err(|e| backend("rollback", e))?;
+        let Some(repo_id) = repo_id else {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        };
+        if updated != 1 {
             let current = self.current_version(repo_id, name).await?;
             return Err(Error::RefVersionMismatch {
                 name: name.to_owned(),
                 current,
             });
         }
-        sqlx::query("INSERT INTO ref_log (repo_id, name, version, target, updated_at_ms, actor) VALUES ($1, $2, $3, $4, $5, $6)")
-            .bind(repo_id)
-            .bind(name)
-            .bind(version_to_db(new_version)?)
-            .bind(&target_bytes)
-            .bind(now_ms())
-            .bind(actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| backend("append ref log", e))?;
-
-        // 事件：变化前的提交取自审计日志中的上一版本（新建时没有）
-        let old: Option<Vec<u8>> = match new_version.checked_sub(1).filter(|v| *v > 0) {
-            Some(prev) => {
-                sqlx::query_scalar("SELECT target FROM ref_log WHERE repo_id = $1 AND name = $2 AND version = $3")
-                    .bind(repo_id)
-                    .bind(name)
-                    .bind(version_to_db(prev)?)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| backend("read ref log", e))?
-            }
-            None => None,
-        };
-        Self::insert_ref_event(&mut tx, repo, name, old.as_deref(), Some(&target_bytes), new_version).await?;
-        let now = now_ms();
-        for l in landed {
-            sqlx::query(
-                "INSERT INTO landed (repo_id, ref, change_id, changeset, landed, ref_version, landed_at_ms) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (repo_id, ref, change_id) DO NOTHING",
-            )
-            .bind(repo_id)
-            .bind(name)
-            .bind(l.change_id.to_vec())
-            .bind(l.changeset.to_bytes().to_vec())
-            .bind(l.landed.to_bytes().to_vec())
-            .bind(version_to_db(l.ref_version)?)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| backend("record landed change", e))?;
-        }
-        for r in requests {
-            sqlx::query(
-                "INSERT INTO idempotency (repo_id, request_id, fingerprint, response, created_at_ms) \
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (repo_id, request_id) DO NOTHING",
-            )
-            .bind(repo_id)
-            .bind(&r.request_id)
-            .bind(&r.fingerprint)
-            .bind(&r.response)
-            .bind(r.created_at_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| backend("record request result", e))?;
-        }
-        tx.commit().await.map_err(|e| backend("commit", e))?;
         Ok(RefState {
             target,
             version: new_version,
@@ -455,81 +543,92 @@ impl MetaStore for PgMetaStore {
     }
 
     async fn landed_changes(&self, repo: &str, name: &str, change_ids: &[[u8; 16]]) -> Result<Vec<LandedChange>> {
-        let repo_id = self.repo_id(repo).await?;
+        let ids: Vec<Vec<u8>> = change_ids.iter().map(|c| c.to_vec()).collect();
+        type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT l.change_id, l.changeset, l.landed, l.ref_version FROM repos r \
+             LEFT JOIN landed l ON l.repo_id = r.repo_id AND l.ref = $2 AND l.change_id = ANY($3) \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .bind(name)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("landed changes", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
         let mut out = Vec::new();
-        for chunk in change_ids.chunks(MAX_IDS_PER_QUERY) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                "SELECT change_id, changeset, landed, ref_version FROM landed WHERE repo_id = ",
-            );
-            qb.push_bind(repo_id)
-                .push(" AND ref = ")
-                .push_bind(name)
-                .push(" AND change_id IN (");
-            let mut sep = qb.separated(", ");
-            for c in chunk {
-                sep.push_bind(c.to_vec());
-            }
-            qb.push(")");
-            let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, i64)> = qb
-                .build_query_as()
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| backend("landed changes", e))?;
-            for (change_id, changeset, landed, version) in rows {
-                out.push(LandedChange {
-                    change_id: change_id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Backend(format!("corrupt change id ({} bytes)", change_id.len())))?,
-                    changeset: id_from_db(&changeset)?,
-                    landed: id_from_db(&landed)?,
-                    ref_version: version_from_db(version)?,
-                });
-            }
+        for (change_id, changeset, landed, version) in rows {
+            let (Some(change_id), Some(changeset), Some(landed), Some(version)) =
+                (change_id, changeset, landed, version)
+            else {
+                continue;
+            };
+            out.push(LandedChange {
+                change_id: change_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Backend(format!("corrupt change id ({} bytes)", change_id.len())))?,
+                changeset: id_from_db(&changeset)?,
+                landed: id_from_db(&landed)?,
+                ref_version: version_from_db(version)?,
+            });
         }
         Ok(out)
     }
 
     async fn get_idempotency(&self, repo: &str, request_id: &str) -> Result<Option<IdempotencyRecord>> {
-        let repo_id = self.repo_id(repo).await?;
-        let row: Option<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT fingerprint, response, created_at_ms FROM idempotency WHERE repo_id = $1 AND request_id = $2",
+        type Row = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT r.repo_id, i.fingerprint, i.response, i.created_at_ms FROM repos r \
+             LEFT JOIN idempotency i ON i.repo_id = r.repo_id AND i.request_id = $2 \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
         )
-        .bind(repo_id)
+        .bind(repo)
         .bind(request_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| backend("get request result", e))?;
-        Ok(row.map(|(fingerprint, response, created_at_ms)| IdempotencyRecord {
-            request_id: request_id.to_owned(),
-            fingerprint,
-            response,
-            created_at_ms,
-        }))
+        match row {
+            None => Err(Error::RepoNotFound(repo.to_owned())),
+            Some((_, Some(fingerprint), Some(response), Some(created_at_ms))) => Ok(Some(IdempotencyRecord {
+                request_id: request_id.to_owned(),
+                fingerprint,
+                response,
+                created_at_ms,
+            })),
+            Some(_) => Ok(None),
+        }
     }
 
     async fn acquire_lease(&self, scope: &str, holder: &str, ttl_ms: i64, now_ms: i64) -> Result<Lease> {
-        // 条件 upsert：没有、已过期或自己持有时写入；否则不变。随后读出当前租约
-        sqlx::query(
+        // Conditional upsert returning the updated lease in one round trip; falls back to a fresh
+        // SELECT only when another holder currently owns the unexpired lease.
+        let row: Option<(String, i64, i64)> = sqlx::query_as(
             "INSERT INTO leases (scope, holder, token, expires_at_ms) VALUES ($1, $2, 1, $3) \
              ON CONFLICT (scope) DO UPDATE SET \
                token = CASE WHEN leases.holder = excluded.holder THEN leases.token ELSE leases.token + 1 END, \
                holder = excluded.holder, expires_at_ms = excluded.expires_at_ms \
-             WHERE leases.holder = excluded.holder OR leases.expires_at_ms <= $4",
+             WHERE leases.holder = excluded.holder OR leases.expires_at_ms <= $4 \
+             RETURNING holder, token, expires_at_ms",
         )
         .bind(scope)
         .bind(holder)
         .bind(now_ms.saturating_add(ttl_ms))
         .bind(now_ms)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| backend("acquire lease", e))?;
-        let (holder, token, expires_at_ms): (String, i64, i64) =
-            sqlx::query_as("SELECT holder, token, expires_at_ms FROM leases WHERE scope = $1")
+        let (holder, token, expires_at_ms) = match row {
+            Some(r) => r,
+            None => sqlx::query_as("SELECT holder, token, expires_at_ms FROM leases WHERE scope = $1")
                 .bind(scope)
                 .fetch_one(&self.pool)
                 .await
-                .map_err(|e| backend("read lease", e))?;
+                .map_err(|e| backend("read lease", e))?,
+        };
         Ok(Lease {
             holder,
             token: version_from_db(token)?,
@@ -779,30 +878,63 @@ impl MetaStore for PgMetaStore {
     }
 
     async fn get_redactions(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<Redaction>> {
-        let repo_id = self.repo_id(repo).await?;
-        let mut out = Vec::new();
         let mut unique = ids.to_vec();
         unique.sort_unstable_by_key(|id| id.to_bytes());
         unique.dedup();
-        for chunk in unique.chunks(MAX_IDS_PER_QUERY) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
-                "SELECT {} FROM redactions x JOIN repos r ON r.repo_id = x.repo_id WHERE x.repo_id = ",
-                REDACTION_COLUMNS
-            ));
-            qb.push_bind(repo_id).push(" AND x.object_id IN (");
-            let mut sep = qb.separated(", ");
-            for id in chunk {
-                sep.push_bind(id.to_bytes().to_vec());
-            }
-            qb.push(")");
-            let rows: Vec<RedactionRow> = qb
-                .build_query_as()
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| backend("get redactions", e))?;
-            for row in rows {
-                out.push(redaction_from_row(row)?);
-            }
+        let keys: Vec<Vec<u8>> = unique.iter().map(|id| id.to_bytes().to_vec()).collect();
+        type Row = (
+            String,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<bool>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {REDACTION_COLUMNS} FROM repos r \
+             LEFT JOIN redactions x ON x.repo_id = r.repo_id AND x.object_id = ANY($2) \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL"
+        )))
+        .bind(repo)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("get redactions", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
+        let mut out = Vec::new();
+        for (repo, id, redaction_id, reason, created_by, created_at_ms, active, purge_after_ms, purged_at_ms, seq) in
+            rows
+        {
+            let (
+                Some(id),
+                Some(redaction_id),
+                Some(reason),
+                Some(created_by),
+                Some(created_at_ms),
+                Some(active),
+                Some(seq),
+            ) = (id, redaction_id, reason, created_by, created_at_ms, active, seq)
+            else {
+                continue;
+            };
+            out.push(redaction_from_row((
+                repo,
+                id,
+                redaction_id,
+                reason,
+                created_by,
+                created_at_ms,
+                active,
+                purge_after_ms,
+                purged_at_ms,
+                seq,
+            ))?);
         }
         Ok(out)
     }
@@ -1147,52 +1279,50 @@ impl MetaStore for PgMetaStore {
     }
 
     async fn delete_ref(&self, repo: &str, name: &str, expect: Option<u64>) -> Result<()> {
-        let repo_id = self.repo_id(repo).await?;
-        let mut tx = self.pool.begin().await.map_err(|e| backend("begin", e))?;
-        let deleted: Option<(Vec<u8>, i64)> = match expect {
-            Some(v) => sqlx::query_as(
-                "DELETE FROM refs WHERE repo_id = $1 AND name = $2 AND version = $3 RETURNING target, version",
-            )
-            .bind(repo_id)
-            .bind(name)
-            .bind(version_to_db(v)?),
-            None => sqlx::query_as("DELETE FROM refs WHERE repo_id = $1 AND name = $2 RETURNING target, version")
-                .bind(repo_id)
-                .bind(name),
-        }
-        .fetch_optional(&mut *tx)
+        let expect_db = expect.map(version_to_db).transpose()?;
+        let (repo_id, deleted): (Option<i64>, i64) = sqlx::query_as(
+            "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+             d AS ( \
+               DELETE FROM refs USING r \
+               WHERE refs.repo_id = r.repo_id AND refs.name = $2 AND ($3::int8 IS NULL OR refs.version = $3) \
+               RETURNING refs.repo_id, refs.target, refs.version \
+             ), \
+             seq AS ( \
+               UPDATE ref_event_seq SET seq = seq + 1 \
+               WHERE id = 1 AND EXISTS (SELECT 1 FROM d) \
+               RETURNING seq \
+             ), \
+             ev AS ( \
+               INSERT INTO ref_events (seq, repo, ref, old_target, new_target, version, created_at_ms) \
+               SELECT seq.seq, $1, $2, d.target, NULL, d.version, $4 FROM seq, d \
+             ), \
+             dt AS ( \
+               DELETE FROM tag_annotations USING d \
+               WHERE tag_annotations.repo_id = d.repo_id AND tag_annotations.name = $2 \
+             ), \
+             dl AS ( \
+               DELETE FROM ref_log USING d \
+               WHERE ref_log.repo_id = d.repo_id AND ref_log.name = $2 \
+             ) \
+             SELECT (SELECT repo_id FROM r), (SELECT count(*) FROM d)",
+        )
+        .bind(repo)
+        .bind(name)
+        .bind(expect_db)
+        .bind(now_ms())
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| backend("delete ref", e))?;
-        let Some((old_target, old_version)) = deleted else {
-            tx.rollback().await.map_err(|e| backend("rollback", e))?;
+        let Some(repo_id) = repo_id else {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        };
+        if deleted != 1 {
             return Err(Error::RefVersionMismatch {
                 name: name.to_owned(),
                 current: self.current_version(repo_id, name).await?,
             });
-        };
-        Self::insert_ref_event(
-            &mut tx,
-            repo,
-            name,
-            Some(&old_target),
-            None,
-            version_from_db(old_version)?,
-        )
-        .await?;
-        // 重新创建的 ref 版本从 1 开始，旧的审计记录会与之冲突：随 ref 一起删除
-        sqlx::query("DELETE FROM tag_annotations WHERE repo_id = $1 AND name = $2")
-            .bind(repo_id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| backend("delete tag annotation", e))?;
-        sqlx::query("DELETE FROM ref_log WHERE repo_id = $1 AND name = $2")
-            .bind(repo_id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| backend("delete ref log", e))?;
-        tx.commit().await.map_err(|e| backend("commit", e))
+        }
+        Ok(())
     }
 
     async fn release_lease(&self, scope: &str, holder: &str) -> Result<()> {
@@ -1363,19 +1493,37 @@ impl MetaStore for PgMetaStore {
         }
     }
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
-        let repo_id = self.repo_id(repo).await?;
-        let sql = format!(
-            "SELECT {CHANGESET_COLUMNS} FROM changesets WHERE repo_id = $1 AND generation <= $2 \
-             ORDER BY generation DESC LIMIT $3"
+        type Row = (
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<i64>,
+            Option<Vec<u8>>,
         );
-        sqlx::query_as::<_, ChangesetRow>(sqlx::AssertSqlSafe(sql))
-            .bind(repo_id)
+        let sql = format!(
+            "SELECT c.cs_id, c.root_tree, c.parents, c.generation, c.fp_depth, c.fp_jump FROM repos r \
+             LEFT JOIN LATERAL ( \
+               SELECT {CHANGESET_COLUMNS} FROM changesets \
+               WHERE repo_id = r.repo_id AND generation <= $2 \
+               ORDER BY generation DESC LIMIT $3 \
+             ) c ON TRUE \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL"
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(repo)
             .bind(version_to_db(max_generation.min(i64::MAX as u64))?)
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| backend("changesets below", e))?
-            .into_iter()
+            .map_err(|e| backend("changesets below", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
+        rows.into_iter()
+            .filter_map(|(cs, root, parents, generation, depth, jump)| {
+                Some((cs?, root?, parents?, generation?, depth?, jump))
+            })
             .map(record_from_row)
             .collect()
     }
@@ -1388,21 +1536,24 @@ impl MetaStore for PgMetaStore {
         fp_depth: u64,
         fp_jump: Option<ObjectId>,
     ) -> Result<()> {
-        let repo_id = self.repo_id(repo).await?;
-        sqlx::query(
-            "UPDATE changesets SET parents = $1, first_parent = $2, fp_depth = $3, fp_jump = $4 \
-             WHERE repo_id = $5 AND cs_id = $6",
+        let n: i64 = sqlx::query_scalar(
+            "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+             u AS ( \
+               UPDATE changesets SET parents = $2, first_parent = $3, fp_depth = $4, fp_jump = $5 \
+               FROM r WHERE changesets.repo_id = r.repo_id AND changesets.cs_id = $6 \
+             ) \
+             SELECT count(*) FROM r",
         )
+        .bind(repo)
         .bind(ids_to_db(parents))
         .bind(parents.first().map(|p| p.to_bytes().to_vec()))
         .bind(version_to_db(fp_depth)?)
         .bind(fp_jump.map(|j| j.to_bytes().to_vec()))
-        .bind(repo_id)
         .bind(id.to_bytes().to_vec())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| backend("repair lineage", e))?;
-        Ok(())
+        repo_found(n, repo)
     }
 
     async fn index_paths(&self, repo: &str, cs: ObjectId, generation: u64, changes: &[PathChange]) -> Result<()> {
@@ -1418,14 +1569,18 @@ impl MetaStore for PgMetaStore {
         max_generation: u64,
         limit: usize,
     ) -> Result<Vec<PathHistoryEntry>> {
-        let repo_id = self.repo_id(repo).await?;
         // 目录下的路径：区间 [path + "/", path + "0")，'0' 是 '/' 的下一个字符
-        let rows = sqlx::query_as::<_, (Vec<u8>, i64, String, bool)>(
-            "SELECT cs_id, generation, path, deleted FROM path_changes \
-             WHERE repo_id = $1 AND (path = $2 OR (path >= $3 AND path < $4)) AND generation <= $5 \
-             ORDER BY generation DESC, path LIMIT $6",
+        type Row = (Option<Vec<u8>>, Option<i64>, Option<String>, Option<bool>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT h.cs_id, h.generation, h.path, h.deleted FROM repos r \
+             LEFT JOIN LATERAL ( \
+               SELECT cs_id, generation, path, deleted FROM path_changes \
+               WHERE repo_id = r.repo_id AND (path = $2 OR (path >= $3 AND path < $4)) AND generation <= $5 \
+               ORDER BY generation DESC, path LIMIT $6 \
+             ) h ON TRUE \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
         )
-        .bind(repo_id)
+        .bind(repo)
         .bind(path)
         .bind(format!("{path}/"))
         .bind(format!("{path}0"))
@@ -1434,7 +1589,11 @@ impl MetaStore for PgMetaStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| backend("path history", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
         rows.into_iter()
+            .filter_map(|(cs, generation, path, deleted)| Some((cs?, generation?, path?, deleted?)))
             .map(|(cs, generation, path, deleted)| {
                 Ok(PathHistoryEntry {
                     cs: id_from_db(&cs)?,
@@ -1514,33 +1673,81 @@ impl MetaStore for PgMetaStore {
         insert_derived_batches(&self.pool, repo, batches).await
     }
 
-    /// One transaction for the four metadata writes of a window: one WAL flush, all or nothing.
+    /// One statement (implicit transaction, one round trip, one WAL flush) for all four metadata
+    /// writes of a window: all or nothing.
     async fn put_commit_batch(&self, repo: &str, batch: &CommitBatch<'_>) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(|e| backend("begin commit batch", e))?;
-        let repo_id: i64 = sqlx::query_scalar("SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL")
-            .bind(repo)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| backend("lookup repo", e))?
-            .ok_or_else(|| Error::RepoNotFound(repo.to_owned()))?;
-        insert_objects_by_id(&mut *tx, repo_id, batch.objects).await?;
-        insert_paths_by_id(&mut *tx, repo_id, batch.paths).await?;
-        insert_changesets_by_id(&mut *tx, repo_id, batch.records).await?;
-        if batch.derived.iter().any(|(_, _, entries)| !entries.is_empty()) {
-            insert_derived_batches_by_id(&mut *tx, repo_id, batch.derived).await?;
-        }
-        tx.commit().await.map_err(|e| backend("commit commit batch", e))
+        let (obj_ids, obj_sizes) = sorted_objects(batch.objects)?;
+        let (paths, path_css, path_gens, path_deleted) = sorted_paths(batch.paths)?;
+        let (cs_ids, cs_roots, cs_firsts, cs_gens, cs_parents, cs_depths, cs_jumps) = sorted_changesets(batch.records)?;
+        let (der_kinds, der_vers, der_keys, der_vals) = sorted_derived_batches(batch.derived);
+        let n: i64 = sqlx::query_scalar(
+            "WITH r AS (SELECT repo_id FROM repos WHERE name = $1 AND deleted_at_ms IS NULL), \
+             i_obj AS ( \
+               INSERT INTO objects_index (repo_id, id, size) \
+               SELECT r.repo_id, u.id, u.size FROM r, UNNEST($2::bytea[], $3::int8[]) AS u (id, size) \
+               ON CONFLICT (repo_id, id) DO NOTHING \
+             ), \
+             i_path AS ( \
+               INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) \
+               SELECT r.repo_id, u.p, u.cs, u.g, u.d \
+               FROM r, UNNEST($4::text[], $5::bytea[], $6::int8[], $7::bool[]) AS u (p, cs, g, d) \
+               ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING \
+             ), \
+             i_cs AS ( \
+               INSERT INTO changesets (repo_id, cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump) \
+               SELECT r.repo_id, u.cs, u.rt, u.fp, u.g, u.ps, u.fd, u.fj \
+               FROM r, UNNEST($8::bytea[], $9::bytea[], $10::bytea[], $11::int8[], $12::bytea[], $13::int8[], \
+                    $14::bytea[]) AS u (cs, rt, fp, g, ps, fd, fj) \
+               ON CONFLICT (repo_id, cs_id) DO NOTHING \
+             ), \
+             i_der AS ( \
+               INSERT INTO derived (repo_id, kind, version, key, value) \
+               SELECT r.repo_id, u.knd, u.ver, u.k, u.v \
+               FROM r, UNNEST($15::text[], $16::int4[], $17::bytea[], $18::bytea[]) AS u (knd, ver, k, v) \
+               ON CONFLICT (repo_id, kind, version, key) DO NOTHING \
+             ) \
+             SELECT count(*) FROM r",
+        )
+        .bind(repo)
+        .bind(obj_ids)
+        .bind(obj_sizes)
+        .bind(paths)
+        .bind(path_css)
+        .bind(path_gens)
+        .bind(path_deleted)
+        .bind(cs_ids)
+        .bind(cs_roots)
+        .bind(cs_firsts)
+        .bind(cs_gens)
+        .bind(cs_parents)
+        .bind(cs_depths)
+        .bind(cs_jumps)
+        .bind(der_kinds)
+        .bind(der_vers)
+        .bind(der_keys)
+        .bind(der_vals)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| backend("put commit batch", e))?;
+        repo_found(n, repo)
     }
     async fn list_refs(&self, repo: &str) -> Result<Vec<(String, RefState)>> {
-        let repo_id = self.repo_id(repo).await?;
-        let rows =
-            sqlx::query_as::<_, (String, Vec<u8>, i64)>("SELECT name, target, version FROM refs WHERE repo_id = $1")
-                .bind(repo_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| backend("list refs", e))?;
+        type Row = (Option<String>, Option<Vec<u8>>, Option<i64>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT rf.name, rf.target, rf.version FROM repos r \
+             LEFT JOIN refs rf ON rf.repo_id = r.repo_id \
+             WHERE r.name = $1 AND r.deleted_at_ms IS NULL",
+        )
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("list refs", e))?;
+        if rows.is_empty() {
+            return Err(Error::RepoNotFound(repo.to_owned()));
+        }
         let mut refs = rows
             .into_iter()
+            .filter_map(|(name, target, version)| Some((name?, target?, version?)))
             .map(|(name, target, version)| {
                 Ok((
                     name,
@@ -1582,25 +1789,6 @@ async fn insert_objects(ex: impl sqlx::PgExecutor<'_>, repo: &str, objects: &[In
         .await
         .map_err(|e| backend("index objects", e))?;
     repo_found(n, repo)
-}
-
-async fn insert_objects_by_id(ex: impl sqlx::PgExecutor<'_>, repo_id: i64, objects: &[IndexedObject]) -> Result<()> {
-    if objects.is_empty() {
-        return Ok(());
-    }
-    let (ids, sizes) = sorted_objects(objects)?;
-    sqlx::query(
-        "INSERT INTO objects_index (repo_id, id, size) \
-         SELECT $1, u.id, u.size FROM UNNEST($2::bytea[], $3::int8[]) AS u (id, size) \
-         ON CONFLICT (repo_id, id) DO NOTHING",
-    )
-    .bind(repo_id)
-    .bind(ids)
-    .bind(sizes)
-    .execute(ex)
-    .await
-    .map_err(|e| backend("index objects", e))?;
-    Ok(())
 }
 
 type ChangesetColumns = (
@@ -1661,31 +1849,6 @@ async fn insert_changesets(ex: impl sqlx::PgExecutor<'_>, repo: &str, recs: &[Ch
     repo_found(n, repo)
 }
 
-async fn insert_changesets_by_id(ex: impl sqlx::PgExecutor<'_>, repo_id: i64, recs: &[ChangesetRecord]) -> Result<()> {
-    if recs.is_empty() {
-        return Ok(());
-    }
-    let (ids, roots, firsts, gens, parents, depths, jumps) = sorted_changesets(recs)?;
-    sqlx::query(
-        "INSERT INTO changesets (repo_id, cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump) \
-         SELECT $1, u.* FROM UNNEST($2::bytea[], $3::bytea[], $4::bytea[], $5::int8[], $6::bytea[], $7::int8[], \
-              $8::bytea[]) AS u \
-         ON CONFLICT (repo_id, cs_id) DO NOTHING",
-    )
-    .bind(repo_id)
-    .bind(ids)
-    .bind(roots)
-    .bind(firsts)
-    .bind(gens)
-    .bind(parents)
-    .bind(depths)
-    .bind(jumps)
-    .execute(ex)
-    .await
-    .map_err(|e| backend("put changesets", e))?;
-    Ok(())
-}
-
 type PathColumns = (Vec<String>, Vec<Vec<u8>>, Vec<i64>, Vec<bool>);
 
 fn sorted_paths(entries: &[(ObjectId, u64, Vec<PathChange>)]) -> Result<PathColumns> {
@@ -1740,31 +1903,6 @@ async fn insert_paths(
         .await
         .map_err(|e| backend("index paths", e))?;
     repo_found(n, repo)
-}
-
-async fn insert_paths_by_id(
-    ex: impl sqlx::PgExecutor<'_>,
-    repo_id: i64,
-    entries: &[(ObjectId, u64, Vec<PathChange>)],
-) -> Result<()> {
-    let (paths, css, gens, deleted) = sorted_paths(entries)?;
-    if paths.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) \
-         SELECT $1, u.* FROM UNNEST($2::text[], $3::bytea[], $4::int8[], $5::bool[]) AS u \
-         ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING",
-    )
-    .bind(repo_id)
-    .bind(paths)
-    .bind(css)
-    .bind(gens)
-    .bind(deleted)
-    .execute(ex)
-    .await
-    .map_err(|e| backend("index paths", e))?;
-    Ok(())
 }
 
 async fn insert_derived(
@@ -1856,32 +1994,6 @@ async fn insert_derived_batches(ex: impl sqlx::PgExecutor<'_>, repo: &str, batch
         .await
         .map_err(|e| backend("put derived", e))?;
     repo_found(n, repo)
-}
-
-async fn insert_derived_batches_by_id(
-    ex: impl sqlx::PgExecutor<'_>,
-    repo_id: i64,
-    batches: &[DerivedWrite<'_>],
-) -> Result<()> {
-    let (kinds, versions, keys, values) = sorted_derived_batches(batches);
-    if keys.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "INSERT INTO derived (repo_id, kind, version, key, value) \
-         SELECT $1, u.knd, u.ver, u.k, u.v \
-         FROM UNNEST($2::text[], $3::int4[], $4::bytea[], $5::bytea[]) AS u (knd, ver, k, v) \
-         ON CONFLICT (repo_id, kind, version, key) DO NOTHING",
-    )
-    .bind(repo_id)
-    .bind(kinds)
-    .bind(versions)
-    .bind(keys)
-    .bind(values)
-    .execute(ex)
-    .await
-    .map_err(|e| backend("put derived", e))?;
-    Ok(())
 }
 
 /// One statement that inserts rows for the live repo named by `$1` (CTE `r`) and returns the number of
@@ -2250,5 +2362,121 @@ mod tests {
             PgMetaStore::connect("postgres://[bad").await.map(|_| ()),
             Err(Error::Backend(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn single_statement_land_and_delete_preserve_atomicity_and_dedup() {
+        let s = pg_or_skip!();
+        s.create_repo("r").await.expect("create");
+        let cs = |n: u8| ObjectId::hash(scion_object::ObjectKind::Changeset, &[n]);
+        let change = |cid: u8, orig: u8, landed: u8, ver: u64| LandedChange {
+            change_id: [cid; 16],
+            changeset: cs(orig),
+            landed: cs(landed),
+            ref_version: ver,
+        };
+        let req = |id: &str, fp: &[u8], resp: &[u8]| IdempotencyRecord {
+            request_id: id.to_owned(),
+            fingerprint: fp.to_vec(),
+            response: resp.to_vec(),
+            created_at_ms: 1_000,
+        };
+
+        // Empty put_commit_batch still checks repo existence and succeeds on a live repo.
+        let empty = CommitBatch {
+            objects: &[],
+            paths: &[],
+            records: &[],
+            derived: &[],
+        };
+        s.put_commit_batch("r", &empty).await.expect("empty batch");
+        assert!(matches!(
+            s.put_commit_batch("missing", &empty).await,
+            Err(Error::RepoNotFound(_))
+        ));
+
+        // Create ref with duplicate change_id and request_id in the same batch: first entry wins.
+        let st = s
+            .land_commit_as(
+                "r",
+                "main",
+                RefExpect::Absent,
+                cs(1),
+                &[change(1, 1, 10, 1), change(1, 2, 20, 1), change(2, 3, 30, 1)],
+                &[req("req-1", b"fp-a", b"resp-a"), req("req-1", b"fp-b", b"resp-b")],
+                "alice",
+            )
+            .await
+            .expect("create");
+        assert_eq!(st.version, 1);
+        let mut landed = s
+            .landed_changes("r", "main", &[[1; 16], [2; 16]])
+            .await
+            .expect("landed");
+        landed.sort_by_key(|c| c.change_id);
+        assert_eq!(landed, vec![change(1, 1, 10, 1), change(2, 3, 30, 1)]);
+        assert_eq!(
+            s.get_idempotency("r", "req-1").await.expect("idemp"),
+            Some(req("req-1", b"fp-a", b"resp-a"))
+        );
+
+        // Advance ref and check ref_events captures old_target and ref_log captures actor.
+        let st2 = s
+            .land_commit_as(
+                "r",
+                "main",
+                RefExpect::Version(1),
+                cs(2),
+                &[change(3, 4, 40, 2)],
+                &[],
+                "bob",
+            )
+            .await
+            .expect("advance");
+        assert_eq!(st2.version, 2);
+        let seq_before = s.ref_event_bounds().await.expect("bounds").1;
+
+        // Version mismatch must not increment ref_event_seq or write landed/idempotency/ref_log.
+        let err = s
+            .land_commit_as(
+                "r",
+                "main",
+                RefExpect::Version(1),
+                cs(3),
+                &[change(9, 9, 90, 2)],
+                &[req("req-fail", b"fp", b"resp")],
+                "mallory",
+            )
+            .await;
+        assert!(matches!(err, Err(Error::RefVersionMismatch { current: Some(2), .. })));
+        assert_eq!(s.ref_event_bounds().await.expect("bounds").1, seq_before);
+        assert!(
+            s.landed_changes("r", "main", &[[9; 16]])
+                .await
+                .expect("none")
+                .is_empty()
+        );
+        assert_eq!(s.get_idempotency("r", "req-fail").await.expect("none"), None);
+        let log = s.ref_log("r", "main", None, 10).await.expect("log");
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].actor, "bob");
+        assert_eq!(log[1].actor, "alice");
+        let events = s.list_ref_events(0, 10, Some("r")).await.expect("events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].old_target, None);
+        assert_eq!(events[1].old_target, Some(cs(1)));
+        assert_eq!(events[1].new_target, Some(cs(2)));
+
+        // Delete with wrong version leaves ref_event_seq and ref_log untouched; right version cleans all.
+        let del_err = s.delete_ref("r", "main", Some(1)).await;
+        assert!(matches!(
+            del_err,
+            Err(Error::RefVersionMismatch { current: Some(2), .. })
+        ));
+        assert_eq!(s.ref_event_bounds().await.expect("bounds").1, seq_before);
+        s.delete_ref("r", "main", Some(2)).await.expect("delete");
+        assert_eq!(s.get_ref("r", "main").await.expect("gone"), None);
+        assert!(s.ref_log("r", "main", None, 10).await.expect("cleared").is_empty());
+        assert_eq!(s.ref_event_bounds().await.expect("bounds").1, seq_before + 1);
     }
 }

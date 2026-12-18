@@ -175,7 +175,20 @@ impl<'a> Batch<'a> {
             return Ok(true);
         }
         match self.base {
-            Some(b) => Ok(x == b || is_ancestor(self.writer.meta().as_ref(), self.repo, x, b).await?),
+            Some(b) => {
+                if x == b {
+                    return Ok(true);
+                }
+                // A commit with generation > base's cannot be an ancestor of base.
+                if let Some(onto) = &self.onto
+                    && onto.id == b
+                    && let Some(rec) = self.pending.cached_record(&x)
+                    && rec.generation > onto.generation
+                {
+                    return Ok(false);
+                }
+                Ok(is_ancestor(self.writer.meta().as_ref(), self.repo, x, b).await?)
+            }
             None => Ok(false),
         }
     }
@@ -197,6 +210,7 @@ impl<'a> Batch<'a> {
     /// （新建 ref 时直到根提交）。它们的 change id 都要记下来供之后去重，所以超过 `max` 个时拒绝合入，
     /// 而不是只记录最近的一部分；客户端应分段合入（`scn import git` 就是这样做的）。
     async fn fast_forward_stack(&self, tip: &ChangesetRecord, max: usize) -> Result<Vec<Landed>> {
+        let mut prefetched = false;
         let mut landed = Vec::new();
         let mut cur = tip.clone();
         loop {
@@ -205,8 +219,40 @@ impl<'a> Batch<'a> {
             }
             landed.push(self.landed_as_is(cur.id).await?);
             match cur.first_parent() {
-                Some(p) if !self.included(p).await? => cur = self.record(p).await?,
-                _ => break,
+                Some(p) => {
+                    // Prefetch the rest of the fast-forward stack in one batched query on the
+                    // first uncached ancestor (is_ancestor may have cached tip's immediate parent).
+                    if !prefetched
+                        && self.base != Some(p)
+                        && self.pending.cached_record(&p).is_none()
+                        && self.writer.meta().cached_changeset(self.repo, &p).is_none()
+                    {
+                        prefetched = true;
+                        let remaining = max.saturating_sub(landed.len());
+                        let limit = match &self.onto {
+                            Some(onto) if cur.generation > onto.generation => {
+                                usize::try_from(cur.generation - onto.generation)
+                                    .unwrap_or(remaining)
+                                    .min(remaining)
+                            }
+                            _ => remaining,
+                        };
+                        if limit > 1 {
+                            let recs = self
+                                .writer
+                                .meta()
+                                .changesets_below(self.repo, cur.generation, limit.saturating_add(16))
+                                .await?;
+                            self.pending.add_stored(recs);
+                        }
+                    }
+                    if !self.included(p).await? {
+                        cur = self.record(p).await?;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
             }
         }
         landed.reverse();
