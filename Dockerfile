@@ -59,7 +59,8 @@ RUN if [ -n "${DEBIAN_MIRROR}" ]; then sed -i "s|deb.debian.org|${DEBIAN_MIRROR}
 COPY --from=build /out/scion /out/scn /usr/local/bin/
 USER scion
 # 镜像里的 scn 直连服务端，不拉起本机 daemon；管理命令（scion admin … --lite）默认用 /data
-ENV SCION_NO_DAEMON=1 SCION_DATA_DIR=/data
+# Bound glibc per-thread arenas (ent-218f): prevents dozens of 64 MiB arenas from retaining anonymous memory after bursty clones/repacks
+ENV SCION_NO_DAEMON=1 SCION_DATA_DIR=/data MALLOC_ARENA_MAX=2
 # 7080 gRPC（scion server）、7090 gRPC（scion cache）、9464 Prometheus 指标（--metrics-listen）
 EXPOSE 7080 7090 9464
 VOLUME ["/data"]
