@@ -88,6 +88,39 @@ impl<'a> Graph<'a> {
         Ok(&self.records[&id])
     }
 
+    pub(crate) async fn get_opt(&mut self, id: ObjectId) -> Result<Option<&ChangesetRecord>> {
+        if !self.records.contains_key(&id) {
+            if let Some(rec) = self.meta.cached_changeset(self.repo, &id) {
+                self.records.insert(id, rec);
+            } else if let Some(rec) = self.meta.get_changeset(self.repo, &id).await? {
+                self.records.insert(id, rec);
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(self.records.get(&id))
+    }
+
+    pub(crate) async fn prefetch_ids(&mut self, ids: &[ObjectId]) -> Result<()> {
+        let mut missing = Vec::new();
+        for &id in ids {
+            if self.records.contains_key(&id) {
+                continue;
+            }
+            if let Some(rec) = self.meta.cached_changeset(self.repo, &id) {
+                self.records.insert(id, rec);
+            } else {
+                missing.push(id);
+            }
+        }
+        if !missing.is_empty() {
+            for rec in self.meta.get_changesets(self.repo, &missing).await? {
+                self.records.entry(rec.id).or_insert(rec);
+            }
+        }
+        Ok(())
+    }
+
     /// 已知 `id` 的代数不大于 `below` 时使用：缓存未命中则批量预取 `below` 以下的一个窗口，
     /// 沿历史往回走时把逐条查询变成每 [`PREFETCH_WINDOW`] 条一次。
     pub(crate) async fn get_below(&mut self, id: ObjectId, below: u64) -> Result<&ChangesetRecord> {
@@ -136,6 +169,53 @@ pub(crate) async fn on_first_parent_chain(g: &mut Graph<'_>, c: ObjectId, x: Obj
         return Ok(None);
     }
     Ok(Some(fp_ancestor_at(g, c, depth).await? == Some(x)))
+}
+
+/// Highest commit on `x`'s first-parent chain with `generation <= target_gen`.
+/// Returns `None` if no ancestor on the chain has `generation <= target_gen` or if any visited
+/// commit lacks skip-list depth (`fp_depth == 0`).
+async fn fp_ancestor_at_or_below_gen(
+    g: &mut Graph<'_>,
+    x: ObjectId,
+    target_gen: u64,
+) -> Result<Option<ChangesetRecord>> {
+    let mut hi = g.get(x).await?.clone();
+    if hi.generation <= target_gen {
+        return Ok(Some(hi));
+    }
+    if hi.fp_depth <= 1 {
+        return Ok(None);
+    }
+    let mut lo_rec = loop {
+        let jump = g.get(hi.jump()).await?.clone();
+        if jump.fp_depth == 0 {
+            return Ok(None);
+        }
+        if jump.generation > target_gen {
+            if jump.fp_depth <= 1 {
+                return Ok(None);
+            }
+            hi = jump;
+        } else {
+            break jump;
+        }
+    };
+    let mut lo_depth = lo_rec.fp_depth;
+    let mut hi_depth = hi.fp_depth;
+    while lo_depth + 1 < hi_depth {
+        let mid_depth = lo_depth + (hi_depth - lo_depth) / 2;
+        let Some(mid_id) = fp_ancestor_at(g, hi.id, mid_depth).await? else {
+            return Ok(None);
+        };
+        let mid = g.get(mid_id).await?.clone();
+        if mid.generation <= target_gen {
+            lo_depth = mid_depth;
+            lo_rec = mid;
+        } else {
+            hi_depth = mid_depth;
+        }
+    }
+    Ok(Some(lo_rec))
 }
 
 /// 批量预取的窗口大小。
@@ -305,11 +385,6 @@ fn touches(cs: &Changeset, path: &str) -> bool {
         .any(|c| c.path == path || under(&c.path, path) || under(path, &c.path))
 }
 
-/// Whether `path` in merge `rec` is the same as in one of its parents after the first.
-async fn same_as_a_side(g: &mut Graph<'_>, blobs: &dyn BlobStore, rec: &ChangesetRecord, path: &str) -> Result<bool> {
-    Ok(side_with_same(g, blobs, rec, path).await?.is_some())
-}
-
 /// The first of merge `rec`'s parents after the first that has `path` as `rec` has it.
 pub(crate) async fn side_with_same(
     g: &mut Graph<'_>,
@@ -317,11 +392,22 @@ pub(crate) async fn side_with_same(
     rec: &ChangesetRecord,
     path: &str,
 ) -> Result<Option<ObjectId>> {
+    let mut ours: Option<Option<ObjectId>> = None;
     let trees = blame::Trees(blobs);
-    let ours = scion_tree::lookup(&trees, rec.root_tree, path).await?.map(|e| e.id);
     for p in rec.parents.iter().skip(1) {
         let root = g.get(*p).await?.root_tree;
-        if scion_tree::lookup(&trees, root, path).await?.map(|e| e.id) == ours {
+        if root == rec.root_tree {
+            return Ok(Some(*p));
+        }
+        let target = match ours {
+            Some(v) => v,
+            None => {
+                let v = scion_tree::lookup(&trees, rec.root_tree, path).await?.map(|e| e.id);
+                ours = Some(v);
+                v
+            }
+        };
+        if scion_tree::lookup(&trees, root, path).await?.map(|e| e.id) == target {
             return Ok(Some(*p));
         }
     }
@@ -335,6 +421,20 @@ pub async fn load_changeset(blobs: &dyn BlobStore, id: ObjectId) -> Result<Chang
         .await?
         .ok_or_else(|| QueryError::Corrupt(id, "object not found".into()))?;
     Changeset::decode(&bytes).map_err(|e| QueryError::Corrupt(id, e.to_string()))
+}
+
+async fn load_changesets(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<Changeset>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = blobs.get_many(ids).await?;
+    ids.iter()
+        .zip(raw)
+        .map(|(&id, bytes)| {
+            let bytes = bytes.ok_or_else(|| QueryError::Corrupt(id, "object not found".into()))?;
+            Changeset::decode(&bytes).map_err(|e| QueryError::Corrupt(id, e.to_string()))
+        })
+        .collect()
 }
 
 /// 从 `start`（一个或多个提交）开始按代数从新到旧列出历史，覆盖所有父提交。
@@ -417,6 +517,165 @@ pub async fn log_follow(
     .await
 }
 
+/// Sliding candidate window over [`MetaStore::path_commits`] for indexed path-filtered `log`.
+struct PathIndex<'a> {
+    meta: &'a dyn MetaStore,
+    repo: &'a str,
+    path: &'a str,
+    batch_limit: usize,
+    max_batch: usize,
+    /// Distinct candidates ordered by `(generation DESC, cs_id DESC)`.
+    ordered: Vec<(u64, ObjectId)>,
+    set: HashSet<ObjectId>,
+    truncated: bool,
+    floor: u64,
+}
+
+enum JumpResult {
+    /// Jumped directly to this candidate commit on `cur`'s first-parent chain.
+    Hit(u64, ObjectId),
+    /// No commit on `cur`'s entire first-parent chain touches the path.
+    Exhausted,
+    /// No candidate above `floor` matched; jumped to the highest commit at or below `floor`.
+    BelowFloor(ChangesetRecord),
+    /// Hit scan budget while inspecting off-chain candidates; continue from this lower commit.
+    Budget(ChangesetRecord),
+    /// Encountered legacy record with `fp_depth == 0`; fall back to a 1-step first-parent move.
+    Fallback,
+}
+
+impl<'a> PathIndex<'a> {
+    async fn open(
+        meta: &'a dyn MetaStore,
+        repo: &'a str,
+        path: &'a str,
+        top: u64,
+        limit: usize,
+        candidate_limit: usize,
+    ) -> Result<Option<Self>> {
+        let max_batch = candidate_limit.max(1);
+        let batch_limit = max_batch.min((limit.max(1).saturating_mul(4)).clamp(64, PATH_CANDIDATES));
+        let mut idx = Self {
+            meta,
+            repo,
+            path,
+            batch_limit,
+            max_batch,
+            ordered: Vec::new(),
+            set: HashSet::new(),
+            truncated: false,
+            floor: 0,
+        };
+        if !idx.load(top).await? {
+            return Ok(None);
+        }
+        Ok(Some(idx))
+    }
+
+    async fn load(&mut self, max_gen: u64) -> Result<bool> {
+        let mut fetch = self.batch_limit;
+        loop {
+            let hist = self.meta.path_commits(self.repo, self.path, max_gen, fetch).await?;
+            if !hist.indexed {
+                return Ok(false);
+            }
+            let truncated = hist.commits.len() >= fetch;
+            let floor = hist.commits.last().map_or(0, |&(_, g)| g);
+            let first = hist.commits.first().map_or(0, |&(_, g)| g);
+            // If an entire full batch sits at the exact same generation, widen the fetch so
+            // generation-based pagination strictly advances past `first`.
+            if truncated && first == floor && fetch < 1_000_000 {
+                fetch = fetch.saturating_mul(2).min(1_000_000);
+                continue;
+            }
+            self.ordered = hist.commits.into_iter().map(|(cs, g)| (g, cs)).collect();
+            self.set = self.ordered.iter().map(|&(_, cs)| cs).collect();
+            self.truncated = truncated;
+            self.floor = floor;
+            // Grow batch size on subsequent refills up to max_batch to amortize deep scans.
+            self.batch_limit = self.batch_limit.saturating_mul(2).min(self.max_batch);
+            return Ok(true);
+        }
+    }
+
+    fn safe_floor(&self) -> u64 {
+        if self.truncated { self.floor } else { 0 }
+    }
+
+    fn exhausted_at(&self, generation: u64) -> bool {
+        !self.truncated && (self.ordered.is_empty() || generation < self.floor)
+    }
+
+    async fn ensure_covers(&mut self, generation: u64) -> Result<()> {
+        if self.truncated && generation <= self.floor {
+            let _ = self.load(generation).await?;
+        }
+        Ok(())
+    }
+
+    /// Given non-candidate commit `cur`, jump down `cur`'s first-parent chain to the next commit
+    /// that touched `self.path` (or determine that none exists in the current window).
+    async fn jump_fp_chain(
+        &self,
+        g: &mut Graph<'_>,
+        cur: &ChangesetRecord,
+        scanned: &mut usize,
+        max_scan: usize,
+    ) -> Result<JumpResult> {
+        if cur.fp_depth == 0 {
+            return Ok(JumpResult::Fallback);
+        }
+        if cur.fp_depth == 1 {
+            return Ok(JumpResult::Exhausted);
+        }
+        let safe = self.safe_floor();
+        let start = self.ordered.partition_point(|&(g, _)| g >= cur.generation);
+        let end = self.ordered.partition_point(|&(g, _)| g > safe);
+
+        const PREFETCH_CHUNK: usize = 64;
+        let mut i = start;
+        while i < end {
+            let chunk_end = (i + PREFETCH_CHUNK).min(end);
+            let ids: Vec<ObjectId> = self.ordered[i..chunk_end].iter().map(|&(_, id)| id).collect();
+            g.prefetch_ids(&ids).await?;
+            for &(cand_gen, cand_id) in &self.ordered[i..chunk_end] {
+                let Some(cand_depth) = g.get_opt(cand_id).await?.map(|r| r.fp_depth) else {
+                    // Orphan index row (written before changeset record): skip.
+                    continue;
+                };
+                if cand_depth == 0 {
+                    return Ok(JumpResult::Fallback);
+                }
+                if cand_depth >= cur.fp_depth {
+                    continue;
+                }
+                match fp_ancestor_at(g, cur.id, cand_depth).await? {
+                    Some(found) if found == cand_id => return Ok(JumpResult::Hit(cand_gen, cand_id)),
+                    Some(_) => {
+                        *scanned += 1;
+                        if *scanned >= max_scan {
+                            return match fp_ancestor_at_or_below_gen(g, cur.id, cand_gen).await? {
+                                Some(rec) if rec.id != cur.id => Ok(JumpResult::Budget(rec)),
+                                _ => Ok(JumpResult::Fallback),
+                            };
+                        }
+                    }
+                    None => return Ok(JumpResult::Fallback),
+                }
+            }
+            i = chunk_end;
+        }
+        if !self.truncated {
+            return Ok(JumpResult::Exhausted);
+        }
+        match fp_ancestor_at_or_below_gen(g, cur.id, self.floor).await? {
+            Some(rec) if rec.id != cur.id => Ok(JumpResult::BelowFloor(rec)),
+            Some(_) => Ok(JumpResult::Fallback),
+            None => Ok(JumpResult::Exhausted),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn log_with(
     meta: &dyn MetaStore,
@@ -438,81 +697,162 @@ async fn log_with(
         }
     }
     let path = path.filter(|p| !p.is_empty());
-    // 按路径过滤时先查 PathHistory 索引，只解码命中的提交；索引中查不到任何记录（例如索引之前写入的
-    // 旧数据）时退回逐个解码检查
     let top = queue.peek().map_or(0, |(generation, _)| *generation);
-    let candidates = match path {
-        Some(p) => {
-            let hist = meta.path_history(repo, p, top, candidate_limit).await?;
-            let truncated = hist.len() == candidate_limit;
-            let floor = hist.last().map_or(0, |e| e.generation);
-            let set: HashSet<ObjectId> = hist.into_iter().map(|e| e.cs).collect();
-            (!set.is_empty()).then_some((set, truncated, floor))
-        }
-        None => None,
+    let mut path_index = match path {
+        Some(p) if !queue.is_empty() => PathIndex::open(meta, repo, p, top, limit, candidate_limit).await?,
+        _ => None,
     };
-    let mut entries = Vec::new();
+
+    let limit = limit.max(1);
+    let max_scan = max_scan.max(1);
+    let mut entries: Vec<LogEntry> = Vec::new();
+    let mut deferred_records: Vec<ChangesetRecord> = Vec::new();
     let mut renamed_from = None;
     let mut scanned = 0;
-    while entries.len() < limit.max(1) && scanned < max_scan.max(1) {
-        // 候选被截断时，低于最后一个候选代数的部分留到下一页（下一页会重新读取索引）
-        if let (Some((_, true, floor)), Some((generation, _))) = (&candidates, queue.peek())
-            && generation < floor
-        {
-            break;
+
+    let enqueue_parent =
+        |queue: &mut BinaryHeap<(u64, ObjectId)>, queued: &mut HashSet<ObjectId>, generation: u64, id: ObjectId| {
+            if queued.insert(id) {
+                queue.push((generation, id));
+            }
+        };
+
+    while (entries.len() + deferred_records.len()) < limit && scanned < max_scan {
+        let Some(&(top_gen, _)) = queue.peek() else { break };
+        if let Some(idx) = &mut path_index {
+            idx.ensure_covers(top_gen).await?;
+            if idx.exhausted_at(top_gen) {
+                queue.clear();
+                break;
+            }
         }
         let Some((_, id)) = queue.pop() else { break };
         scanned += 1;
         let record = g.get(id).await?.clone();
         let below = record.generation.saturating_sub(1);
-        for p in &record.parents {
-            if queued.insert(*p) {
-                queue.push((g.get_below(*p, below).await?.generation, *p));
+
+        // Path-filtered indexed fast path: TREESAME merge pruning + first-parent skip-list jump.
+        if let (Some(p), Some(idx)) = (path, &path_index) {
+            if !idx.set.contains(&id) {
+                match idx.jump_fp_chain(&mut g, &record, &mut scanned, max_scan).await? {
+                    JumpResult::Hit(generation, cand) => enqueue_parent(&mut queue, &mut queued, generation, cand),
+                    JumpResult::Exhausted => {}
+                    JumpResult::BelowFloor(target) => {
+                        enqueue_parent(&mut queue, &mut queued, target.generation, target.id);
+                    }
+                    JumpResult::Budget(target) => {
+                        enqueue_parent(&mut queue, &mut queued, target.generation, target.id);
+                        break;
+                    }
+                    JumpResult::Fallback => {
+                        if let Some(fp) = record.first_parent() {
+                            let pgen = g.get_below(fp, below).await?.generation;
+                            enqueue_parent(&mut queue, &mut queued, pgen, fp);
+                        }
+                    }
+                }
+                continue;
             }
-        }
-        let wanted = match (&candidates, path) {
-            (None, None) => true,
-            (Some((set, _, _)), _) => set.contains(&id),
-            (None, Some(_)) => false,
-        };
-        if wanted {
-            entries.push(LogEntry {
-                record,
-                changeset: load_changeset(blobs, id).await?,
-            });
-        } else if candidates.is_none()
-            && let Some(p) = path
-        {
-            let changeset = load_changeset(blobs, id).await?;
-            if touches(&changeset, p) {
+
+            // `id` touched `p` relative to its first parent.
+            if record.parents.len() > 1 {
+                if let Some(side) = side_with_same(&mut g, blobs, &record, p).await? {
+                    // Merge took `p` unchanged from `side`: skip merge and follow only `side`.
+                    let pgen = g.get(side).await?.generation;
+                    enqueue_parent(&mut queue, &mut queued, pgen, side);
+                    continue;
+                }
+                g.prefetch_ids(&record.parents).await?;
+                for &parent in &record.parents {
+                    let pgen = g.get(parent).await?.generation;
+                    enqueue_parent(&mut queue, &mut queued, pgen, parent);
+                }
+                if !follow {
+                    deferred_records.push(record);
+                }
+                continue;
+            }
+
+            if let Some(fp) = record.first_parent() {
+                let pgen = g.get(fp).await?.generation;
+                enqueue_parent(&mut queue, &mut queued, pgen, fp);
+            }
+            if follow {
+                let changeset = load_changeset(blobs, id).await?;
+                renamed_from = follow::renamed_from(&mut g, blobs, id, &changeset, p, true).await?;
                 entries.push(LogEntry { record, changeset });
+                if renamed_from.is_some() {
+                    break;
+                }
+            } else {
+                deferred_records.push(record);
             }
+            continue;
         }
-        // As git's history simplification: a merge that took `path` as one of the other parents
-        // had it changed nothing there itself; that parent's commits show the change
-        if let (Some(p), Some(e)) = (path, entries.last())
-            && e.record.id == id
-            && e.record.parents.len() > 1
-            && same_as_a_side(&mut g, blobs, &e.record, p).await?
-        {
-            entries.pop();
-        }
-        // git log --follow shows no merges: it diffs only commits with one parent
-        if let (true, Some(e)) = (follow, entries.last())
-            && e.record.id == id
-            && e.record.parents.len() > 1
-        {
-            entries.pop();
-        }
-        if let (true, Some(p), Some(e)) = (follow, path, entries.last())
-            && e.record.id == id
-        {
-            renamed_from = follow::renamed_from(&mut g, blobs, id, &e.changeset, p, true).await?;
+
+        // Unfiltered log or legacy unindexed path-filtered fallback.
+        if let Some(p) = path {
+            let changeset = load_changeset(blobs, id).await?;
+            if !touches(&changeset, p) {
+                if let Some(fp) = record.first_parent() {
+                    let pgen = g.get_below(fp, below).await?.generation;
+                    enqueue_parent(&mut queue, &mut queued, pgen, fp);
+                }
+                continue;
+            }
+            if record.parents.len() > 1 {
+                if let Some(side) = side_with_same(&mut g, blobs, &record, p).await? {
+                    let pgen = g.get_below(side, below).await?.generation;
+                    enqueue_parent(&mut queue, &mut queued, pgen, side);
+                    continue;
+                }
+                for &parent in &record.parents {
+                    let pgen = g.get_below(parent, below).await?.generation;
+                    enqueue_parent(&mut queue, &mut queued, pgen, parent);
+                }
+                if !follow {
+                    entries.push(LogEntry { record, changeset });
+                }
+                continue;
+            }
+            if let Some(fp) = record.first_parent() {
+                let pgen = g.get_below(fp, below).await?.generation;
+                enqueue_parent(&mut queue, &mut queued, pgen, fp);
+            }
+            if follow {
+                renamed_from = follow::renamed_from(&mut g, blobs, id, &changeset, p, true).await?;
+            }
+            entries.push(LogEntry { record, changeset });
             if renamed_from.is_some() {
                 break;
             }
+        } else {
+            for &parent in &record.parents {
+                let pgen = g.get_below(parent, below).await?.generation;
+                enqueue_parent(&mut queue, &mut queued, pgen, parent);
+            }
+            deferred_records.push(record);
         }
     }
+
+    if renamed_from.is_none()
+        && let (Some(idx), Some(&(top_gen, _))) = (&path_index, queue.peek())
+        && idx.exhausted_at(top_gen)
+    {
+        queue.clear();
+    }
+
+    if !deferred_records.is_empty() {
+        let ids: Vec<ObjectId> = deferred_records.iter().map(|r| r.id).collect();
+        let changesets = load_changesets(blobs, &ids).await?;
+        entries.extend(
+            deferred_records
+                .into_iter()
+                .zip(changesets)
+                .map(|(record, changeset)| LogEntry { record, changeset }),
+        );
+    }
+
     let next = if queue.is_empty() {
         None
     } else {
@@ -839,11 +1179,29 @@ pub(crate) mod tests {
                 .await
                 .expect("log");
             assert_eq!(ids(&page), vec![a], "indexed={indexed}");
-            let page = log(&b.store, &b.store, REPO, &[n], Some("docs"), 1, 1000)
+
+            // Real-tree diamond where merge m carries docs/ from side branch e:
+            // TREESAME merge simplification skips m and follows e -> d.
+            let mut r = blame::tests::Repo::with_index(indexed).await;
+            let ra = r.commit(&[], &[("root.txt", Some("r"))]).await;
+            let rbb = r.commit(&[ra], &[("src/b.rs", Some("b"))]).await;
+            let rc = r.commit(&[rbb], &[("src/c.rs", Some("c"))]).await;
+            let rd = r.commit(&[rbb], &[("docs/d.md", Some("d"))]).await;
+            let re = r.commit(&[rd], &[("docs/e.md", Some("e"))]).await;
+            let rm = r
+                .commit(&[rc, re], &[("docs/d.md", Some("d")), ("docs/e.md", Some("e"))])
+                .await;
+            let rn = r.commit(&[rm], &[("src/n.rs", Some("n"))]).await;
+            let page = log(&r.store, &r.store, REPO, &[rn], Some("docs"), 1, 1000)
                 .await
                 .expect("log");
-            assert_eq!(page.entries.len(), 1, "page size respected, indexed={indexed}");
-            assert!(page.next.is_some());
+            assert_eq!(ids(&page), vec![re], "page size respected, indexed={indexed}");
+            let next = page.next.expect("more docs commits");
+            let page2 = log(&r.store, &r.store, REPO, &next, Some("docs"), 10, 1000)
+                .await
+                .expect("log page 2");
+            assert_eq!(ids(&page2), vec![rd], "indexed={indexed}");
+            assert_eq!(page2.next, None);
         }
         let (b, [_a, _bb, c, _d, _e, _m, n]) = diamond().await;
         let page = log(&b.store, &b.store, REPO, &[n], Some("src/c.rs/deeper"), 100, 1000)
@@ -877,7 +1235,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn log_scan_budget_returns_partial_page() {
-        let (b, [_a, _bb, _c, _d, _e, _m, n]) = diamond().await;
+        // Unindexed linear scan stops after max_scan commits and resumes via page_token.
+        let (b, [_a, _bb, _c, _d, _e, _m, n]) = diamond_with(false).await;
         let page = log(&b.store, &b.store, REPO, &[n], Some("root.txt"), 100, 3)
             .await
             .expect("log");
@@ -887,6 +1246,249 @@ pub(crate) mod tests {
             .await
             .expect("log");
         assert_eq!(page.entries.len(), 1);
+
+        // Indexed log also honors max_scan when probing off-branch candidates and still makes progress.
+        let mut b = Builder::new().await;
+        let base = b.commit(&[], &["target/file.rs"]).await;
+        let mut main = base;
+        for _ in 0..15 {
+            main = b.commit(&[main], &["other/file.rs"]).await;
+        }
+        let mut side = base;
+        for _ in 0..10 {
+            side = b.commit(&[side], &["target/file.rs"]).await;
+        }
+        let _ = side;
+        let mut start = vec![main];
+        let mut got = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = log(&b.store, &b.store, REPO, &start, Some("target"), 10, 3)
+                .await
+                .expect("log");
+            pages += 1;
+            got.extend(ids(&page));
+            match page.next {
+                Some(next) => start = next,
+                None => break,
+            }
+            assert!(pages < 20, "must make strict forward progress");
+        }
+        assert_eq!(got, vec![base]);
+        assert!(pages >= 2, "budgeted off-branch probes split across pages");
+    }
+
+    /// Counting BlobStore wrapper to verify indexed path logs never fall back to scanning blobs.
+    struct CountingBlobs {
+        inner: std::sync::Arc<MemStore>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CountingBlobs {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.get(id).await
+        }
+        async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+            self.reads.fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
+            self.inner.get_many(ids).await
+        }
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    /// Stitched monorepo shape: repo A has 180 commits on first-parent, repo B (5 commits) is
+    /// merged as a side parent, followed by 30 more commits on repo A.
+    /// `log -- repo_b` must prune all 210 unrelated commits of repo A and terminate early.
+    #[tokio::test]
+    async fn log_dir_prunes_treesame_merges_and_skips_unrelated_history() {
+        let mut r = blame::tests::Repo::new().await;
+        let mut a = r.commit(&[], &[("repo_a/f.txt", Some("0"))]).await;
+        for i in 1..180 {
+            a = r.commit(&[a], &[("repo_a/f.txt", Some(&format!("{i}")))]).await;
+        }
+        let mut b_commits = Vec::new();
+        let mut b = r.commit(&[], &[("repo_b/sub/x.go", Some("b0"))]).await;
+        b_commits.push(b);
+        for i in 1..5 {
+            b = r.commit(&[b], &[("repo_b/sub/x.go", Some(&format!("b{i}")))]).await;
+            b_commits.push(b);
+        }
+        // Stitch merge: parents = [a, b], delta relative to a brings in repo_b/sub/x.go
+        let mut tip = r.commit(&[a, b], &[("repo_b/sub/x.go", Some("b4"))]).await;
+        for i in 180..210 {
+            tip = r.commit(&[tip], &[("repo_a/f.txt", Some(&format!("{i}")))]).await;
+        }
+
+        let store = std::sync::Arc::new(r.store);
+        let blobs = CountingBlobs {
+            inner: std::sync::Arc::clone(&store),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let page = log(store.as_ref(), &blobs, REPO, &[tip], Some("repo_b/sub"), 20, 10_000)
+            .await
+            .expect("log");
+        let want: Vec<ObjectId> = b_commits.into_iter().rev().collect();
+        assert_eq!(ids(&page), want);
+        assert_eq!(page.next, None, "early termination after all 5 commits");
+        // Only the 5 matched changesets + a handful of tree lookups for the stitch merge
+        let reads = blobs.reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            reads < 25,
+            "expected < 25 blob reads (5 changesets + stitch merge trees), got {reads}"
+        );
+    }
+
+    /// Low-commit directory and nonexistent path on an indexed repo must terminate immediately
+    /// without falling back to decoding unrelated changeset blobs.
+    #[tokio::test]
+    async fn log_low_commit_dir_and_missing_path_terminate_early_without_blob_scan() {
+        let mut b = Builder::new().await;
+        let mut tip = b.commit(&[], &["app/main.rs"]).await;
+        let mut rare = Vec::new();
+        for i in 1..200 {
+            if i == 50 || i == 150 {
+                tip = b.commit(&[tip], &["rare/sub/file.rs"]).await;
+                rare.push(tip);
+            } else {
+                tip = b.commit(&[tip], &["app/main.rs"]).await;
+            }
+        }
+        let store = std::sync::Arc::new(b.store);
+        let blobs = CountingBlobs {
+            inner: std::sync::Arc::clone(&store),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let page = log(store.as_ref(), &blobs, REPO, &[tip], Some("rare/sub"), 20, 10_000)
+            .await
+            .expect("rare dir");
+        rare.reverse();
+        assert_eq!(ids(&page), rare);
+        assert_eq!(page.next, None);
+        assert_eq!(
+            blobs.reads.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only the 2 matching changeset blobs are read"
+        );
+
+        let blobs = CountingBlobs {
+            inner: std::sync::Arc::clone(&store),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let miss = log(store.as_ref(), &blobs, REPO, &[tip], Some("does/not/exist"), 20, 10_000)
+            .await
+            .expect("missing");
+        assert!(miss.entries.is_empty());
+        assert_eq!(miss.next, None);
+        assert_eq!(
+            blobs.reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nonexistent path on an indexed repo reads zero blobs"
+        );
+    }
+
+    /// Unmerged branches with many higher-generation commits touching `dir/` must not hide or
+    /// duplicate commits on `main`, even across small pages and small candidate batches.
+    #[tokio::test]
+    async fn log_dir_skips_unmerged_branch_candidates_and_paginates_cleanly() {
+        let mut b = Builder::new().await;
+        let mut main = b.commit(&[], &["dir/f.rs"]).await;
+        let mut expected = vec![main];
+        for i in 1..=80 {
+            if i % 4 == 0 {
+                main = b.commit(&[main], &["dir/f.rs"]).await;
+                expected.push(main);
+            } else {
+                main = b.commit(&[main], &["other/x.rs"]).await;
+            }
+        }
+        // Unmerged side branch with 120 commits touching dir/ at higher generations
+        let mut side = main;
+        for _ in 0..120 {
+            side = b.commit(&[side], &["dir/side.rs"]).await;
+        }
+        let _ = side;
+        expected.reverse();
+
+        let mut start = vec![main];
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            let page = log_with(&b.store, &b.store, REPO, &start, Some("dir"), false, 7, 1000, 8)
+                .await
+                .expect("log");
+            assert!(page.entries.len() <= 7);
+            got.extend(ids(&page));
+            match page.next {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+        assert_eq!(got, expected);
+    }
+
+    /// A merge that combines changes to a directory from both sides is kept and both parents
+    /// are traversed.
+    #[tokio::test]
+    async fn log_dir_keeps_nontrivial_merge_and_both_sides() {
+        let mut r = blame::tests::Repo::new().await;
+        let base = r
+            .commit(&[], &[("dir/a.txt", Some("0")), ("dir/b.txt", Some("0"))])
+            .await;
+        let left = r.commit(&[base], &[("dir/a.txt", Some("1"))]).await;
+        let right = r.commit(&[base], &[("dir/b.txt", Some("1"))]).await;
+        let merge = r.commit(&[left, right], &[("dir/b.txt", Some("1"))]).await;
+        let page = log(&r.store, &r.store, REPO, &[merge], Some("dir"), 10, 1000)
+            .await
+            .expect("log");
+        let got = ids(&page);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], merge);
+        assert!(got[1..3].contains(&left) && got[1..3].contains(&right));
+        assert_eq!(got[3], base);
+        assert_eq!(page.next, None);
+    }
+
+    #[tokio::test]
+    async fn fp_ancestor_at_or_below_gen_matches_linear_walk() {
+        let mut b = Builder::new().await;
+        let mut chain = vec![b.commit(&[], &["f"]).await];
+        for i in 0..100 {
+            let tip = *chain.last().expect("tip");
+            if i % 10 == 5 {
+                // Side branch with higher generation creates a generation jump on first-parent chain
+                let mut side = tip;
+                for _ in 0..5 {
+                    side = b.commit(&[side], &["side"]).await;
+                }
+                chain.push(b.commit(&[tip, side], &["f"]).await);
+            } else {
+                chain.push(b.commit(&[tip], &["f"]).await);
+            }
+        }
+        let tip = *chain.last().expect("tip");
+        let mut g = Graph::new(&b.store, REPO);
+        let mut gens = Vec::new();
+        for &id in &chain {
+            gens.push((g.get(id).await.expect("rec").generation, id));
+        }
+        let max_g = gens.last().expect("last").0;
+        for target in 0..=(max_g + 2) {
+            let want = gens
+                .iter()
+                .rev()
+                .find(|&&(gen_val, _)| gen_val <= target)
+                .map(|&(_, id)| id);
+            let got = fp_ancestor_at_or_below_gen(&mut g, tip, target)
+                .await
+                .expect("ok")
+                .map(|r| r.id);
+            assert_eq!(got, want, "target_gen={target}");
+        }
     }
 
     #[tokio::test]

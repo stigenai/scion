@@ -583,6 +583,66 @@ pub async fn history_index<S: MetaStore + ?Sized>(s: &S) {
         s.changesets_below("nope", 1, 1).await,
         Err(Error::RepoNotFound(_))
     ));
+
+    // path_commits: directory index, exact files, strict ancestor files, and indexed flag
+    let empty_unindexed = s.path_commits("hist/b", "src", 10, 10).await.expect("unindexed");
+    assert!(empty_unindexed.commits.is_empty() && !empty_unindexed.indexed);
+
+    let dir_commits = s.path_commits("hist/a", "src", 10, 10).await.expect("dir commits");
+    assert!(dir_commits.indexed);
+    assert_eq!(
+        dir_commits.commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)],
+        "commit 2 touched two files under src/ and collapses to one entry"
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/b", 10, 10)
+            .await
+            .expect("nested dir")
+            .commits,
+        vec![(cs(2), 2)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/a.rs", 10, 10)
+            .await
+            .expect("file")
+            .commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/a.rs/deeper", 10, 10)
+            .await
+            .expect("ancestor file")
+            .commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src", 2, 1).await.expect("limit").commits,
+        vec![(cs(2), 2)]
+    );
+    let miss = s.path_commits("hist/a", "nope", 10, 10).await.expect("missing path");
+    assert!(miss.commits.is_empty() && miss.indexed);
+    assert!(matches!(
+        s.path_commits("nope", "src", 1, 1).await,
+        Err(Error::RepoNotFound(_))
+    ));
+
+    // get_changesets batch lookup
+    let ghost = cs(99);
+    let batch = s
+        .get_changesets("hist/a", &[cs(1), cs(3), ghost, cs(1)])
+        .await
+        .expect("batch");
+    let mut got_ids: Vec<ObjectId> = batch.into_iter().map(|r| r.id).collect();
+    got_ids.sort();
+    let mut want_ids = vec![cs(1), cs(3)];
+    want_ids.sort();
+    assert_eq!(got_ids, want_ids);
+    assert!(s.get_changesets("hist/a", &[]).await.expect("empty").is_empty());
+    assert!(matches!(
+        s.get_changesets("nope", &[cs(1)]).await,
+        Err(Error::RepoNotFound(_))
+    ));
 }
 
 /// 第一父提交链跳表：线性历史上 fp_skip 的深度与跳跃指针满足 skew-binary 规则。
