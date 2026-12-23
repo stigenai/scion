@@ -529,6 +529,10 @@ async fn save(meta: &dyn MetaStore, repo: &str, intro: &ObjectId, path: &str, li
 }
 
 #[cfg(test)]
+#[path = "blame_cost.rs"]
+mod cost;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use bytes::Bytes;
@@ -536,7 +540,7 @@ pub(crate) mod tests {
     use scion_store::{ChangesetRecord, MemStore};
     use std::collections::BTreeMap;
 
-    const REPO: &str = "r";
+    pub(crate) const REPO: &str = "r";
 
     pub(crate) struct Repo {
         pub(crate) store: MemStore,
