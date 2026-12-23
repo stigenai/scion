@@ -777,6 +777,17 @@ impl MetaStore for MemStore {
         Ok(out)
     }
 
+    async fn changeset_ids_in_range(&self, repo: &str, lower: &ObjectId, upper: &ObjectId) -> Result<Vec<ObjectId>> {
+        let inner = self.read()?;
+        Ok(repo_ref(&inner, repo)?
+            .changesets
+            .keys()
+            .filter(|&id| lower <= id && id <= upper)
+            .take(2)
+            .copied()
+            .collect())
+    }
+
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         let inner = self.read()?;
         let mut recs: Vec<_> = repo_ref(&inner, repo)?
