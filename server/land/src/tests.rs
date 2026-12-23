@@ -805,6 +805,15 @@ impl MetaStore for Hooked {
     async fn list_refs(&self, r: &str) -> scion_store::Result<Vec<(String, scion_store::RefState)>> {
         self.inner.list_refs(r).await
     }
+    async fn changeset_ids_in_range(
+        &self,
+        repo: &str,
+        lower: &ObjectId,
+        upper: &ObjectId,
+    ) -> scion_store::Result<Vec<ObjectId>> {
+        self.inner.changeset_ids_in_range(repo, lower, upper).await
+    }
+
     async fn changesets_below(
         &self,
         r: &str,
@@ -1674,6 +1683,15 @@ async fn fast_forward_land_skips_empty_persist_and_batches_record_reads() {
         async fn list_refs(&self, repo: &str) -> StoreResult<Vec<(String, RefState)>> {
             self.inner.list_refs(repo).await
         }
+        async fn changeset_ids_in_range(
+            &self,
+            repo: &str,
+            lower: &ObjectId,
+            upper: &ObjectId,
+        ) -> StoreResult<Vec<ObjectId>> {
+            self.inner.changeset_ids_in_range(repo, lower, upper).await
+        }
+
         async fn changesets_below(
             &self,
             repo: &str,

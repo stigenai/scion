@@ -2033,6 +2033,15 @@ mod tests {
             self.tick();
             self.inner.list_refs(repo).await
         }
+        async fn changeset_ids_in_range(
+            &self,
+            repo: &str,
+            lower: &ObjectId,
+            upper: &ObjectId,
+        ) -> scion_store::Result<Vec<ObjectId>> {
+            self.inner.changeset_ids_in_range(repo, lower, upper).await
+        }
+
         async fn changesets_below(
             &self,
             repo: &str,

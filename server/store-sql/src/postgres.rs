@@ -1522,6 +1522,22 @@ impl MetaStore for PgMetaStore {
             .map(record_from_row)
             .collect()
     }
+    async fn changeset_ids_in_range(&self, repo: &str, lower: &ObjectId, upper: &ObjectId) -> Result<Vec<ObjectId>> {
+        let repo_id = self.repo_id(repo).await?;
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT cs_id FROM changesets WHERE repo_id = $1 AND cs_id >= $2 AND cs_id <= $3 LIMIT 2",
+        )
+        .bind(repo_id)
+        .bind(lower.to_bytes().to_vec())
+        .bind(upper.to_bytes().to_vec())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("find changeset IDs", e))?
+        .iter()
+        .map(|id| id_from_db(id))
+        .collect()
+    }
+
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         type Row = (
             Option<Vec<u8>>,

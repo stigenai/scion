@@ -190,6 +190,10 @@ impl MetaStore for CachedMeta {
         self.inner.list_refs(repo).await
     }
 
+    async fn changeset_ids_in_range(&self, repo: &str, lower: &ObjectId, upper: &ObjectId) -> Result<Vec<ObjectId>> {
+        self.inner.changeset_ids_in_range(repo, lower, upper).await
+    }
+
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         let recs = self.inner.changesets_below(repo, max_generation, limit).await?;
         for r in &recs {
@@ -628,6 +632,15 @@ mod tests {
         async fn list_refs(&self, repo: &str) -> Result<Vec<(String, RefState)>> {
             self.inner.list_refs(repo).await
         }
+        async fn changeset_ids_in_range(
+            &self,
+            repo: &str,
+            lower: &ObjectId,
+            upper: &ObjectId,
+        ) -> Result<Vec<ObjectId>> {
+            self.inner.changeset_ids_in_range(repo, lower, upper).await
+        }
+
         async fn changesets_below(
             &self,
             repo: &str,

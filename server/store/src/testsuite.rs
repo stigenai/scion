@@ -359,6 +359,53 @@ pub async fn changesets_and_refs<S: MetaStore + ?Sized>(s: &S) {
     );
     assert_eq!(s.list_refs("cs/b").await, Ok(vec![]));
     assert!(matches!(s.list_refs("nope").await, Err(Error::RepoNotFound(_))));
+
+    let [low, middle, high, adjacent] = [1, 2, 3, 4].map(|last| {
+        let mut digest = [255; 32];
+        digest[31] = last;
+        ObjectId::new(root.id.algo(), ObjectKind::Changeset, digest)
+    });
+    for (repo, id) in [("cs/b", high), ("cs/a", adjacent)] {
+        s.put_changeset(repo, &ChangesetRecord { id, ..root.clone() })
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.changeset_ids_in_range("cs/a", &low, &high).await, Ok(vec![]));
+    s.put_changeset(
+        "cs/a",
+        &ChangesetRecord {
+            id: low,
+            ..root.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.changeset_ids_in_range("cs/a", &low, &high).await, Ok(vec![low]));
+    s.put_changeset(
+        "cs/a",
+        &ChangesetRecord {
+            id: high,
+            ..root.clone()
+        },
+    )
+    .await
+    .unwrap();
+    let mut ids = s.changeset_ids_in_range("cs/a", &low, &high).await.unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [low, high]);
+    s.put_changeset("cs/a", &ChangesetRecord { id: middle, ..root })
+        .await
+        .unwrap();
+    let ids = s.changeset_ids_in_range("cs/a", &low, &high).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    for id in [low, middle, high] {
+        assert_eq!(s.changeset_ids_in_range("cs/a", &id, &id).await, Ok(vec![id]));
+    }
+    assert!(matches!(
+        s.changeset_ids_in_range("nope", &low, &high).await,
+        Err(Error::RepoNotFound(_))
+    ));
 }
 
 /// 派生数据：按 (kind, version, key) 存取，幂等，仓库隔离。

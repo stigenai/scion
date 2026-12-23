@@ -280,6 +280,9 @@ pub trait MetaStore: Send + Sync + 'static {
 
     async fn get_changeset(&self, repo: &str, id: &ObjectId) -> Result<Option<ChangesetRecord>>;
 
+    /// Return up to two distinct changeset IDs within the inclusive bounds in this repository.
+    async fn changeset_ids_in_range(&self, repo: &str, lower: &ObjectId, upper: &ObjectId) -> Result<Vec<ObjectId>>;
+
     /// Batch lookup of changeset records by id. Missing ids are omitted; order is unspecified.
     async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
         if ids.is_empty() {

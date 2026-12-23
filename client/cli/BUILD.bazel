@@ -55,6 +55,7 @@ _TESTING_API_TESTS = [
     "cli",
     "relative_config",
     "saved_endpoint",
+    "short_revision",
 ]
 
 [
@@ -95,6 +96,7 @@ _TESTING_API_TESTS = [
         "oplog",
         "relative_config",
         "saved_endpoint",
+        "short_revision",
         "workspace",
     ]
 ]
