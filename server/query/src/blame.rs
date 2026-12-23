@@ -11,6 +11,7 @@
 //! the old path's blame there.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use scion_object::{EntryMode, ObjectId, Tree};
@@ -50,6 +51,62 @@ impl TreeSource for Trees<'_> {
             .map_err(|e| TreeError::Storage(e.to_string()))?
             .ok_or_else(|| TreeError::BadTree(*id, "not found".into()))?;
         Tree::decode(&bytes).map_err(|e| TreeError::BadTree(*id, e.to_string()))
+    }
+}
+
+/// A change of one path: the commit, its generation, and whether it deleted the path.
+#[derive(Clone, Copy)]
+struct Candidate {
+    cs: ObjectId,
+    generation: u64,
+    deleted: bool,
+}
+
+/// State of one `blame` call, shared by the calls that it makes for other parents and other
+/// paths: one commit graph and one path history for each path.
+struct Ctx<'a> {
+    meta: &'a dyn MetaStore,
+    blobs: &'a dyn BlobStore,
+    repo: &'a str,
+    g: Graph<'a>,
+    /// Generation of the requested commit. No commit that this request reaches is above it.
+    top: u64,
+    history: HashMap<String, Arc<[Candidate]>>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(meta: &'a dyn MetaStore, blobs: &'a dyn BlobStore, repo: &'a str, g: Graph<'a>, top: u64) -> Self {
+        Self {
+            meta,
+            blobs,
+            repo,
+            g,
+            top,
+            history: HashMap::new(),
+        }
+    }
+
+    /// The changes of `path` up to `self.top`, from new to old. The index is read once for each
+    /// path. The history must reach `self.top`: a later call can ask for a commit that is higher
+    /// than the commit of the first call.
+    async fn history(&mut self, path: &str) -> Result<Arc<[Candidate]>> {
+        if let Some(h) = self.history.get(path) {
+            return Ok(h.clone());
+        }
+        let rows: Arc<[Candidate]> = self
+            .meta
+            .path_history(self.repo, path, self.top, usize::MAX >> 1)
+            .await?
+            .into_iter()
+            .filter(|e| e.path == path)
+            .map(|e| Candidate {
+                cs: e.cs,
+                generation: e.generation,
+                deleted: e.deleted,
+            })
+            .collect();
+        self.history.insert(path.to_owned(), rows.clone());
+        Ok(rows)
     }
 }
 
@@ -206,29 +263,25 @@ fn adopt(old: &[u8], old_lines: &[ObjectId], new: &[u8], lines: &mut [ObjectId],
 /// When `merge` (which introduced the version `data`) has more parents than the first, the lines
 /// blamed on it that one of them already had keep that parent's blame. Boxed: it recurses into
 /// [`blame`].
-#[allow(clippy::too_many_arguments)]
 fn from_other_parents<'a>(
-    meta: &'a dyn MetaStore,
-    blobs: &'a dyn BlobStore,
-    g: &'a mut Graph<'_>,
-    trees: &'a Trees<'_>,
-    repo: &'a str,
+    ctx: &'a mut Ctx<'_>,
     merge: ObjectId,
     path: &'a str,
     data: &'a [u8],
     lines: &'a mut [ObjectId],
 ) -> Boxed<'a, ()> {
     Box::pin(async move {
-        let parents = g.get(merge).await?.parents.clone();
+        let trees = Trees(ctx.blobs);
+        let parents = ctx.g.get(merge).await?.parents.clone();
         for p in parents.iter().skip(1) {
             if !lines.contains(&merge) {
                 break;
             }
-            let Some(blob) = file_at(g, trees, *p, path).await? else {
+            let Some(blob) = file_at(&mut ctx.g, &trees, *p, path).await? else {
                 continue;
             };
-            let side = blame(meta, blobs, repo, *p, path).await?;
-            let old = content(blobs, &blob).await?;
+            let side = blame_in(ctx, *p, path).await?;
+            let old = content(ctx.blobs, &blob).await?;
             adopt(&old, &side.lines, data, lines, merge);
         }
         Ok(())
@@ -240,24 +293,17 @@ type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>
 
 /// When `cs`, which added `path`, renamed it from another path: that file's content in the first
 /// parent and its blame there. Boxed: it recurses into [`blame`].
-fn renamed<'a>(
-    meta: &'a dyn MetaStore,
-    blobs: &'a dyn BlobStore,
-    g: &'a mut Graph<'_>,
-    repo: &'a str,
-    cs: ObjectId,
-    path: &'a str,
-) -> Boxed<'a, Option<(Vec<u8>, Vec<ObjectId>)>> {
+fn renamed<'a>(ctx: &'a mut Ctx<'_>, cs: ObjectId, path: &'a str) -> Boxed<'a, Option<(Vec<u8>, Vec<ObjectId>)>> {
     Box::pin(async move {
-        let Some(parent) = g.get(cs).await?.first_parent() else {
+        let Some(parent) = ctx.g.get(cs).await?.first_parent() else {
             return Ok(None);
         };
-        let changeset = crate::load_changeset(blobs, cs).await?;
-        let Some(old) = crate::follow::renamed_from(g, blobs, cs, &changeset, path, false).await? else {
+        let changeset = crate::load_changeset(ctx.blobs, cs).await?;
+        let Some(old) = crate::follow::renamed_from(&mut ctx.g, ctx.blobs, cs, &changeset, path, false).await? else {
             return Ok(None);
         };
-        let before = blame(meta, blobs, repo, parent, &old).await?;
-        Ok(Some((content(blobs, &before.blob).await?, before.lines)))
+        let before = blame_in(ctx, parent, &old).await?;
+        Ok(Some((content(ctx.blobs, &before.blob).await?, before.lines)))
     })
 }
 
@@ -292,36 +338,26 @@ async fn first_parent(g: &mut Graph<'_>, id: ObjectId) -> Result<Option<ObjectId
 /// 用 PathHistory 索引收集版本：候选提交按代数从新到旧，用第一父提交链跳表（O(log n)）判断是否在链上，
 /// 只在真正的版本引入处读目录树，不逐个提交往回走。
 /// 索引缺失、深度未知（旧数据）或与实际不一致时返回 None，由调用方退回扫描。
-async fn versions_by_index(
-    meta: &dyn MetaStore,
-    g: &mut Graph<'_>,
-    trees: &Trees<'_>,
-    repo: &str,
-    cs: ObjectId,
-    blob: ObjectId,
-    path: &str,
-) -> Result<Option<Versions>> {
-    let top = g.get(cs).await?.generation;
-    // 按代数从高到低（path_history 已排序）
-    let candidates: Vec<(ObjectId, bool)> = meta
-        .path_history(repo, path, top, usize::MAX >> 1)
-        .await?
-        .into_iter()
-        .filter(|e| e.path == path)
-        .map(|e| (e.cs, e.deleted))
-        .collect();
+async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path: &str) -> Result<Option<Versions>> {
+    let (meta, repo) = (ctx.meta, ctx.repo);
+    let trees = Trees(ctx.blobs);
+    let generation = ctx.g.get(cs).await?.generation;
+    // 按代数从高到低（path_history 已排序）；只取不高于 cs 的部分
+    let history = ctx.history(path).await?;
+    let candidates = &history[history.partition_point(|c| c.generation > generation)..];
+    let g = &mut ctx.g;
     if candidates.is_empty() {
         return Ok(None);
     }
     // 在 `from` 的第一父提交链上、从下标 `start` 起的第一个候选
     async fn next_on_chain(
         g: &mut Graph<'_>,
-        candidates: &[(ObjectId, bool)],
+        candidates: &[Candidate],
         start: usize,
         from: ObjectId,
     ) -> Result<Option<Option<usize>>> {
-        for (i, (c, _)) in candidates.iter().enumerate().skip(start) {
-            match on_first_parent_chain(g, from, *c).await {
+        for (i, c) in candidates.iter().enumerate().skip(start) {
+            match on_first_parent_chain(g, from, c.cs).await {
                 Ok(Some(true)) => return Ok(Some(Some(i))),
                 Ok(Some(false)) => {}
                 Ok(None) => return Ok(None),
@@ -337,13 +373,13 @@ async fn versions_by_index(
     // versions[..probed] 已查过缓存
     let mut probed = 0;
     let mut blob = blob;
-    let mut idx = match next_on_chain(g, &candidates, 0, cs).await? {
+    let mut idx = match next_on_chain(g, candidates, 0, cs).await? {
         Some(Some(i)) => i,
         // 深度未知，或文件存在却没有任何改动记录：索引不可用
         _ => return Ok(None),
     };
     loop {
-        let (intro, deleted) = candidates[idx];
+        let Candidate { cs: intro, deleted, .. } = candidates[idx];
         if deleted {
             return Ok(None);
         }
@@ -358,17 +394,21 @@ async fn versions_by_index(
         let Some(parent) = first_parent(g, intro).await? else {
             break;
         };
-        let older = match next_on_chain(g, &candidates, idx + 1, parent).await? {
+        let older = match next_on_chain(g, candidates, idx + 1, parent).await? {
             Some(Some(i)) => i,
             // 链上更早没有改动：文件在 intro 之前不存在
             Some(None) => break,
             None => return Ok(None),
         };
-        let (y, y_deleted) = candidates[older];
+        let Candidate {
+            cs: y,
+            deleted: y_deleted,
+            ..
+        } = candidates[older];
         if y_deleted {
             break;
         }
-        match file_at(g, trees, y, path).await? {
+        match file_at(g, &trees, y, path).await? {
             Some(b) => blob = b,
             None => return Ok(None),
         }
@@ -454,8 +494,16 @@ pub async fn blame(
     path: &str,
 ) -> Result<BlameResult> {
     let mut g = Graph::new(meta, repo);
+    let top = g.get(cs).await?.generation;
+    let mut ctx = Ctx::new(meta, blobs, repo, g, top);
+    blame_in(&mut ctx, cs, path).await
+}
+
+/// `blame` inside one request: the calls for other parents and other paths share `ctx`.
+async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameResult> {
+    let (meta, blobs, repo) = (ctx.meta, ctx.blobs, ctx.repo);
     let trees = Trees(blobs);
-    let root = g.get(cs).await?.root_tree;
+    let root = ctx.g.get(cs).await?.root_tree;
     let entry = lookup(&trees, root, path)
         .await?
         .ok_or_else(|| QueryError::PathNotFound(path.to_owned()))?;
@@ -463,9 +511,9 @@ pub async fn blame(
         return Err(QueryError::NotAFile(path.to_owned()));
     }
 
-    let (mut versions, base) = match versions_by_index(meta, &mut g, &trees, repo, cs, entry.id, path).await? {
+    let (mut versions, base) = match versions_by_index(ctx, cs, entry.id, path).await? {
         Some(v) => v,
-        None => versions_by_scan(meta, &mut g, &trees, repo, cs, entry.id, path).await?,
+        None => versions_by_scan(meta, &mut ctx.g, &trees, repo, cs, entry.id, path).await?,
     };
 
     // 从最老的版本往新计算。只缓存最终版本和每 CHECKPOINT_EVERY 个版本一个检查点：
@@ -479,11 +527,11 @@ pub async fn blame(
     let mut lines = match base {
         Some(lines) => lines,
         None => {
-            let mut lines = match renamed(meta, blobs, &mut g, repo, first_cs, path).await? {
+            let mut lines = match renamed(ctx, first_cs, path).await? {
                 Some((old, old_lines)) => carry(&old, &old_lines, &prev, first_cs),
                 None => vec![first_cs; line_count(&prev)],
             };
-            from_other_parents(meta, blobs, &mut g, &trees, repo, first_cs, path, &prev, &mut lines).await?;
+            from_other_parents(ctx, first_cs, path, &prev, &mut lines).await?;
             lines
         }
     };
@@ -494,18 +542,7 @@ pub async fn blame(
     for (i, (introduced_by, blob)) in iter {
         let data = content(blobs, &blob).await?;
         lines = carry(&prev, &lines, &data, introduced_by);
-        from_other_parents(
-            meta,
-            blobs,
-            &mut g,
-            &trees,
-            repo,
-            introduced_by,
-            path,
-            &data,
-            &mut lines,
-        )
-        .await?;
+        from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
         if i + 1 == total || i % CHECKPOINT_EVERY == 0 {
             save(meta, repo, &introduced_by, path, &lines).await?;
         }

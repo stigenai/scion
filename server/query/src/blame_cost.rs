@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bytes::Bytes;
 use scion_object::ObjectId;
-use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, RedactedBlobs, Redaction};
+use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, PathChange, RedactedBlobs, Redaction};
 
 use super::tests::REPO;
 use super::tests::Repo;
-use super::{QueryError, blame};
+use super::{Ctx, QueryError, blame, blame_in};
+use crate::Graph;
 
 /// A blob store that counts how often each object is read.
 struct Counting {
@@ -127,4 +128,45 @@ async fn a_redacted_version_still_fails() {
         matches!(res, Err(QueryError::Store(scion_store::Error::Redacted { .. }))),
         "{res:?}"
     );
+}
+
+async fn ctx_for<'a>(r: &'a Repo, top: ObjectId) -> Ctx<'a> {
+    let mut g = Graph::new(&r.store, REPO);
+    let top = g.get(top).await.expect("top").generation;
+    Ctx::new(&r.store, &r.store, REPO, g, top)
+}
+
+#[tokio::test]
+async fn path_history_is_read_once_per_request() {
+    let mut r = Repo::new().await;
+    let a = r.commit(&[], &[("f", Some("1\n"))]).await;
+    let b = r.commit(&[a], &[("f", Some("1\n2\n"))]).await;
+    let mut ctx = ctx_for(&r, b).await;
+    let first = ctx.history("f").await.expect("history");
+    assert_eq!(first.len(), 2);
+    let row = [PathChange {
+        path: "f".into(),
+        deleted: false,
+    }];
+    let extra = ObjectId::hash(scion_object::ObjectKind::Changeset, b"extra");
+    r.store.index_paths(REPO, extra, 1, &row).await.expect("index");
+    let second = ctx.history("f").await.expect("history");
+    assert!(Arc::ptr_eq(&first, &second), "the second call reads the index again");
+}
+
+#[tokio::test]
+async fn a_history_loaded_for_a_low_commit_has_the_rows_of_a_higher_sibling() {
+    let mut r = Repo::new().await;
+    let a = r.commit(&[], &[("f", Some("1\n"))]).await;
+    let low = r.commit(&[a], &[("f", Some("1\nlow\n"))]).await;
+    let mut tip = a;
+    for i in 0..3 {
+        tip = r.commit(&[tip], &[("f", Some(&format!("1\nhigh {i}\n")))]).await;
+    }
+    let mut ctx = ctx_for(&r, tip).await;
+    // The first call asks for the low commit. The history must still reach the generation of tip.
+    assert_eq!(blame_in(&mut ctx, low, "f").await.expect("blame").lines.len(), 2);
+    let rows = ctx.history("f").await.expect("history");
+    assert!(rows.iter().any(|c| c.cs == tip), "the history stops at the low commit");
+    assert_eq!(rows.len(), 5);
 }
