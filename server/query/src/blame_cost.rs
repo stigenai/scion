@@ -71,7 +71,11 @@ impl BlobStore for Counting {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             self.count(id);
-            out.push(if self.hidden.contains(id) { None } else { self.inner.get(id).await? });
+            out.push(if self.hidden.contains(id) {
+                None
+            } else {
+                self.inner.get(id).await?
+            });
         }
         Ok(out)
     }
@@ -406,6 +410,59 @@ fn lines(seed: u64, count: usize, alphabet: u64, ending: &str) -> Vec<u8> {
 }
 
 #[test]
+fn batch_ops_match_line_ops() {
+    let big: Vec<Bytes> = (0..20).map(|i| Bytes::from(lines(i, 2500, 400, "\n"))).collect();
+    assert!(big.iter().map(Bytes::len).sum::<usize>() > 256 << 10);
+    let small: Vec<Bytes> = (0..6).map(|i| Bytes::from(lines(i, 30, 10, "\n"))).collect();
+    for (prev, next) in [(Bytes::from_static(b"x\n"), big), (Bytes::new(), small)] {
+        let mut old = prev.clone();
+        let mut serial = Vec::new();
+        for n in &next {
+            serial.push(super::line_ops(&old, n));
+            old = n.clone();
+        }
+        assert_eq!(super::batch_ops(&prev, &next), serial);
+    }
+    assert!(super::batch_ops(&Bytes::new(), &[]).is_empty());
+}
+
+#[test]
+fn tokens_match_similar() {
+    use similar::DiffableStr;
+    let mut cases: Vec<Vec<u8>> = [
+        &b""[..],
+        b"a",
+        b"a\n",
+        b"\n",
+        b"\n\n",
+        b"a\r\nb\r\n",
+        b"a\rb\rc",
+        b"a\r\r\nb",
+        b"a\n\rb",
+        b"a\r",
+        b"\r",
+        b"\r\n\r",
+        b"a\xff\xfe\nb\x80\r\n",
+        "a\u{2028}b\u{85}c\n".as_bytes(),
+        "\u{2028}\r\u{85}\n".as_bytes(),
+    ]
+    .iter()
+    .map(|c| c.to_vec())
+    .collect();
+    for ending in ["\n", "\r\n", "\r"] {
+        cases.push(lines(5, 200, 7, ending));
+    }
+    for case in &cases {
+        assert_eq!(
+            super::tokens(case),
+            case.tokenize_lines(),
+            "{:?}",
+            String::from_utf8_lossy(case)
+        );
+    }
+}
+
+#[test]
 fn line_ops_match_text_diff() {
     let base = |old: &[u8], new: &[u8]| {
         similar::TextDiff::configure()
@@ -431,7 +488,7 @@ fn line_ops_match_text_diff() {
         cases.push((lines(seed, n, alphabet, "\r\n"), lines(seed + 100, n, alphabet, "\r\n")));
     }
     // Cells just below and just above 100,000, and above 4,000,000
-    for n in [316, 317, 2100] {
+    for n in [316, 317, 1000, 2100] {
         cases.push((lines(7, n, 30, "\n"), lines(8, n, 30, "\n")));
     }
     for (old, new) in &cases {

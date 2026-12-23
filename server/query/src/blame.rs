@@ -371,17 +371,39 @@ fn diff_algorithm(old: &[u8], new: &[u8]) -> similar::Algorithm {
     }
 }
 
+/// The lines of `d`, each with its line end: the tokens of `similar`'s `tokenize_lines`. A line
+/// ends at `\n`, `\r\n` or a lone `\r`. It finds the ends with `memchr`: `tokenize_lines` decodes
+/// UTF-8 for each byte, and it is about 2 times slower on code.
+fn tokens(d: &[u8]) -> Vec<&[u8]> {
+    let (mut v, mut start, mut skip) = (Vec::with_capacity(d.len() / 32 + 1), 0, usize::MAX);
+    for i in memchr::memchr2_iter(b'\n', b'\r', d) {
+        if i == skip {
+            continue; // the \n of a \r\n
+        }
+        let mut end = i + 1;
+        if d[i] == b'\r' && d.get(end) == Some(&b'\n') {
+            skip = end;
+            end += 1;
+        }
+        v.push(&d[start..end]);
+        start = end;
+    }
+    if start < d.len() {
+        v.push(&d[start..]);
+    }
+    v
+}
+
 /// The line diff of `old` and `new`: the same ops as the `TextDiff` with [`diff_algorithm`].
-/// A middle part of at most 100,000 cells goes straight to the LCS on the lines: this skips the
-/// hash of all lines. `TextDiff` also diffs the lines of `tokenize_lines` (it divides at a lone
-/// `\r` too), and its LCS and `Compact` only compare lines for equality, so the ops are the
-/// same. [`diff_algorithm`] counts lines divided at `\n` only. Next to a lone `\r` it can count
-/// more or fewer cells than the short path does. The tests found no input where the ops differ.
-/// Myers goes the long way: its heuristics depend on the integer that each line gets.
+/// `TextDiff` diffs the [`tokens`], and its LCS and `Compact` only compare lines for equality.
+/// So a middle part that [`diff_algorithm`] sends to the LCS, or of at most 100,000 cells, goes
+/// straight to the LCS on the tokens: this skips the hash of all lines. [`diff_algorithm`]
+/// counts lines divided at `\n` only. Next to a lone `\r` it can count more or fewer cells than
+/// the short path does. The tests found no input where the ops differ. Myers goes the long way:
+/// its heuristics depend on the integer that each line gets.
 fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
-    use similar::DiffableStr;
     const SHORT_CELLS: usize = 100_000;
-    let (a, b) = (old.tokenize_lines(), new.tokenize_lines());
+    let (a, b) = (tokens(old), tokens(new));
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..]
         .iter()
@@ -389,20 +411,61 @@ fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
         .zip(b[pre..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    if (a.len() - pre - suf).saturating_mul(b.len() - pre - suf) <= SHORT_CELLS {
-        return similar::capture_diff_slices(similar::Algorithm::Lcs, &a, &b);
+    let algorithm = if (a.len() - pre - suf).saturating_mul(b.len() - pre - suf) <= SHORT_CELLS {
+        similar::Algorithm::Lcs
+    } else {
+        diff_algorithm(old, new)
+    };
+    if algorithm == similar::Algorithm::Lcs {
+        return similar::capture_diff_slices(algorithm, &a, &b);
     }
     similar::TextDiff::configure()
-        .algorithm(diff_algorithm(old, new))
+        .algorithm(algorithm)
         .diff_lines(old, new)
         .ops()
         .to_vec()
 }
 
+/// The most threads that [`batch_ops`] uses. One LCS table takes up to 32 MB.
+const DIFF_WORKERS: usize = 3;
+
+/// [`line_ops`] of each version of `next` against the version before it (`prev` for the first).
+/// The ops need only the two contents, so the pairs of a batch run on up to [`DIFF_WORKERS`]
+/// threads. A small batch runs on the current thread.
+fn batch_ops(prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pair = |i: usize| line_ops(if i == 0 { prev } else { &next[i - 1] }, &next[i]);
+    let total: usize = next.iter().map(Bytes::len).sum();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(DIFF_WORKERS)
+        .min(next.len());
+    if workers < 2 || total < 256 << 10 {
+        return (0..next.len()).map(pair).collect();
+    }
+    let slots: Vec<Mutex<Vec<similar::DiffOp>>> = next.iter().map(|_| Mutex::default()).collect();
+    let index = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = index.fetch_add(1, Ordering::Relaxed);
+                    if i >= next.len() {
+                        break;
+                    }
+                    *slots[i].lock().expect("lock") = pair(i);
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().expect("lock")).collect()
+}
+
 /// 由上一版的逐行归属和两个版本的内容，算出新版本的逐行归属。
-fn carry(old: &[u8], old_lines: &[ObjectId], new: &[u8], introduced_by: ObjectId) -> Vec<ObjectId> {
+fn carry(ops: &[similar::DiffOp], old_lines: &[ObjectId], introduced_by: ObjectId) -> Vec<ObjectId> {
     let mut out = Vec::new();
-    for op in line_ops(old, new) {
+    for op in ops {
         match op.tag() {
             similar::DiffTag::Equal => out.extend_from_slice(&old_lines[op.old_range()]),
             similar::DiffTag::Delete => {}
@@ -469,18 +532,17 @@ fn renamed<'a>(ctx: &'a mut Ctx<'_>, cs: ObjectId, path: &'a str) -> Boxed<'a, O
         let Some(old) = crate::follow::renamed_from(&mut ctx.g, ctx.blobs, cs, &changeset, path, false).await? else {
             return Ok(None);
         };
-        let blob = ctx.file_at(parent, &old).await?.ok_or_else(|| QueryError::PathNotFound(old.clone()))?;
+        let blob = ctx
+            .file_at(parent, &old)
+            .await?
+            .ok_or_else(|| QueryError::PathNotFound(old.clone()))?;
         let before = blame_in(ctx, parent, &old, blob).await?;
         Ok(Some((content(ctx.blobs, &before.blob).await?, before.lines)))
     })
 }
 
 fn line_count(data: &[u8]) -> usize {
-    similar::TextDiff::from_lines(&[][..], data)
-        .ops()
-        .iter()
-        .map(|op| op.new_range().len())
-        .sum()
+    tokens(data).len()
 }
 
 /// 各版本 (引入提交, blob)，从新到旧；以及最老那个版本的缓存结果（如果命中缓存）。
@@ -715,7 +777,7 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
         Some(lines) => lines,
         None => {
             let mut lines = match renamed(ctx, first_cs, path).await? {
-                Some((old, old_lines)) => carry(&old, &old_lines, &prev, first_cs),
+                Some((old, old_lines)) => carry(&line_ops(&old, &prev), &old_lines, first_cs),
                 None => vec![first_cs; line_count(&prev)],
             };
             from_other_parents(ctx, first_cs, path, &prev, &mut lines).await?;
@@ -729,7 +791,7 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
     let mut last = (first_cs, first_blob);
     let items: Vec<_> = iter.collect();
     // The next contents are read in one call (a pack reads the blobs of one call together)
-    let mut ahead: VecDeque<Bytes> = VecDeque::new();
+    let mut ahead: VecDeque<(Bytes, Vec<similar::DiffOp>)> = VecDeque::new();
     let mut batch = 1usize;
     for (k, &(i, (introduced_by, blob))) in items.iter().enumerate() {
         if ahead.is_empty() {
@@ -741,13 +803,17 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
                 others.extend(ctx.g.get(*cs).await?.parents.iter().skip(1).copied());
             }
             ctx.prefetch_files(&others, path).await;
-            for (id, got) in ids.iter().zip(blobs.get_many(&ids).await?) {
-                ahead.push_back(got.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
+            let mut got = Vec::with_capacity(ids.len());
+            for (id, bytes) in ids.iter().zip(blobs.get_many(&ids).await?) {
+                got.push(bytes.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
             }
+            // ponytail: blocks the runtime thread for one batch, as carry did; use spawn_blocking if other requests become slow
+            let ops = batch_ops(&prev, &got);
+            ahead.extend(got.into_iter().zip(ops));
         }
-        let data = ahead.pop_front().expect("batch");
+        let (data, ops) = ahead.pop_front().expect("batch");
         batch = (PREFETCH_BYTES / data.len().max(1)).clamp(1, 16);
-        lines = carry(&prev, &lines, &data, introduced_by);
+        lines = carry(&ops, &lines, introduced_by);
         from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
         // Only now: until the other parents are applied, the lines credit the merge
         ctx.memo.put(cache_key(&introduced_by, path), &lines);
@@ -1210,8 +1276,8 @@ pub(crate) mod tests {
     #[test]
     fn carry_and_line_count() {
         let (o, n) = (ObjectId::of_blob(b"o"), ObjectId::of_blob(b"n"));
-        assert_eq!(carry(b"a\nb\n", &[o, o], b"a\nB\nc\n", n), vec![o, n, n]);
-        assert_eq!(carry(b"a\nb\n", &[o, o], b"b\n", n), vec![o]);
+        assert_eq!(carry(&line_ops(b"a\nb\n", b"a\nB\nc\n"), &[o, o], n), vec![o, n, n]);
+        assert_eq!(carry(&line_ops(b"a\nb\n", b"b\n"), &[o, o], n), vec![o]);
         assert_eq!(line_count(b""), 0);
         assert_eq!(line_count(b"a\nb"), 2);
     }
