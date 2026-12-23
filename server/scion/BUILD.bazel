@@ -77,6 +77,28 @@ rust_test(
 )
 
 rust_test(
+    name = "help_env",
+    srcs = ["tests/help_env.rs"],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    data = [":scion"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    rustc_env = {
+        "CARGO_BIN_EXE_scion": "$(rootpath :scion)",
+    },
+    deps = _WORKSPACE_DEPS + _WORKSPACE_DEV_DEPS + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "pq_tls",
     srcs = ["tests/pq_tls.rs"],
     aliases = aliases(
