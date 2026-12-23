@@ -399,13 +399,16 @@ pub(crate) async fn blame(
         }
     }
     let mut out = Vec::with_capacity(commits.len());
-    for id in &commits {
-        let cs = scion_query::load_changeset(blobs, *id).await.map_err(from_query)?;
-        out.push(v1::BlameCommit {
-            changeset_id: id_bytes(id),
-            author: Some(proto_sig(&cs.author)),
-            summary: cs.message.lines().next().unwrap_or_default().to_owned(),
-        });
+    // One read for each 256 commits: a file can credit more than 1,000
+    for ids in commits.chunks(256) {
+        let changesets = scion_query::load_changesets(blobs, ids).await.map_err(from_query)?;
+        for (id, cs) in ids.iter().zip(changesets) {
+            out.push(v1::BlameCommit {
+                changeset_id: id_bytes(id),
+                author: Some(proto_sig(&cs.author)),
+                summary: cs.message.lines().next().unwrap_or_default().to_owned(),
+            });
+        }
     }
     Ok(BlameResponse {
         blob_id: id_bytes(&res.blob),
@@ -868,6 +871,113 @@ mod tests {
             code(get_git_shas(store.as_ref(), store.as_ref(), req(vec![id_bytes(&three.id)])).await),
             Err(Code::FailedPrecondition)
         );
+    }
+
+    /// A blob store that counts the reads of changesets and can hide one object.
+    struct Reads {
+        inner: Arc<scion_store::MemStore>,
+        single: std::sync::atomic::AtomicUsize,
+        many: std::sync::atomic::AtomicUsize,
+        hidden: Option<ObjectId>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for Reads {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            if id.kind() == ObjectKind::Changeset {
+                self.single.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get(id).await
+        }
+
+        async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+            if ids.iter().any(|id| id.kind() == ObjectKind::Changeset) {
+                self.many.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let mut out = Vec::new();
+            for id in ids {
+                out.push(if self.hidden == Some(*id) {
+                    None
+                } else {
+                    self.inner.get(id).await?
+                });
+            }
+            Ok(out)
+        }
+
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn blame_loads_commits_in_order() {
+        let n = 300;
+        let mut texts = Vec::new();
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!("line {i}\n"));
+            texts.push(text.clone());
+        }
+        let mut ids: Vec<ObjectId> = Vec::new();
+        let (store, w) = svc().await;
+        for (i, t) in texts.iter().enumerate() {
+            upload(&w, t.as_bytes()).await;
+            let mut s = spec(
+                ids.last().map(std::slice::from_ref).unwrap_or(&[]),
+                vec![put("f", t.as_bytes())],
+            );
+            s.message = format!("commit {i}");
+            ids.push(
+                w.create(REPO, &spec_to_changeset(s, 10).expect("spec"))
+                    .await
+                    .expect("create")
+                    .id,
+            );
+        }
+        let req = BlameRequest {
+            repo: REPO.into(),
+            revision: ids[n - 1].to_string(),
+            path: "f".into(),
+        };
+        let reads = |hidden| Reads {
+            inner: store.clone(),
+            single: Default::default(),
+            many: Default::default(),
+            hidden,
+        };
+        let blobs = reads(None);
+        let r = blame(store.as_ref(), &blobs, req.clone()).await.expect("blame");
+        assert_eq!(r.commits.len(), n);
+        for (i, c) in r.commits.iter().enumerate() {
+            assert_eq!(ObjectId::from_bytes(&c.changeset_id).ok(), Some(ids[i]));
+            assert_eq!(c.summary, format!("commit {i}"));
+        }
+        // The credited commits come in 2 calls. The one single read is the rename check of the oldest version.
+        assert_eq!(blobs.many.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(blobs.single.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+        // A new store (the first blame saved its result); one credited commit is missing
+        let (store, w) = svc().await;
+        for (i, t) in texts.iter().enumerate() {
+            upload(&w, t.as_bytes()).await;
+            let mut s = spec(if i == 0 { &[] } else { &ids[i - 1..i] }, vec![put("f", t.as_bytes())]);
+            s.message = format!("commit {i}");
+            w.create(REPO, &spec_to_changeset(s, 10).expect("spec"))
+                .await
+                .expect("create");
+        }
+        let blobs = Reads {
+            inner: store.clone(),
+            single: Default::default(),
+            many: Default::default(),
+            hidden: Some(ids[150]),
+        };
+        let res = blame(store.as_ref(), &blobs, req).await;
+        assert_eq!(res.map(|_| ()).map_err(|s| s.code()), Err(Code::Internal));
     }
 
     #[tokio::test]

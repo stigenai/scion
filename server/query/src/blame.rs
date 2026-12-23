@@ -10,7 +10,9 @@
 //! another path (a deleted file with the same or similar content, as git finds renames) keeps
 //! the old path's blame there.
 
-use std::collections::HashMap;
+use bytes::Bytes;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use scion_object::{EntryMode, ObjectId, Tree};
@@ -50,6 +52,198 @@ impl TreeSource for Trees<'_> {
             .map_err(|e| TreeError::Storage(e.to_string()))?
             .ok_or_else(|| TreeError::BadTree(*id, "not found".into()))?;
         Tree::decode(&bytes).map_err(|e| TreeError::BadTree(*id, e.to_string()))
+    }
+}
+
+/// A change of one path: the commit, its generation, and whether it deleted the path.
+#[derive(Clone, Copy)]
+struct Candidate {
+    cs: ObjectId,
+    generation: u64,
+    deleted: bool,
+}
+
+/// State of one `blame` call, shared by the calls that it makes for other parents and other
+/// paths: one commit graph and one path history for each path.
+struct Ctx<'a> {
+    meta: &'a dyn MetaStore,
+    blobs: &'a dyn BlobStore,
+    repo: &'a str,
+    g: Graph<'a>,
+    /// Generation of the requested commit. No commit that this request reaches is above it.
+    top: u64,
+    history: HashMap<String, Arc<[Candidate]>>,
+    /// The result of [`file_at`]: path, then commit, then the blob (None: no file there).
+    files: HashMap<String, HashMap<ObjectId, Option<ObjectId>>>,
+    memo: Memo,
+}
+
+/// The most bytes (keys and encoded values) that the memo of one request holds.
+const MEMO_BYTES: usize = 64 << 20;
+
+/// The results of versions that one request computed, by the key of the persisted cache. The
+/// oldest entry leaves first. A hit has the same meaning as a persisted hit.
+struct Memo {
+    entries: HashMap<Vec<u8>, Vec<u8>>,
+    order: VecDeque<Vec<u8>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Memo {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<ObjectId>> {
+        self.entries.get(key).and_then(|v| decode(v))
+    }
+
+    /// Does nothing when the key is present, or when the entry alone is above the limit.
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        let size = key.len() + value.len();
+        if size > self.limit || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes + size > self.limit
+            && let Some(old) = self.order.pop_front()
+        {
+            if let Some(v) = self.entries.remove(&old) {
+                self.bytes -= old.len() + v.len();
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    /// Stores `lines` under `key`. The encoding runs only when the key is new.
+    fn put(&mut self, key: Vec<u8>, lines: &[ObjectId]) {
+        if self.limit > 0 && !self.entries.contains_key(&key) {
+            self.insert(key, encode(lines));
+        }
+    }
+}
+
+impl<'a> Ctx<'a> {
+    fn new(
+        meta: &'a dyn MetaStore,
+        blobs: &'a dyn BlobStore,
+        repo: &'a str,
+        g: Graph<'a>,
+        top: u64,
+        memo_limit: usize,
+    ) -> Self {
+        Self {
+            meta,
+            blobs,
+            repo,
+            g,
+            top,
+            history: HashMap::new(),
+            files: HashMap::new(),
+            memo: Memo::new(memo_limit),
+        }
+    }
+
+    /// The changes of `path` up to `self.top`, from new to old. The index is read once for each
+    /// path. The history must reach `self.top`: a later call can ask for a commit that is higher
+    /// than the commit of the first call.
+    async fn history(&mut self, path: &str) -> Result<Arc<[Candidate]>> {
+        if let Some(h) = self.history.get(path) {
+            return Ok(h.clone());
+        }
+        let rows: Arc<[Candidate]> = self
+            .meta
+            .path_history(self.repo, path, self.top, usize::MAX >> 1)
+            .await?
+            .into_iter()
+            .filter(|e| e.path == path)
+            .map(|e| Candidate {
+                cs: e.cs,
+                generation: e.generation,
+                deleted: e.deleted,
+            })
+            .collect();
+        self.history.insert(path.to_owned(), rows.clone());
+        Ok(rows)
+    }
+
+    /// [`file_at`] for this request: one read for each commit and path. An error is not stored.
+    async fn file_at(&mut self, cs: ObjectId, path: &str) -> Result<Option<ObjectId>> {
+        if let Some(blob) = self.files.get(path).and_then(|m| m.get(&cs)) {
+            return Ok(*blob);
+        }
+        let blob = file_at(&mut self.g, &Trees(self.blobs), cs, path).await?;
+        self.files.entry(path.to_owned()).or_default().insert(cs, blob);
+        Ok(blob)
+    }
+
+    /// Finds [`Ctx::file_at`] of many commits with one tree read for each level of `path`. It
+    /// never fails: when a record, a tree or a call fails, it stores nothing for the commits
+    /// that this touches. The single read in [`Ctx::file_at`] then gives the error, and only if
+    /// the request needs that commit.
+    async fn prefetch_files(&mut self, ids: &[ObjectId], path: &str) {
+        let known = self.files.get(path);
+        let mut seen = std::collections::HashSet::new();
+        let todo: Vec<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !known.is_some_and(|m| m.contains_key(id)) && seen.insert(*id))
+            .collect();
+        if todo.is_empty() || self.g.prefetch_ids(&todo).await.is_err() {
+            return;
+        }
+        // (commit, the tree of its directory at this level)
+        let mut cur: Vec<(ObjectId, ObjectId)> = todo
+            .iter()
+            .filter_map(|c| self.g.records.get(c).map(|r| (*c, r.root_tree)))
+            .collect();
+        let mut done: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (n, name) in parts.iter().enumerate() {
+            let mut tids: Vec<ObjectId> = Vec::new();
+            let mut distinct = std::collections::HashSet::new();
+            for (_, t) in &cur {
+                if distinct.insert(*t) {
+                    tids.push(*t);
+                }
+            }
+            let Ok(raw) = self.blobs.get_many(&tids).await else {
+                return;
+            };
+            let trees: HashMap<ObjectId, Tree> = tids
+                .iter()
+                .zip(raw)
+                .filter_map(|(id, bytes)| Some((*id, Tree::decode(&bytes?).ok()?)))
+                .collect();
+            let mut next = Vec::new();
+            for (cs, tid) in cur {
+                // A tree that is missing or bad: nothing for this commit
+                let Some(tree) = trees.get(&tid) else {
+                    continue;
+                };
+                match tree.get(name) {
+                    None => {
+                        done.insert(cs, None);
+                    }
+                    Some(e) if n + 1 == parts.len() => {
+                        done.insert(cs, (e.mode != EntryMode::Tree).then_some(e.id));
+                    }
+                    Some(e) if e.mode != EntryMode::Tree => {
+                        done.insert(cs, None);
+                    }
+                    Some(e) => next.push((cs, e.id)),
+                }
+            }
+            cur = next;
+        }
+        self.files.entry(path.to_owned()).or_default().extend(done);
     }
 }
 
@@ -94,7 +288,16 @@ fn encode(lines: &[ObjectId]) -> Vec<u8> {
     let mut commits: Vec<ObjectId> = Vec::new();
     let mut index: HashMap<ObjectId, u64> = HashMap::new();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut prev: Option<ObjectId> = None;
     for id in lines {
+        // Most lines have the same commit as the line before: no hash lookup then
+        if prev == Some(*id)
+            && let Some((n, _)) = ranges.last_mut()
+        {
+            *n += 1;
+            continue;
+        }
+        prev = Some(*id);
         let i = *index.entry(*id).or_insert_with(|| {
             commits.push(*id);
             commits.len() as u64 - 1
@@ -168,13 +371,101 @@ fn diff_algorithm(old: &[u8], new: &[u8]) -> similar::Algorithm {
     }
 }
 
+/// The lines of `d`, each with its line end: the tokens of `similar`'s `tokenize_lines`. A line
+/// ends at `\n`, `\r\n` or a lone `\r`. It finds the ends with `memchr`: `tokenize_lines` decodes
+/// UTF-8 for each byte, and it is about 2 times slower on code.
+fn tokens(d: &[u8]) -> Vec<&[u8]> {
+    let (mut v, mut start, mut skip) = (Vec::with_capacity(d.len() / 32 + 1), 0, usize::MAX);
+    for i in memchr::memchr2_iter(b'\n', b'\r', d) {
+        if i == skip {
+            continue; // the \n of a \r\n
+        }
+        let mut end = i + 1;
+        if d[i] == b'\r' && d.get(end) == Some(&b'\n') {
+            skip = end;
+            end += 1;
+        }
+        v.push(&d[start..end]);
+        start = end;
+    }
+    if start < d.len() {
+        v.push(&d[start..]);
+    }
+    v
+}
+
+/// The line diff of `old` and `new`: the same ops as the `TextDiff` with [`diff_algorithm`].
+/// `TextDiff` diffs the [`tokens`], and its LCS and `Compact` only compare lines for equality.
+/// So a middle part that [`diff_algorithm`] sends to the LCS, or of at most 100,000 cells, goes
+/// straight to the LCS on the tokens: this skips the hash of all lines. [`diff_algorithm`]
+/// counts lines divided at `\n` only. Next to a lone `\r` it can count more or fewer cells than
+/// the short path does. The tests found no input where the ops differ. Myers goes the long way:
+/// its heuristics depend on the integer that each line gets.
+fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
+    const SHORT_CELLS: usize = 100_000;
+    let (a, b) = (tokens(old), tokens(new));
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let algorithm = if (a.len() - pre - suf).saturating_mul(b.len() - pre - suf) <= SHORT_CELLS {
+        similar::Algorithm::Lcs
+    } else {
+        diff_algorithm(old, new)
+    };
+    if algorithm == similar::Algorithm::Lcs {
+        return similar::capture_diff_slices(algorithm, &a, &b);
+    }
+    similar::TextDiff::configure()
+        .algorithm(algorithm)
+        .diff_lines(old, new)
+        .ops()
+        .to_vec()
+}
+
+/// The most threads that [`batch_ops`] uses. One LCS table takes up to 32 MB.
+const DIFF_WORKERS: usize = 3;
+
+/// [`line_ops`] of each version of `next` against the version before it (`prev` for the first).
+/// The ops need only the two contents, so the pairs of a batch run on up to [`DIFF_WORKERS`]
+/// threads. A small batch runs on the current thread.
+fn batch_ops(prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pair = |i: usize| line_ops(if i == 0 { prev } else { &next[i - 1] }, &next[i]);
+    let total: usize = next.iter().map(Bytes::len).sum();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(DIFF_WORKERS)
+        .min(next.len());
+    if workers < 2 || total < 256 << 10 {
+        return (0..next.len()).map(pair).collect();
+    }
+    let slots: Vec<Mutex<Vec<similar::DiffOp>>> = next.iter().map(|_| Mutex::default()).collect();
+    let index = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = index.fetch_add(1, Ordering::Relaxed);
+                    if i >= next.len() {
+                        break;
+                    }
+                    *slots[i].lock().expect("lock") = pair(i);
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().expect("lock")).collect()
+}
+
 /// 由上一版的逐行归属和两个版本的内容，算出新版本的逐行归属。
-fn carry(old: &[u8], old_lines: &[ObjectId], new: &[u8], introduced_by: ObjectId) -> Vec<ObjectId> {
-    let diff = similar::TextDiff::configure()
-        .algorithm(diff_algorithm(old, new))
-        .diff_lines(old, new);
+fn carry(ops: &[similar::DiffOp], old_lines: &[ObjectId], introduced_by: ObjectId) -> Vec<ObjectId> {
     let mut out = Vec::new();
-    for op in diff.ops() {
+    for op in ops {
         match op.tag() {
             similar::DiffTag::Equal => out.extend_from_slice(&old_lines[op.old_range()]),
             similar::DiffTag::Delete => {}
@@ -189,10 +480,7 @@ fn carry(old: &[u8], old_lines: &[ObjectId], new: &[u8], introduced_by: ObjectId
 /// Lines of `new` still blamed on `merge` that `old` (another parent's version, blamed as
 /// `old_lines`) has unchanged take their blame from `old`.
 fn adopt(old: &[u8], old_lines: &[ObjectId], new: &[u8], lines: &mut [ObjectId], merge: ObjectId) {
-    let diff = similar::TextDiff::configure()
-        .algorithm(diff_algorithm(old, new))
-        .diff_lines(old, new);
-    for op in diff.ops() {
+    for op in line_ops(old, new) {
         if op.tag() == similar::DiffTag::Equal {
             for (o, n) in op.old_range().zip(op.new_range()) {
                 if lines[n] == merge {
@@ -206,29 +494,24 @@ fn adopt(old: &[u8], old_lines: &[ObjectId], new: &[u8], lines: &mut [ObjectId],
 /// When `merge` (which introduced the version `data`) has more parents than the first, the lines
 /// blamed on it that one of them already had keep that parent's blame. Boxed: it recurses into
 /// [`blame`].
-#[allow(clippy::too_many_arguments)]
 fn from_other_parents<'a>(
-    meta: &'a dyn MetaStore,
-    blobs: &'a dyn BlobStore,
-    g: &'a mut Graph<'_>,
-    trees: &'a Trees<'_>,
-    repo: &'a str,
+    ctx: &'a mut Ctx<'_>,
     merge: ObjectId,
     path: &'a str,
     data: &'a [u8],
     lines: &'a mut [ObjectId],
 ) -> Boxed<'a, ()> {
     Box::pin(async move {
-        let parents = g.get(merge).await?.parents.clone();
+        let parents = ctx.g.get(merge).await?.parents.clone();
         for p in parents.iter().skip(1) {
             if !lines.contains(&merge) {
                 break;
             }
-            let Some(blob) = file_at(g, trees, *p, path).await? else {
+            let Some(blob) = ctx.file_at(*p, path).await? else {
                 continue;
             };
-            let side = blame(meta, blobs, repo, *p, path).await?;
-            let old = content(blobs, &blob).await?;
+            let side = blame_in(ctx, *p, path, blob).await?;
+            let old = content(ctx.blobs, &blob).await?;
             adopt(&old, &side.lines, data, lines, merge);
         }
         Ok(())
@@ -240,33 +523,26 @@ type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>
 
 /// When `cs`, which added `path`, renamed it from another path: that file's content in the first
 /// parent and its blame there. Boxed: it recurses into [`blame`].
-fn renamed<'a>(
-    meta: &'a dyn MetaStore,
-    blobs: &'a dyn BlobStore,
-    g: &'a mut Graph<'_>,
-    repo: &'a str,
-    cs: ObjectId,
-    path: &'a str,
-) -> Boxed<'a, Option<(Vec<u8>, Vec<ObjectId>)>> {
+fn renamed<'a>(ctx: &'a mut Ctx<'_>, cs: ObjectId, path: &'a str) -> Boxed<'a, Option<(Vec<u8>, Vec<ObjectId>)>> {
     Box::pin(async move {
-        let Some(parent) = g.get(cs).await?.first_parent() else {
+        let Some(parent) = ctx.g.get(cs).await?.first_parent() else {
             return Ok(None);
         };
-        let changeset = crate::load_changeset(blobs, cs).await?;
-        let Some(old) = crate::follow::renamed_from(g, blobs, cs, &changeset, path, false).await? else {
+        let changeset = crate::load_changeset(ctx.blobs, cs).await?;
+        let Some(old) = crate::follow::renamed_from(&mut ctx.g, ctx.blobs, cs, &changeset, path, false).await? else {
             return Ok(None);
         };
-        let before = blame(meta, blobs, repo, parent, &old).await?;
-        Ok(Some((content(blobs, &before.blob).await?, before.lines)))
+        let blob = ctx
+            .file_at(parent, &old)
+            .await?
+            .ok_or_else(|| QueryError::PathNotFound(old.clone()))?;
+        let before = blame_in(ctx, parent, &old, blob).await?;
+        Ok(Some((content(ctx.blobs, &before.blob).await?, before.lines)))
     })
 }
 
 fn line_count(data: &[u8]) -> usize {
-    similar::TextDiff::from_lines(&[][..], data)
-        .ops()
-        .iter()
-        .map(|op| op.new_range().len())
-        .sum()
+    tokens(data).len()
 }
 
 /// 各版本 (引入提交, blob)，从新到旧；以及最老那个版本的缓存结果（如果命中缓存）。
@@ -292,36 +568,24 @@ async fn first_parent(g: &mut Graph<'_>, id: ObjectId) -> Result<Option<ObjectId
 /// 用 PathHistory 索引收集版本：候选提交按代数从新到旧，用第一父提交链跳表（O(log n)）判断是否在链上，
 /// 只在真正的版本引入处读目录树，不逐个提交往回走。
 /// 索引缺失、深度未知（旧数据）或与实际不一致时返回 None，由调用方退回扫描。
-async fn versions_by_index(
-    meta: &dyn MetaStore,
-    g: &mut Graph<'_>,
-    trees: &Trees<'_>,
-    repo: &str,
-    cs: ObjectId,
-    blob: ObjectId,
-    path: &str,
-) -> Result<Option<Versions>> {
-    let top = g.get(cs).await?.generation;
-    // 按代数从高到低（path_history 已排序）
-    let candidates: Vec<(ObjectId, bool)> = meta
-        .path_history(repo, path, top, usize::MAX >> 1)
-        .await?
-        .into_iter()
-        .filter(|e| e.path == path)
-        .map(|e| (e.cs, e.deleted))
-        .collect();
+async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path: &str) -> Result<Option<Versions>> {
+    let (meta, repo) = (ctx.meta, ctx.repo);
+    let generation = ctx.g.get(cs).await?.generation;
+    // 按代数从高到低（path_history 已排序）；只取不高于 cs 的部分
+    let history = ctx.history(path).await?;
+    let candidates = &history[history.partition_point(|c| c.generation > generation)..];
     if candidates.is_empty() {
         return Ok(None);
     }
     // 在 `from` 的第一父提交链上、从下标 `start` 起的第一个候选
     async fn next_on_chain(
         g: &mut Graph<'_>,
-        candidates: &[(ObjectId, bool)],
+        candidates: &[Candidate],
         start: usize,
         from: ObjectId,
     ) -> Result<Option<Option<usize>>> {
-        for (i, (c, _)) in candidates.iter().enumerate().skip(start) {
-            match on_first_parent_chain(g, from, *c).await {
+        for (i, c) in candidates.iter().enumerate().skip(start) {
+            match on_first_parent_chain(g, from, c.cs).await {
                 Ok(Some(true)) => return Ok(Some(Some(i))),
                 Ok(Some(false)) => {}
                 Ok(None) => return Ok(None),
@@ -337,17 +601,20 @@ async fn versions_by_index(
     // versions[..probed] 已查过缓存
     let mut probed = 0;
     let mut blob = blob;
-    let mut idx = match next_on_chain(g, &candidates, 0, cs).await? {
+    let mut idx = match next_on_chain(&mut ctx.g, candidates, 0, cs).await? {
         Some(Some(i)) => i,
         // 深度未知，或文件存在却没有任何改动记录：索引不可用
         _ => return Ok(None),
     };
     loop {
-        let (intro, deleted) = candidates[idx];
+        let Candidate { cs: intro, deleted, .. } = candidates[idx];
         if deleted {
             return Ok(None);
         }
         versions.push((intro, blob));
+        if let Some(lines) = ctx.memo.get(&cache_key(&intro, path)) {
+            return Ok(Some((versions, Some(lines))));
+        }
         // 最新版本单独查一次（重复查询的常见情况），之后每 PROBE_BATCH 个版本批量查一次：
         // 远端数据库上逐版本查询的往返会主导冷启动耗时
         if versions.len() - probed >= if probed == 0 { 1 } else { PROBE_BATCH }
@@ -355,20 +622,33 @@ async fn versions_by_index(
         {
             return Ok(Some((versions, Some(lines))));
         }
-        let Some(parent) = first_parent(g, intro).await? else {
+        let Some(parent) = first_parent(&mut ctx.g, intro).await? else {
             break;
         };
-        let older = match next_on_chain(g, &candidates, idx + 1, parent).await? {
+        let older = match next_on_chain(&mut ctx.g, candidates, idx + 1, parent).await? {
             Some(Some(i)) => i,
             // 链上更早没有改动：文件在 intro 之前不存在
             Some(None) => break,
             None => return Ok(None),
         };
-        let (y, y_deleted) = candidates[older];
+        let Candidate {
+            cs: y,
+            deleted: y_deleted,
+            ..
+        } = candidates[older];
         if y_deleted {
             break;
         }
-        match file_at(g, trees, y, path).await? {
+        // Read the trees of a window of candidates in a few calls
+        if !ctx.files.get(path).is_some_and(|m| m.contains_key(&y)) {
+            let window: Vec<ObjectId> = candidates[older..(older + PROBE_BATCH).min(candidates.len())]
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| c.cs)
+                .collect();
+            ctx.prefetch_files(&window, path).await;
+        }
+        match ctx.file_at(y, path).await? {
             Some(b) => blob = b,
             None => return Ok(None),
         }
@@ -408,15 +688,16 @@ async fn probe(
 }
 
 /// 不依赖索引：沿第一父提交链逐个比较目录树中的文件。
-async fn versions_by_scan(
-    meta: &dyn MetaStore,
-    g: &mut Graph<'_>,
-    trees: &Trees<'_>,
-    repo: &str,
-    cs: ObjectId,
-    blob: ObjectId,
-    path: &str,
-) -> Result<Versions> {
+async fn versions_by_scan(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path: &str) -> Result<Versions> {
+    let Ctx {
+        meta,
+        blobs,
+        repo,
+        g,
+        memo,
+        ..
+    } = ctx;
+    let (meta, repo, trees) = (*meta, *repo, &Trees(*blobs));
     let mut versions: Vec<(ObjectId, ObjectId)> = Vec::new();
     let (mut cur, mut blob) = (cs, blob);
     loop {
@@ -427,7 +708,10 @@ async fn versions_by_scan(
             }
             cur = parent;
         }
-        if let Some(lines) = cached(meta, repo, &cur, path).await? {
+        if let Some(lines) = match memo.get(&cache_key(&cur, path)) {
+            Some(lines) => Some(lines),
+            None => cached(meta, repo, &cur, path).await?,
+        } {
             versions.push((cur, blob));
             return Ok((versions, Some(lines)));
         }
@@ -454,18 +738,31 @@ pub async fn blame(
     path: &str,
 ) -> Result<BlameResult> {
     let mut g = Graph::new(meta, repo);
-    let trees = Trees(blobs);
-    let root = g.get(cs).await?.root_tree;
-    let entry = lookup(&trees, root, path)
+    let top = g.get(cs).await?.generation;
+    let mut ctx = Ctx::new(meta, blobs, repo, g, top, MEMO_BYTES);
+    blame_at(&mut ctx, cs, path).await
+}
+
+/// `blame_in` for a path that the caller has not looked up: the error is `PathNotFound` or
+/// `NotAFile`.
+async fn blame_at(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameResult> {
+    let root = ctx.g.get(cs).await?.root_tree;
+    let entry = lookup(&Trees(ctx.blobs), root, path)
         .await?
         .ok_or_else(|| QueryError::PathNotFound(path.to_owned()))?;
     if entry.mode == EntryMode::Tree {
         return Err(QueryError::NotAFile(path.to_owned()));
     }
+    blame_in(ctx, cs, path, entry.id).await
+}
 
-    let (mut versions, base) = match versions_by_index(meta, &mut g, &trees, repo, cs, entry.id, path).await? {
+/// `blame` inside one request: the calls for other parents and other paths share `ctx`. `blob`
+/// is the file at `cs`.
+async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -> Result<BlameResult> {
+    let (meta, blobs, repo) = (ctx.meta, ctx.blobs, ctx.repo);
+    let (mut versions, base) = match versions_by_index(ctx, cs, blob, path).await? {
         Some(v) => v,
-        None => versions_by_scan(meta, &mut g, &trees, repo, cs, entry.id, path).await?,
+        None => versions_by_scan(ctx, cs, blob, path).await?,
     };
 
     // 从最老的版本往新计算。只缓存最终版本和每 CHECKPOINT_EVERY 个版本一个检查点：
@@ -474,38 +771,52 @@ pub async fn blame(
     let total = versions.len();
     let mut iter = versions.into_iter().enumerate();
     let (_, (first_cs, first_blob)) = iter.next().ok_or_else(|| QueryError::PathNotFound(path.to_owned()))?;
-    let mut prev = content(blobs, &first_blob).await?;
+    let mut prev = Bytes::from(content(blobs, &first_blob).await?);
     let from_cache = base.is_some();
     let mut lines = match base {
         Some(lines) => lines,
         None => {
-            let mut lines = match renamed(meta, blobs, &mut g, repo, first_cs, path).await? {
-                Some((old, old_lines)) => carry(&old, &old_lines, &prev, first_cs),
+            let mut lines = match renamed(ctx, first_cs, path).await? {
+                Some((old, old_lines)) => carry(&line_ops(&old, &prev), &old_lines, first_cs),
                 None => vec![first_cs; line_count(&prev)],
             };
-            from_other_parents(meta, blobs, &mut g, &trees, repo, first_cs, path, &prev, &mut lines).await?;
+            from_other_parents(ctx, first_cs, path, &prev, &mut lines).await?;
             lines
         }
     };
+    ctx.memo.put(cache_key(&first_cs, path), &lines);
     if !from_cache && total == 1 {
         save(meta, repo, &first_cs, path, &lines).await?;
     }
     let mut last = (first_cs, first_blob);
-    for (i, (introduced_by, blob)) in iter {
-        let data = content(blobs, &blob).await?;
-        lines = carry(&prev, &lines, &data, introduced_by);
-        from_other_parents(
-            meta,
-            blobs,
-            &mut g,
-            &trees,
-            repo,
-            introduced_by,
-            path,
-            &data,
-            &mut lines,
-        )
-        .await?;
+    let items: Vec<_> = iter.collect();
+    // The next contents are read in one call (a pack reads the blobs of one call together)
+    let mut ahead: VecDeque<(Bytes, Vec<similar::DiffOp>)> = VecDeque::new();
+    let mut batch = 1usize;
+    for (k, &(i, (introduced_by, blob))) in items.iter().enumerate() {
+        if ahead.is_empty() {
+            let window = &items[k..(k + batch).min(items.len())];
+            let ids: Vec<ObjectId> = window.iter().map(|(_, (_, b))| *b).collect();
+            // The trees of the other parents of the merges in this batch
+            let mut others = Vec::new();
+            for (_, (cs, _)) in window {
+                others.extend(ctx.g.get(*cs).await?.parents.iter().skip(1).copied());
+            }
+            ctx.prefetch_files(&others, path).await;
+            let mut got = Vec::with_capacity(ids.len());
+            for (id, bytes) in ids.iter().zip(blobs.get_many(&ids).await?) {
+                got.push(bytes.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
+            }
+            // ponytail: blocks the runtime thread for one batch, as carry did; use spawn_blocking if other requests become slow
+            let ops = batch_ops(&prev, &got);
+            ahead.extend(got.into_iter().zip(ops));
+        }
+        let (data, ops) = ahead.pop_front().expect("batch");
+        batch = (PREFETCH_BYTES / data.len().max(1)).clamp(1, 16);
+        lines = carry(&ops, &lines, introduced_by);
+        from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
+        // Only now: until the other parents are applied, the lines credit the merge
+        ctx.memo.put(cache_key(&introduced_by, path), &lines);
         if i + 1 == total || i % CHECKPOINT_EVERY == 0 {
             save(meta, repo, &introduced_by, path, &lines).await?;
         }
@@ -519,6 +830,9 @@ pub async fn blame(
     })
 }
 
+/// The contents of the next versions are read in one call while their total is about this size.
+const PREFETCH_BYTES: usize = 8 << 20;
+
 /// 中间版本每隔多少个存一个缓存检查点。
 const CHECKPOINT_EVERY: usize = 32;
 
@@ -529,6 +843,10 @@ async fn save(meta: &dyn MetaStore, repo: &str, intro: &ObjectId, path: &str, li
 }
 
 #[cfg(test)]
+#[path = "blame_cost.rs"]
+mod cost;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use bytes::Bytes;
@@ -536,7 +854,7 @@ pub(crate) mod tests {
     use scion_store::{ChangesetRecord, MemStore};
     use std::collections::BTreeMap;
 
-    const REPO: &str = "r";
+    pub(crate) const REPO: &str = "r";
 
     pub(crate) struct Repo {
         pub(crate) store: MemStore,
@@ -958,8 +1276,8 @@ pub(crate) mod tests {
     #[test]
     fn carry_and_line_count() {
         let (o, n) = (ObjectId::of_blob(b"o"), ObjectId::of_blob(b"n"));
-        assert_eq!(carry(b"a\nb\n", &[o, o], b"a\nB\nc\n", n), vec![o, n, n]);
-        assert_eq!(carry(b"a\nb\n", &[o, o], b"b\n", n), vec![o]);
+        assert_eq!(carry(&line_ops(b"a\nb\n", b"a\nB\nc\n"), &[o, o], n), vec![o, n, n]);
+        assert_eq!(carry(&line_ops(b"a\nb\n", b"b\n"), &[o, o], n), vec![o]);
         assert_eq!(line_count(b""), 0);
         assert_eq!(line_count(b"a\nb"), 2);
     }
