@@ -367,3 +367,23 @@ fn line_ops_match_text_diff() {
         );
     }
 }
+
+/// The memo must hold a merge version only after the other parents are applied (trap 2): a later
+/// merge reads the version of the first merge from the memo through its second parent.
+#[tokio::test]
+async fn a_later_merge_reads_the_credit_of_an_earlier_merge_from_the_memo() {
+    let mut r = Repo::new().await;
+    let a = r.commit(&[], &[("f", Some("base\n"))]).await;
+    let side = r.commit(&[a], &[("f", Some("base\nside\n"))]).await;
+    let main = r.commit(&[a], &[("g", Some("g"))]).await;
+    let m1 = r.commit(&[main, side], &[("f", Some("base\nside\n"))]).await;
+    let s2 = r.commit(&[m1], &[("f", Some("base\nside\ns2\n"))]).await;
+    let t = r.commit(&[m1], &[("f", Some("base\nt\n"))]).await;
+    let tip = r.commit(&[t, s2], &[("f", Some("base\nt\nside\ns2\n"))]).await;
+    let store = Arc::new(std::mem::take(&mut r.store));
+    let mut g = Graph::new(&*store, REPO);
+    let top = g.get(tip).await.expect("tip").generation;
+    let mut ctx = Ctx::new(&*store, &*store, REPO, g, top, MEMO_BYTES);
+    let res = blame_in(&mut ctx, tip, "f").await.expect("blame");
+    assert_eq!(res.lines, vec![a, t, side, s2]);
+}
