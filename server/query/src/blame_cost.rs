@@ -2,6 +2,7 @@
 //! still fails.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -18,9 +19,29 @@ use crate::Graph;
 struct Counting {
     inner: Arc<MemStore>,
     reads: Mutex<HashMap<ObjectId, usize>>,
+    /// Calls that ask for at least one tree: one `get` or one `get_many` is one call.
+    tree_calls: AtomicUsize,
+    /// Objects that this store does not have, whatever the inner store holds.
+    hidden: Vec<ObjectId>,
 }
 
 impl Counting {
+    fn new(inner: Arc<MemStore>) -> Self {
+        Self {
+            inner,
+            reads: Mutex::default(),
+            tree_calls: AtomicUsize::new(0),
+            hidden: Vec::new(),
+        }
+    }
+
+    fn count(&self, id: &ObjectId) {
+        // Only file contents: the trees are objects of the same store
+        if id.kind() == scion_object::ObjectKind::Blob {
+            *self.reads.lock().expect("lock").entry(*id).or_default() += 1;
+        }
+    }
+
     fn total(&self) -> usize {
         self.reads.lock().expect("lock").values().sum()
     }
@@ -33,11 +54,26 @@ impl BlobStore for Counting {
     }
 
     async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
-        // Only file contents: the trees are objects of the same store
-        if id.kind() == scion_object::ObjectKind::Blob {
-            *self.reads.lock().expect("lock").entry(*id).or_default() += 1;
+        if id.kind() == scion_object::ObjectKind::Tree {
+            self.tree_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        self.count(id);
+        if self.hidden.contains(id) {
+            return Ok(None);
         }
         self.inner.get(id).await
+    }
+
+    async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+        if ids.iter().any(|id| id.kind() == scion_object::ObjectKind::Tree) {
+            self.tree_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            self.count(id);
+            out.push(if self.hidden.contains(id) { None } else { self.inner.get(id).await? });
+        }
+        Ok(out)
     }
 
     async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
@@ -64,15 +100,59 @@ async fn merge_history(r: &mut Repo, rounds: usize) -> (ObjectId, usize) {
     (tip, versions)
 }
 
+/// A cold blame reads the trees of the next versions in batches (ent-grdy AC3).
+#[tokio::test]
+#[ignore = "red until the trees are read in batches (ent-grdy.9)"]
+async fn finding_versions_reads_trees_in_batches() {
+    let mut r = Repo::new().await;
+    let (tip, _) = merge_history(&mut r, 60).await;
+    let store = Arc::new(std::mem::take(&mut r.store));
+    let blobs = Counting::new(store.clone());
+    blame(&*store, &blobs, REPO, tip, "f").await.expect("blame");
+    let calls = blobs.tree_calls.load(Ordering::SeqCst);
+    eprintln!("store calls for trees: {calls} (limit 30)");
+    assert!(calls <= 30, "{calls} store calls for trees");
+}
+
+/// a, b, c, d change `f` in one line. `x` has the parent a, is on no chain of d, and has a
+/// content that no other commit has. A window of candidates includes x.
+async fn side_history() -> (Repo, [ObjectId; 5]) {
+    let mut r = Repo::new().await;
+    let a = r.commit(&[], &[("f", Some("1\n"))]).await;
+    let b = r.commit(&[a], &[("f", Some("1\n2\n"))]).await;
+    let c = r.commit(&[b], &[("f", Some("1\n2\n3\n"))]).await;
+    let d = r.commit(&[c], &[("f", Some("1\n2\n3\n4\n"))]).await;
+    let x = r.commit(&[a], &[("f", Some("1\nx\n"))]).await;
+    (r, [a, b, c, d, x])
+}
+
+async fn root_of(store: &MemStore, cs: ObjectId) -> ObjectId {
+    store.get_changeset(REPO, &cs).await.expect("ok").expect("cs").root_tree
+}
+
+#[tokio::test]
+async fn an_unreadable_tree_off_the_chain_does_not_fail_blame() {
+    let (mut r, [a, b, c, d, x]) = side_history().await;
+    let store = Arc::new(std::mem::take(&mut r.store));
+    let mut blobs = Counting::new(store.clone());
+    blobs.hidden = vec![root_of(&store, x).await];
+    let res = blame(&*store, &blobs, REPO, d, "f").await.expect("blame");
+    assert_eq!(res.lines, vec![a, b, c, d]);
+    // A tree on the chain that is missing fails the request. A new store: the first blame
+    // saved its result.
+    let (mut r, [_, b, _, d, _]) = side_history().await;
+    let store = Arc::new(std::mem::take(&mut r.store));
+    let mut blobs = Counting::new(store.clone());
+    blobs.hidden = vec![root_of(&store, b).await];
+    assert!(blame(&*store, &blobs, REPO, d, "f").await.is_err());
+}
+
 #[tokio::test]
 async fn merges_do_not_replay_versions_again() {
     let mut r = Repo::new().await;
     let (tip, versions) = merge_history(&mut r, 60).await;
     let store = Arc::new(std::mem::take(&mut r.store));
-    let blobs = Counting {
-        inner: store.clone(),
-        reads: Mutex::default(),
-    };
+    let blobs = Counting::new(store.clone());
     let res = blame(&*store, &blobs, REPO, tip, "f").await.expect("blame");
     assert_eq!(res.introduced_by, tip);
     let reads = blobs.total();
@@ -246,10 +326,7 @@ async fn cold(indexed: bool, at: usize, path: &str, limit: usize) -> Cold {
 
 async fn cold_in(r: &mut Repo, cs: ObjectId, path: &str, limit: usize) -> Cold {
     let store = Arc::new(std::mem::take(&mut r.store));
-    let blobs = Counting {
-        inner: store.clone(),
-        reads: Mutex::default(),
-    };
+    let blobs = Counting::new(store.clone());
     let mut g = Graph::new(&*store, REPO);
     let top = g.get(cs).await.expect("cs").generation;
     let mut ctx = Ctx::new(&*store, &blobs, REPO, g, top, limit);
