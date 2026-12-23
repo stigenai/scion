@@ -10,6 +10,7 @@
 //! another path (a deleted file with the same or similar content, as git finds renames) keeps
 //! the old path's blame there.
 
+use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -620,7 +621,7 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
     let total = versions.len();
     let mut iter = versions.into_iter().enumerate();
     let (_, (first_cs, first_blob)) = iter.next().ok_or_else(|| QueryError::PathNotFound(path.to_owned()))?;
-    let mut prev = content(blobs, &first_blob).await?;
+    let mut prev = Bytes::from(content(blobs, &first_blob).await?);
     let from_cache = base.is_some();
     let mut lines = match base {
         Some(lines) => lines,
@@ -638,8 +639,22 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
         save(meta, repo, &first_cs, path, &lines).await?;
     }
     let mut last = (first_cs, first_blob);
-    for (i, (introduced_by, blob)) in iter {
-        let data = content(blobs, &blob).await?;
+    let items: Vec<_> = iter.collect();
+    // The next contents are read in one call (a pack reads the blobs of one call together)
+    let mut ahead: VecDeque<Bytes> = VecDeque::new();
+    let mut batch = 1usize;
+    for (k, &(i, (introduced_by, blob))) in items.iter().enumerate() {
+        if ahead.is_empty() {
+            let ids: Vec<ObjectId> = items[k..(k + batch).min(items.len())]
+                .iter()
+                .map(|(_, (_, b))| *b)
+                .collect();
+            for (id, got) in ids.iter().zip(blobs.get_many(&ids).await?) {
+                ahead.push_back(got.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
+            }
+        }
+        let data = ahead.pop_front().expect("batch");
+        batch = (PREFETCH_BYTES / data.len().max(1)).clamp(1, 16);
         lines = carry(&prev, &lines, &data, introduced_by);
         from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
         // Only now: until the other parents are applied, the lines credit the merge
@@ -656,6 +671,9 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
         lines,
     })
 }
+
+/// The contents of the next versions are read in one call while their total is about this size.
+const PREFETCH_BYTES: usize = 8 << 20;
 
 /// 中间版本每隔多少个存一个缓存检查点。
 const CHECKPOINT_EVERY: usize = 32;
