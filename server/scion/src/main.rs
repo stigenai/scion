@@ -795,8 +795,15 @@ async fn run_cache(args: CacheArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Use aws-lc-rs for every TLS path: ring cannot do hybrid X25519MLKEM768.
+fn install_crypto_provider() {
+    // Err means a provider is already installed, which is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    install_crypto_provider();
     let cli = Cli::parse();
     match cli.command {
         Command::Version => {

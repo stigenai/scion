@@ -2107,8 +2107,15 @@ fn changes_working_copy(cmd: &Command) -> bool {
     }
 }
 
+/// Use aws-lc-rs for every TLS path: ring cannot do hybrid X25519MLKEM768.
+fn install_crypto_provider() {
+    // Err means a provider is already installed, which is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_crypto_provider();
     // clap 对用法错误以退出码 2 结束，符合约定
     let matches = command().get_matches_from(git_count_args(std::env::args_os()));
     run(Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())).await
