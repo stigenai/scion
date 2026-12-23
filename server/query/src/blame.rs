@@ -10,7 +10,7 @@
 //! another path (a deleted file with the same or similar content, as git finds renames) keeps
 //! the old path's blame there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -72,10 +72,70 @@ struct Ctx<'a> {
     /// Generation of the requested commit. No commit that this request reaches is above it.
     top: u64,
     history: HashMap<String, Arc<[Candidate]>>,
+    memo: Memo,
+}
+
+/// The most bytes (keys and encoded values) that the memo of one request holds.
+const MEMO_BYTES: usize = 64 << 20;
+
+/// The results of versions that one request computed, by the key of the persisted cache. The
+/// oldest entry leaves first. A hit has the same meaning as a persisted hit.
+struct Memo {
+    entries: HashMap<Vec<u8>, Vec<u8>>,
+    order: VecDeque<Vec<u8>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Memo {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<ObjectId>> {
+        self.entries.get(key).and_then(|v| decode(v))
+    }
+
+    /// Does nothing when the key is present, or when the entry alone is above the limit.
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        let size = key.len() + value.len();
+        if size > self.limit || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes + size > self.limit
+            && let Some(old) = self.order.pop_front()
+        {
+            if let Some(v) = self.entries.remove(&old) {
+                self.bytes -= old.len() + v.len();
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    /// Stores `lines` under `key`. The encoding runs only when the key is new.
+    fn put(&mut self, key: Vec<u8>, lines: &[ObjectId]) {
+        if self.limit > 0 && !self.entries.contains_key(&key) {
+            self.insert(key, encode(lines));
+        }
+    }
 }
 
 impl<'a> Ctx<'a> {
-    fn new(meta: &'a dyn MetaStore, blobs: &'a dyn BlobStore, repo: &'a str, g: Graph<'a>, top: u64) -> Self {
+    fn new(
+        meta: &'a dyn MetaStore,
+        blobs: &'a dyn BlobStore,
+        repo: &'a str,
+        g: Graph<'a>,
+        top: u64,
+        memo_limit: usize,
+    ) -> Self {
         Self {
             meta,
             blobs,
@@ -83,6 +143,7 @@ impl<'a> Ctx<'a> {
             g,
             top,
             history: HashMap::new(),
+            memo: Memo::new(memo_limit),
         }
     }
 
@@ -151,7 +212,16 @@ fn encode(lines: &[ObjectId]) -> Vec<u8> {
     let mut commits: Vec<ObjectId> = Vec::new();
     let mut index: HashMap<ObjectId, u64> = HashMap::new();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut prev: Option<ObjectId> = None;
     for id in lines {
+        // Most lines have the same commit as the line before: no hash lookup then
+        if prev == Some(*id)
+            && let Some((n, _)) = ranges.last_mut()
+        {
+            *n += 1;
+            continue;
+        }
+        prev = Some(*id);
         let i = *index.entry(*id).or_insert_with(|| {
             commits.push(*id);
             commits.len() as u64 - 1
@@ -384,6 +454,9 @@ async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path
             return Ok(None);
         }
         versions.push((intro, blob));
+        if let Some(lines) = ctx.memo.get(&cache_key(&intro, path)) {
+            return Ok(Some((versions, Some(lines))));
+        }
         // 最新版本单独查一次（重复查询的常见情况），之后每 PROBE_BATCH 个版本批量查一次：
         // 远端数据库上逐版本查询的往返会主导冷启动耗时
         if versions.len() - probed >= if probed == 0 { 1 } else { PROBE_BATCH }
@@ -448,15 +521,16 @@ async fn probe(
 }
 
 /// 不依赖索引：沿第一父提交链逐个比较目录树中的文件。
-async fn versions_by_scan(
-    meta: &dyn MetaStore,
-    g: &mut Graph<'_>,
-    trees: &Trees<'_>,
-    repo: &str,
-    cs: ObjectId,
-    blob: ObjectId,
-    path: &str,
-) -> Result<Versions> {
+async fn versions_by_scan(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path: &str) -> Result<Versions> {
+    let Ctx {
+        meta,
+        blobs,
+        repo,
+        g,
+        memo,
+        ..
+    } = ctx;
+    let (meta, repo, trees) = (*meta, *repo, &Trees(*blobs));
     let mut versions: Vec<(ObjectId, ObjectId)> = Vec::new();
     let (mut cur, mut blob) = (cs, blob);
     loop {
@@ -467,7 +541,10 @@ async fn versions_by_scan(
             }
             cur = parent;
         }
-        if let Some(lines) = cached(meta, repo, &cur, path).await? {
+        if let Some(lines) = match memo.get(&cache_key(&cur, path)) {
+            Some(lines) => Some(lines),
+            None => cached(meta, repo, &cur, path).await?,
+        } {
             versions.push((cur, blob));
             return Ok((versions, Some(lines)));
         }
@@ -495,10 +572,9 @@ pub async fn blame(
 ) -> Result<BlameResult> {
     let mut g = Graph::new(meta, repo);
     let top = g.get(cs).await?.generation;
-    let mut ctx = Ctx::new(meta, blobs, repo, g, top);
+    let mut ctx = Ctx::new(meta, blobs, repo, g, top, MEMO_BYTES);
     blame_in(&mut ctx, cs, path).await
 }
-
 /// `blame` inside one request: the calls for other parents and other paths share `ctx`.
 async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameResult> {
     let (meta, blobs, repo) = (ctx.meta, ctx.blobs, ctx.repo);
@@ -513,7 +589,7 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
 
     let (mut versions, base) = match versions_by_index(ctx, cs, entry.id, path).await? {
         Some(v) => v,
-        None => versions_by_scan(meta, &mut ctx.g, &trees, repo, cs, entry.id, path).await?,
+        None => versions_by_scan(ctx, cs, entry.id, path).await?,
     };
 
     // 从最老的版本往新计算。只缓存最终版本和每 CHECKPOINT_EVERY 个版本一个检查点：
@@ -535,6 +611,7 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
             lines
         }
     };
+    ctx.memo.put(cache_key(&first_cs, path), &lines);
     if !from_cache && total == 1 {
         save(meta, repo, &first_cs, path, &lines).await?;
     }
@@ -543,6 +620,8 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
         let data = content(blobs, &blob).await?;
         lines = carry(&prev, &lines, &data, introduced_by);
         from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
+        // Only now: until the other parents are applied, the lines credit the merge
+        ctx.memo.put(cache_key(&introduced_by, path), &lines);
         if i + 1 == total || i % CHECKPOINT_EVERY == 0 {
             save(meta, repo, &introduced_by, path, &lines).await?;
         }

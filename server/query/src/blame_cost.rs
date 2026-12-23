@@ -11,7 +11,7 @@ use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, PathChange, Red
 
 use super::tests::REPO;
 use super::tests::Repo;
-use super::{Ctx, QueryError, blame, blame_in};
+use super::{Ctx, MEMO_BYTES, Memo, QueryError, blame, blame_in};
 use crate::Graph;
 
 /// A blob store that counts how often each object is read.
@@ -33,7 +33,10 @@ impl BlobStore for Counting {
     }
 
     async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
-        *self.reads.lock().expect("lock").entry(*id).or_default() += 1;
+        // Only file contents: the trees are objects of the same store
+        if id.kind() == scion_object::ObjectKind::Blob {
+            *self.reads.lock().expect("lock").entry(*id).or_default() += 1;
+        }
         self.inner.get(id).await
     }
 
@@ -62,7 +65,6 @@ async fn merge_history(r: &mut Repo, rounds: usize) -> (ObjectId, usize) {
 }
 
 #[tokio::test]
-#[ignore = "red until the memo"]
 async fn merges_do_not_replay_versions_again() {
     let mut r = Repo::new().await;
     let (tip, versions) = merge_history(&mut r, 60).await;
@@ -131,9 +133,13 @@ async fn a_redacted_version_still_fails() {
 }
 
 async fn ctx_for<'a>(r: &'a Repo, top: ObjectId) -> Ctx<'a> {
+    ctx_with(r, top, super::MEMO_BYTES).await
+}
+
+async fn ctx_with<'a>(r: &'a Repo, top: ObjectId, memo_limit: usize) -> Ctx<'a> {
     let mut g = Graph::new(&r.store, REPO);
     let top = g.get(top).await.expect("top").generation;
-    Ctx::new(&r.store, &r.store, REPO, g, top)
+    Ctx::new(&r.store, &r.store, REPO, g, top, memo_limit)
 }
 
 #[tokio::test]
@@ -169,4 +175,145 @@ async fn a_history_loaded_for_a_low_commit_has_the_rows_of_a_higher_sibling() {
     let rows = ctx.history("f").await.expect("history");
     assert!(rows.iter().any(|c| c.cs == tip), "the history stops at the low commit");
     assert_eq!(rows.len(), 5);
+}
+
+/// A history of about 30 commits: merges, a merge of 3 parents besides the first, a rename, a
+/// file that one commit deletes and a later commit adds again, and the sequence of trap 3:
+/// one commit adds `f` and `g`; the main branch deletes `f` and renames `g` to `f`; a side
+/// branch edits the first `f`; a merge combines both and adds a line of its own.
+async fn mixed_history(indexed: bool) -> (Repo, Vec<ObjectId>) {
+    let mut r = Repo::with_index(indexed).await;
+    let c0 = r
+        .commit(
+            &[],
+            &[("f", Some("a\nb\nc\n")), ("g", Some("g1\ng2\n")), ("h", Some("h0\n"))],
+        )
+        .await;
+    let c1 = r.commit(&[c0], &[("f", None)]).await;
+    let c2 = r.commit(&[c1], &[("g", None), ("f", Some("g1\ng2\n"))]).await;
+    let s1 = r
+        .commit(&[c0], &[("f", Some("a\nB\nc\n")), ("h", Some("h0\ns1\n"))])
+        .await;
+    let m1 = r
+        .commit(&[c2, s1], &[("f", Some("g1\ng2\nown\n")), ("h", Some("h0\ns1\nm1\n"))])
+        .await;
+    let d1 = r.commit(&[m1], &[("h", Some("h0\ns1\nm1\nd1\n"))]).await;
+    let e1 = r.commit(&[m1], &[("k", Some("k0\n"))]).await;
+    let e2 = r
+        .commit(&[e1], &[("k", Some("k0\nk1\n")), ("h", Some("e2\nh0\ns1\nm1\n"))])
+        .await;
+    let m2 = r
+        .commit(
+            &[d1, e2],
+            &[("h", Some("e2\nh0\ns1\nm1\nd1\nm2\n")), ("k", Some("k0\nk1\nown\n"))],
+        )
+        .await;
+    let x1 = r
+        .commit(&[m2], &[("f", None), ("dir/f2", Some("g1\ng2\nown\nmore\n"))])
+        .await;
+    let x2 = r.commit(&[x1], &[("dir/f2", Some("g0\ng1\ng2\nown\nmore\n"))]).await;
+    let y1 = r.commit(&[x2], &[("h", None)]).await;
+    let y2 = r.commit(&[y1], &[("h", Some("h0\nagain\n"))]).await;
+    let y3 = r.commit(&[y2], &[("h", Some("h0\nagain\ny3\n"))]).await;
+    let t1 = r.commit(&[y3], &[("k", Some("k0\nk1\nown\nt1\n"))]).await;
+    let t2 = r.commit(&[y3], &[("k", Some("t2\nk0\nk1\nown\n"))]).await;
+    let t3 = r.commit(&[y3], &[("k", Some("k0\nk1\nt3\nown\n"))]).await;
+    let m3 = r
+        .commit(&[y3, t1, t2, t3], &[("k", Some("t2\nk0\nk1\nt3\nown\nt1\nm3\n"))])
+        .await;
+    let mut all = vec![c0, c1, c2, s1, m1, d1, e1, e2, m2, x1, x2, y1, y2, y3, t1, t2, t3, m3];
+    let mut tip = m3;
+    let mut text = String::from("h0\nagain\ny3\n");
+    for i in 0..8 {
+        text = format!("{text}z{i}\n");
+        tip = r.commit(&[tip], &[("h", Some(&text))]).await;
+        all.push(tip);
+    }
+    (r, all)
+}
+
+struct Cold {
+    result: String,
+    reads: usize,
+    entries: usize,
+}
+
+/// One cold blame on a new store, so that no persisted result of an earlier call helps.
+async fn cold(indexed: bool, at: usize, path: &str, limit: usize) -> Cold {
+    let (mut r, ids) = mixed_history(indexed).await;
+    cold_in(&mut r, ids[at], path, limit).await
+}
+
+async fn cold_in(r: &mut Repo, cs: ObjectId, path: &str, limit: usize) -> Cold {
+    let store = Arc::new(std::mem::take(&mut r.store));
+    let blobs = Counting {
+        inner: store.clone(),
+        reads: Mutex::default(),
+    };
+    let mut g = Graph::new(&*store, REPO);
+    let top = g.get(cs).await.expect("cs").generation;
+    let mut ctx = Ctx::new(&*store, &blobs, REPO, g, top, limit);
+    let result = format!("{:?}", blame_in(&mut ctx, cs, path).await);
+    Cold {
+        result,
+        reads: blobs.total(),
+        entries: ctx.memo.entries.len(),
+    }
+}
+
+#[tokio::test]
+async fn memo_does_not_change_the_result() {
+    let count = mixed_history(true).await.1.len();
+    assert!(count >= 26, "{count} commits");
+    for at in 0..count {
+        for path in ["f", "g", "h", "k", "dir/f2", "nope"] {
+            let reference = cold(true, at, path, 0).await.result;
+            for indexed in [true, false] {
+                for limit in [0, 1024, MEMO_BYTES] {
+                    let got = cold(indexed, at, path, limit).await.result;
+                    assert_eq!(got, reference, "commit {at}, {path}, limit {limit}, indexed {indexed}");
+                }
+            }
+        }
+    }
+    // The history of the replay test, at the tip, with the three limits: the same result, memo
+    // hits at the default limit and evictions at 1 KiB
+    let mut runs = Vec::new();
+    for limit in [0, 1024, MEMO_BYTES] {
+        let mut r = Repo::new().await;
+        let (tip, _) = merge_history(&mut r, 12).await;
+        runs.push(cold_in(&mut r, tip, "f", limit).await);
+    }
+    let [none, small, full] = &runs[..] else { unreachable!() };
+    assert!(none.result == small.result && small.result == full.result);
+    assert_eq!(none.entries, 0);
+    assert!(
+        full.reads < none.reads,
+        "no memo hit: {} reads, {} without",
+        full.reads,
+        none.reads
+    );
+    assert!(
+        small.entries > 0 && small.entries < full.entries,
+        "no eviction at 1 KiB"
+    );
+}
+
+#[test]
+fn memo_stays_below_its_limit() {
+    let mut memo = Memo::new(1000);
+    let key = |i: u8| vec![i; 10];
+    for i in 0..50u8 {
+        memo.insert(key(i), vec![i; 90]);
+        assert!(memo.bytes <= 1000, "{} bytes", memo.bytes);
+    }
+    assert!(memo.entries.contains_key(&key(49)), "the newest entry is missing");
+    assert!(!memo.entries.contains_key(&key(0)), "the oldest entry is still there");
+    assert_eq!(memo.entries.len(), 10);
+    // Present key: no change. Value above the limit: not stored, nothing evicted.
+    memo.insert(key(49), vec![0; 5]);
+    assert_eq!(memo.bytes, 1000);
+    memo.insert(key(99), vec![0; 2000]);
+    assert!(!memo.entries.contains_key(&key(99)));
+    assert_eq!(memo.entries.len(), 10);
 }
