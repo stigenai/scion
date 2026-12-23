@@ -346,6 +346,7 @@ fn line_ops_match_text_diff() {
         (b"a\nb\nc".to_vec(), b"a\nc".to_vec()),
         (b"a\r\nb\r\n".to_vec(), b"a\r\nc\r\n".to_vec()),
         (b"a\rb\nc\n".to_vec(), b"a\rd\nc\n".to_vec()),
+        (b"a\rb\rc\rd\n".to_vec(), b"a\rx\rc\ry\n".to_vec()),
         (b"a\nb\nb\nb\nc\n".to_vec(), b"a\nb\nc\nb\nb\n".to_vec()),
     ];
     // Repeated lines: small alphabets, so that the LCS has many choices

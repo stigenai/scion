@@ -299,9 +299,9 @@ fn diff_algorithm(old: &[u8], new: &[u8]) -> similar::Algorithm {
 /// A middle part of at most 100,000 cells goes straight to the LCS on the lines: this skips the
 /// hash of all lines. `TextDiff` also diffs the lines of `tokenize_lines` (it divides at a lone
 /// `\r` too), and its LCS and `Compact` only compare lines for equality, so the ops are the
-/// same. [`diff_algorithm`] counts lines divided at `\n` only, so it counts at most as many
-/// cells, never above 4,000,000 here, and it also picks the LCS. Myers goes the long way: its
-/// heuristics depend on the integer that each line gets.
+/// same. [`diff_algorithm`] counts lines divided at `\n` only. Next to a lone `\r` it can count
+/// more or fewer cells than the short path does. The tests found no input where the ops differ.
+/// Myers goes the long way: its heuristics depend on the integer that each line gets.
 fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
     use similar::DiffableStr;
     const SHORT_CELLS: usize = 100_000;
