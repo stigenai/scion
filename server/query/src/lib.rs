@@ -423,7 +423,7 @@ pub async fn load_changeset(blobs: &dyn BlobStore, id: ObjectId) -> Result<Chang
     Changeset::decode(&bytes).map_err(|e| QueryError::Corrupt(id, e.to_string()))
 }
 
-async fn load_changesets(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<Changeset>> {
+pub async fn load_changesets(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<Changeset>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
