@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use scion_api::{App, ServerConfig};
 
 #[derive(Debug, Parser)]
@@ -25,6 +25,14 @@ struct Cli {
     log_format: LogFormat,
     #[command(subcommand)]
     command: Command,
+}
+
+/// The command line. Help shows the names of environment variables, never their values: some hold credentials.
+fn command() -> clap::Command {
+    fn hide(cmd: clap::Command) -> clap::Command {
+        cmd.mut_args(|a| a.hide_env_values(true)).mut_subcommands(hide)
+    }
+    hide(Cli::command())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -822,7 +830,7 @@ fn install_crypto_provider() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     install_crypto_provider();
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
     match cli.command {
         Command::Version => {
             println!("{}", version_text());
@@ -948,7 +956,6 @@ async fn admin_ops(cmd: AdminCmd, env: impl Fn(&str) -> Option<String>) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn cli_definition_is_valid() {
