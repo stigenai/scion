@@ -432,6 +432,39 @@ pub async fn derived<S: MetaStore + ?Sized>(s: &S) {
         s.put_derived_many("nope", "x", 1, &batch).await,
         Err(Error::RepoNotFound(_))
     ));
+    // Multi-kind batched write: unsorted + duplicate keys keep the first value per (kind, version, key).
+    let k1 = vec![
+        (b"z".to_vec(), b"1".to_vec()),
+        (b"a".to_vec(), b"2".to_vec()),
+        (b"z".to_vec(), b"dup".to_vec()),
+    ];
+    let k2 = vec![(b"m".to_vec(), b"3".to_vec()), (b"b".to_vec(), b"4".to_vec())];
+    let batches = [
+        ("batch-k1", 1u32, k1),
+        ("batch-empty", 1u32, Vec::new()),
+        ("batch-k2", 2u32, k2),
+    ];
+    s.put_derived_batches("der/a", &batches).await.expect("put batches");
+    assert_eq!(
+        s.get_derived("der/a", "batch-k1", 1, b"z").await,
+        Ok(Some(b"1".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k1", 1, b"a").await,
+        Ok(Some(b"2".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k2", 2, b"m").await,
+        Ok(Some(b"3".to_vec()))
+    );
+    assert_eq!(
+        s.get_derived("der/a", "batch-k2", 2, b"b").await,
+        Ok(Some(b"4".to_vec()))
+    );
+    assert!(matches!(
+        s.put_derived_batches("nope", &batches).await,
+        Err(Error::RepoNotFound(_))
+    ));
 }
 
 /// 批量读取提交记录与 PathHistory 索引。
@@ -548,6 +581,66 @@ pub async fn history_index<S: MetaStore + ?Sized>(s: &S) {
     ));
     assert!(matches!(
         s.changesets_below("nope", 1, 1).await,
+        Err(Error::RepoNotFound(_))
+    ));
+
+    // path_commits: directory index, exact files, strict ancestor files, and indexed flag
+    let empty_unindexed = s.path_commits("hist/b", "src", 10, 10).await.expect("unindexed");
+    assert!(empty_unindexed.commits.is_empty() && !empty_unindexed.indexed);
+
+    let dir_commits = s.path_commits("hist/a", "src", 10, 10).await.expect("dir commits");
+    assert!(dir_commits.indexed);
+    assert_eq!(
+        dir_commits.commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)],
+        "commit 2 touched two files under src/ and collapses to one entry"
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/b", 10, 10)
+            .await
+            .expect("nested dir")
+            .commits,
+        vec![(cs(2), 2)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/a.rs", 10, 10)
+            .await
+            .expect("file")
+            .commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src/a.rs/deeper", 10, 10)
+            .await
+            .expect("ancestor file")
+            .commits,
+        vec![(cs(3), 3), (cs(2), 2), (cs(1), 1)]
+    );
+    assert_eq!(
+        s.path_commits("hist/a", "src", 2, 1).await.expect("limit").commits,
+        vec![(cs(2), 2)]
+    );
+    let miss = s.path_commits("hist/a", "nope", 10, 10).await.expect("missing path");
+    assert!(miss.commits.is_empty() && miss.indexed);
+    assert!(matches!(
+        s.path_commits("nope", "src", 1, 1).await,
+        Err(Error::RepoNotFound(_))
+    ));
+
+    // get_changesets batch lookup
+    let ghost = cs(99);
+    let batch = s
+        .get_changesets("hist/a", &[cs(1), cs(3), ghost, cs(1)])
+        .await
+        .expect("batch");
+    let mut got_ids: Vec<ObjectId> = batch.into_iter().map(|r| r.id).collect();
+    got_ids.sort();
+    let mut want_ids = vec![cs(1), cs(3)];
+    want_ids.sort();
+    assert_eq!(got_ids, want_ids);
+    assert!(s.get_changesets("hist/a", &[]).await.expect("empty").is_empty());
+    assert!(matches!(
+        s.get_changesets("nope", &[cs(1)]).await,
         Err(Error::RepoNotFound(_))
     ));
 }

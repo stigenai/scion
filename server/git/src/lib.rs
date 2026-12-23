@@ -60,6 +60,10 @@ pub type Body = BoxBody<Bytes, Infallible>;
 const MAX_REQUEST: usize = 16 << 20;
 /// The largest push accepted: the commands and the pack, spooled to a temporary file.
 const MAX_PUSH: usize = 16 << 30;
+/// How long an upload-pack response may stay silent before emitting an empty side-band-2 keepalive
+/// packet (`0005\x02`), matching git's default `uploadpack.keepAlive` (5 s) so HTTP/2 proxies and
+/// gateways do not reset the stream with `INTERNAL_ERROR` during slow planning or pack streaming.
+const UPLOAD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The endpoints of the smart HTTP protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,16 +389,27 @@ impl Gateway {
             Some((commit, raw)) => (commit, Some(raw)),
             None => (c.new, None),
         };
-        let new = conv
-            .convert(identity.principal, backend, tip)
+        let allow_tip_gitlinks = name.starts_with(upload::TAG_PREFIX);
+        let (new, ff_in_memory) = conv
+            .convert_for_ref_with_base(
+                identity.principal,
+                backend,
+                tip,
+                allow_tip_gitlinks,
+                current.map(|s| s.target),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let update = match current {
             None => receive::RefUpdate::Create { name, new, annotation },
             Some(state) => {
-                let ff = scion_query::is_ancestor(self.meta.as_ref(), repo, state.target, new)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let ff = if ff_in_memory {
+                    true
+                } else {
+                    scion_query::is_ancestor(self.meta.as_ref(), repo, state.target, new)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
                 if ff {
                     receive::RefUpdate::Land { name, new }
                 } else {
@@ -461,9 +476,11 @@ impl Gateway {
 }
 
 /// Answers a fetch request into `tx`. An error before the pack starts goes to the client as an
-/// `ERR` packet, in place of the acknowledgments, so that git prints just that; once the pack has
-/// started, on side band 3 (without side bands the pack just ends). The plan and the commits are
-/// built before answering, as that is where most errors come from.
+/// `ERR` packet, in place of the acknowledgments, so that git prints just that; once the pack (or
+/// a side-band keepalive while planning) has started, errors go on side band 3 (without side bands
+/// the pack just ends). The plan and the commits are built before answering for fast fetches, while
+/// slow fetches flush the section header and emit empty side-band-2 keepalives (`0005\x02`) so
+/// intermediate HTTP/2 proxies do not reset idle streams.
 async fn fetch(
     meta: &dyn MetaStore,
     blobs: &dyn BlobStore,
@@ -475,31 +492,107 @@ async fn fetch(
     if req.wants.is_empty() {
         return;
     }
-    let started = match negotiate(meta, blobs, repo, req, v2).await {
+    let opts = upload::PackOptions {
+        thin: req.thin_pack,
+        ofs: req.ofs_delta,
+    };
+    let (head, sel) = match negotiate(meta, blobs, repo, req, v2).await {
         Ok((head, None)) => {
             let _ = tx.send(head.freeze()).await;
             return;
         }
-        Ok((head, Some(sel))) => start_pack(meta, blobs, repo, &sel).await.map(|s| (head, s)),
-        Err(e) => Err(e),
-    };
-    let (head, started) = match started {
-        Ok(s) => s,
+        Ok((head, Some(sel))) => (head.freeze(), sel),
         Err(e) => {
             tracing::warn!(%repo, error = %e, "git fetch failed");
             let _ = tx.send(err_pkt(&e)).await;
             return;
         }
     };
-    if tx.send(head.freeze()).await.is_err() {
-        return;
-    }
-    let out = Out::new(tx.clone(), req.side_band, !req.no_progress);
-    let opts = upload::PackOptions {
-        thin: req.thin_pack,
-        ofs: req.ofs_delta,
+    let mut head = Some(head);
+    let mut last_sent = tokio::time::Instant::now();
+    let mut tick = if req.side_band {
+        let mut t = tokio::time::interval(UPLOAD_KEEPALIVE);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate t=0 tick so fast errors still go out as top-level `ERR` packets.
+        t.tick().await;
+        Some(t)
+    } else {
+        None
     };
-    match upload::write_pack(started, &out, opts).await {
+    let start_res = {
+        let fut = start_pack(meta, blobs, repo, &sel, opts);
+        tokio::pin!(fut);
+        if let Some(tick) = tick.as_mut() {
+            loop {
+                tokio::select! {
+                    res = &mut fut => break Some(res),
+                    _ = tx.closed() => break None,
+                    _ = tick.tick() => {
+                        if let Some(h) = head.take()
+                            && tx.send(h).await.is_err()
+                        {
+                            break None;
+                        }
+                        if tx.send(pkt::band(2, b"")).await.is_err() {
+                            break None;
+                        }
+                        last_sent = tokio::time::Instant::now();
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                res = &mut fut => Some(res),
+                _ = tx.closed() => None,
+            }
+        }
+    };
+    let Some(start_res) = start_res else {
+        return;
+    };
+    let started = match start_res {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(%repo, error = %e, "git fetch failed");
+            if head.is_some() {
+                let _ = tx.send(err_pkt(&e)).await;
+            } else {
+                let out = Out::new(tx.clone(), req.side_band, !req.no_progress);
+                out.error(&e.to_string()).await;
+            }
+            return;
+        }
+    };
+    if let Some(h) = head.take() {
+        if tx.send(h).await.is_err() {
+            return;
+        }
+        last_sent = tokio::time::Instant::now();
+        if let Some(tick) = tick.as_mut() {
+            tick.reset();
+        }
+    }
+    let out = Out::with_started(tx.clone(), req.side_band, !req.no_progress, last_sent);
+    let write_res = if let Some(tick) = tick.as_mut() {
+        let mut write_fut = std::pin::pin!(upload::write_pack(started, &out, opts));
+        loop {
+            tokio::select! {
+                res = &mut write_fut => break res,
+                _ = tx.closed() => return,
+                _ = tick.tick() => {
+                    if out.idle_for() >= UPLOAD_KEEPALIVE {
+                        out.try_keepalive();
+                    }
+                }
+            }
+        }
+    } else {
+        tokio::select! {
+            res = upload::write_pack(started, &out, opts) => res,
+            _ = tx.closed() => return,
+        }
+    };
+    match write_res {
         Ok(()) => out.flush().await,
         Err(e) => {
             tracing::warn!(%repo, error = %e, "git fetch failed");
@@ -621,10 +714,11 @@ async fn start_pack<'a>(
     blobs: &'a dyn BlobStore,
     repo: &'a str,
     sel: &Selection,
+    opts: upload::PackOptions,
 ) -> Result<upload::Started<'a>> {
     let plan = scion_store::timed(
         "plan",
-        upload::plan(meta, blobs, repo, &sel.wants, &sel.haves, &sel.cut, sel.filter),
+        upload::plan_with_options(meta, blobs, repo, &sel.wants, &sel.haves, &sel.cut, sel.filter, opts),
     )
     .await?;
     scion_store::timed("redactions", upload::check_redactions(meta, repo, &plan.files)).await?;
@@ -1162,6 +1256,15 @@ mod tests {
             self.now.fetch_sub(1, SeqCst);
             got
         }
+        async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+            use futures::{StreamExt as _, TryStreamExt as _};
+            futures::StreamExt::map(futures::stream::iter(ids.iter().copied()), |id| async move {
+                self.get(&id).await
+            })
+            .buffered(16)
+            .try_collect()
+            .await
+        }
         async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
             self.inner.exists(id).await
         }
@@ -1319,6 +1422,7 @@ mod tests {
                         .into_iter()
                         .filter(|(id, _)| id.kind() == scion_object::ObjectKind::Tree)
                         .collect(),
+                    decoded_trees: b.decoded_trees,
                 })
                 .collect())
         }
@@ -1602,5 +1706,250 @@ mod tests {
         // Indexed once: an unknown SHA now fails without walking again
         let e = upload::resolve_wants(g.meta.as_ref(), g.blobs.as_ref(), "r", &[[9; 20]]).await;
         assert!(matches!(e, Err(Error::Protocol(m)) if m.contains("not our ref")));
+    }
+
+    /// A blob store that sleeps on every read (including `get_many`), used with paused tokio time
+    /// to test upload-pack stream keepalives during slow planning and pack streaming.
+    struct DelayedBlobs {
+        inner: Arc<dyn BlobStore>,
+        delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for DelayedBlobs {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get(id).await
+        }
+        async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get_many(ids).await
+        }
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    /// A shallow `git clone --depth 1` whose planning and blob reads exceed a proxy's stream idle
+    /// timeout must flush `shallow-info` + `packfile` and emit empty side-band-2 keepalive frames
+    /// (`0005\x02`) so HTTP/2 proxies do not reset the stream with `INTERNAL_ERROR`.
+    #[tokio::test(start_paused = true)]
+    async fn shallow_upload_pack_emits_keepalive_during_slow_plan_and_write() {
+        use scion_object::{Changeset, EntryMode, FileChange, Signature};
+        use std::time::Duration;
+
+        let store = Arc::new(scion_store::MemStore::new());
+        store.create_repo("r").await.expect("repo");
+        let writer = scion_land::ChangesetWriter::new(store.clone(), store.clone());
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@x".into(),
+            time_ms: 1_700_000_000_000,
+            tz_offset_minutes: 0,
+        };
+        let f1 = Bytes::from_static(b"parent file\n");
+        let f2 = Bytes::from(vec![b'z'; 16_384]);
+        let (id1, id2) = (ObjectId::of_blob(&f1), ObjectId::of_blob(&f2));
+        writer
+            .store("r", &[(id1, f1.clone()), (id2, f2.clone())])
+            .await
+            .expect("store");
+        let c1 = Changeset::new(
+            vec![],
+            sig.clone(),
+            sig.clone(),
+            "first\n",
+            [1; 16],
+            vec![FileChange::put("a/one.txt", EntryMode::File, id1, f1.len() as u64)],
+            Default::default(),
+        )
+        .expect("c1");
+        let r1 = writer.create("r", &c1).await.expect("r1");
+        let c2 = Changeset::new(
+            vec![r1.id],
+            sig.clone(),
+            sig,
+            "second\n",
+            [2; 16],
+            vec![FileChange::put("a/b/c/big.bin", EntryMode::File, id2, f2.len() as u64)],
+            Default::default(),
+        )
+        .expect("c2");
+        let r2 = writer.create("r", &c2).await.expect("r2");
+        store
+            .cas_ref("r", "main", scion_store::RefExpect::Absent, r2.id)
+            .await
+            .expect("ref");
+        let tip_sha = scion_query::derive_git_sha(store.as_ref(), store.as_ref(), "r", r2.id)
+            .await
+            .expect("derive");
+
+        // Each tree level and blob batch sleeps 6 s (> 5 s keepalive, > 5.5 s proxy idle limit).
+        let delayed: Arc<dyn BlobStore> = Arc::new(DelayedBlobs {
+            inner: store.clone(),
+            delay: Duration::from_secs(6),
+        });
+        let g = Gateway::new(store.clone(), delayed, Guard::disabled(), "0.0.0");
+
+        let mut req_body = BytesMut::new();
+        pkt::put_line(&mut req_body, "command=fetch");
+        pkt::put_line(&mut req_body, "agent=git/2.54.0");
+        req_body.extend_from_slice(pkt::DELIM);
+        pkt::put_line(&mut req_body, "thin-pack");
+        pkt::put_line(&mut req_body, "ofs-delta");
+        pkt::put_line(&mut req_body, "no-progress");
+        pkt::put_line(&mut req_body, &format!("want {}", hex::encode(tip_sha)));
+        pkt::put_line(&mut req_body, "deepen 1");
+        pkt::put_line(&mut req_body, "done");
+        req_body.extend_from_slice(pkt::FLUSH);
+
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/r/git-upload-pack")
+            .header("git-protocol", "version=2")
+            .body(Full::new(req_body.freeze()))
+            .expect("req");
+        let resp = g.serve(req, "r".into(), Endpoint::UploadPack).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut body = resp.into_body();
+        let mut raw = Vec::new();
+        let mut keepalives = 0usize;
+        let idle_limit = Duration::from_millis(5500);
+        while let Some(frame) = tokio::time::timeout(idle_limit, body.frame())
+            .await
+            .expect("HTTP/2 stream stayed idle past proxy timeout during upload-pack")
+        {
+            let data = frame.expect("frame").into_data().expect("data frame");
+            if data.as_ref() == b"0005\x02" {
+                keepalives += 1;
+            }
+            raw.extend_from_slice(&data);
+        }
+        assert!(
+            keepalives >= 2,
+            "expected side-band-2 keepalives during both planning and pack streaming, got {keepalives}"
+        );
+
+        let mut reader = pkt::Reader::new(&raw);
+        assert_eq!(reader.read().expect("pkt"), Some(pkt::Pkt::Data(b"shallow-info")));
+        let expected_shallow = format!("shallow {}", hex::encode(tip_sha));
+        assert_eq!(
+            reader.read().expect("pkt"),
+            Some(pkt::Pkt::Data(expected_shallow.as_bytes()))
+        );
+        assert_eq!(reader.read().expect("pkt"), Some(pkt::Pkt::Delim));
+        assert_eq!(reader.read().expect("pkt"), Some(pkt::Pkt::Data(b"packfile")));
+
+        let mut pack = Vec::new();
+        while let Some(p) = reader.read().expect("pkt") {
+            match p {
+                pkt::Pkt::Data(d) if d.first() == Some(&1) => pack.extend_from_slice(&d[1..]),
+                pkt::Pkt::Data(d) if d.first() == Some(&2) => {}
+                pkt::Pkt::Flush => break,
+                other => panic!("unexpected packet after packfile: {other:?}"),
+            }
+        }
+        let unpacked = unpack::unpack(std::io::Cursor::new(pack), 1 << 20).expect("valid shallow pack");
+        let (kind, _) = unpacked.get(&tip_sha).expect("read").expect("tip commit in pack");
+        assert!(matches!(kind, unpack::ObjType::Commit));
+    }
+
+    /// When a fetch fails after a keepalive has already flushed `packfile`, the error must go on
+    /// side-band 3 rather than emitting an invalid top-level `ERR` packet inside the packfile section.
+    #[tokio::test(start_paused = true)]
+    async fn slow_plan_error_after_keepalive_reports_on_sideband_3() {
+        use scion_object::{Changeset, EntryMode, FileChange, Signature};
+        use std::time::Duration;
+
+        let store = Arc::new(scion_store::MemStore::new());
+        store.create_repo("r").await.expect("repo");
+        let writer = scion_land::ChangesetWriter::new(store.clone(), store.clone());
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@x".into(),
+            time_ms: 1_700_000_000_000,
+            tz_offset_minutes: 0,
+        };
+        let f = Bytes::from_static(b"secret\n");
+        let fid = ObjectId::of_blob(&f);
+        writer.store("r", &[(fid, f.clone())]).await.expect("store");
+        let cs = Changeset::new(
+            vec![],
+            sig.clone(),
+            sig,
+            "c\n",
+            [7; 16],
+            vec![FileChange::put("a/b/secret.txt", EntryMode::File, fid, f.len() as u64)],
+            Default::default(),
+        )
+        .expect("cs");
+        let rec = writer.create("r", &cs).await.expect("rec");
+        store
+            .cas_ref("r", "main", scion_store::RefExpect::Absent, rec.id)
+            .await
+            .expect("ref");
+        let tip_sha = scion_query::derive_git_sha(store.as_ref(), store.as_ref(), "r", rec.id)
+            .await
+            .expect("derive");
+        store
+            .put_redactions(&[scion_store::Redaction {
+                id: fid,
+                repo: "r".into(),
+                redaction_id: "red-slow".into(),
+                reason: String::new(),
+                created_by: "root".into(),
+                created_at_ms: 0,
+                active: true,
+                purge_after_ms: None,
+                purged_at_ms: None,
+                seq: 0,
+            }])
+            .await
+            .expect("redact");
+
+        let delayed: Arc<dyn BlobStore> = Arc::new(DelayedBlobs {
+            inner: store.clone(),
+            delay: Duration::from_secs(6),
+        });
+        let g = Gateway::new(store.clone(), delayed, Guard::disabled(), "0.0.0");
+
+        let mut req_body = BytesMut::new();
+        pkt::put_line(&mut req_body, "command=fetch");
+        req_body.extend_from_slice(pkt::DELIM);
+        pkt::put_line(&mut req_body, &format!("want {}", hex::encode(tip_sha)));
+        pkt::put_line(&mut req_body, "done");
+        req_body.extend_from_slice(pkt::FLUSH);
+
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/r/git-upload-pack")
+            .header("git-protocol", "version=2")
+            .body(Full::new(req_body.freeze()))
+            .expect("req");
+        let resp = g.serve(req, "r".into(), Endpoint::UploadPack).await;
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+
+        let mut reader = pkt::Reader::new(&raw);
+        assert_eq!(reader.read().expect("pkt"), Some(pkt::Pkt::Data(b"packfile")));
+        let mut saw_keepalive = false;
+        let mut saw_band3 = String::new();
+        while let Some(p) = reader.read().expect("pkt") {
+            match p {
+                pkt::Pkt::Data(d) if d == b"\x02" => saw_keepalive = true,
+                pkt::Pkt::Data(d) if d.first() == Some(&3) => {
+                    saw_band3.push_str(&String::from_utf8_lossy(&d[1..]));
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert!(saw_keepalive, "expected keepalive before delayed error");
+        assert!(
+            saw_band3.contains("red-slow"),
+            "expected redaction error on side-band 3: {saw_band3:?}"
+        );
     }
 }

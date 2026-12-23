@@ -13,7 +13,7 @@ use common::{SCN_DEADLINE, run_captured};
 
 fn scn_in(dir: &Path, args: &[&str]) -> std::process::Output {
     run_captured(
-        Command::new(env!("CARGO_BIN_EXE_scn"))
+        Command::new(common::scn_bin())
             .current_dir(dir)
             .args(args)
             .env_remove("SCION_ENDPOINT")

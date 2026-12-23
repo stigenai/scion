@@ -40,7 +40,7 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, RetryConfig};
 use scion_object::ObjectId;
-use scion_store::{BlobStore, Error, MetaStore, PackLocation, PackedObject, Result};
+use scion_store::{BlobStore, BlobWrite, Error, MetaStore, PackLocation, PackedObject, Result};
 
 use delta::Base;
 
@@ -62,7 +62,7 @@ pub struct S3Config {
     pub virtual_hosted_style: Option<bool>,
     /// key 前缀，多个部署共用一个 bucket 时用来隔离，如 `scion/`。
     pub prefix: String,
-    /// 单个请求的最大重试次数；`None` 使用默认值（10 次，指数退避）。
+    /// 单个请求的最大重试次数；`None` 使用默认值（5 次，指数退避）。
     pub max_retries: Option<usize>,
 }
 
@@ -339,10 +339,38 @@ const REPACK_PARALLEL: usize = 32;
 const REPACK_RAW_CACHE: u64 = 256 << 20;
 /// Loose objects written at the same time.
 const PARALLEL_PUTS: usize = 16;
+/// Packs uploaded at the same time during a bulk write.
+const PARALLEL_PACK_PUTS: usize = 4;
+/// Payloads larger than this use S3 multipart upload instead of a single PUT so slow or
+/// constrained links upload bounded chunks instead of timing out and retrying the whole object.
+const MULTIPART_THRESHOLD: usize = 8 << 20;
+/// Size of each multipart upload chunk (>= S3's 5 MiB minimum for non-final parts).
+const MULTIPART_PART_SIZE: usize = 8 << 20;
+/// Maximum multipart parts uploaded concurrently for one object.
+const MULTIPART_CONCURRENCY: usize = 4;
+/// Upper bound on best-effort multipart abort cleanup after an upload error.
+const MULTIPART_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Default S3 retry count per HTTP request/part (bounded instead of object_store's 10).
+const S3_DEFAULT_MAX_RETRIES: usize = 5;
+/// Per-request S3 HTTP timeout (60s so 8 MiB multipart parts finish on slow links without retry loops).
+const S3_REQUEST_TIMEOUT: &str = "60s";
+/// S3 TCP/TLS connect timeout.
+const S3_CONNECT_TIMEOUT: &str = "5s";
+/// Maximum ids queried per `pack_locations` lookup during a bulk write.
+const PACK_LOOKUP_CHUNK: usize = 10_000;
+/// Objects smaller than this many bytes are still delta-compressed if a base hint is provided
+/// (Scion trees can be ~100 bytes and still shrink significantly against a parent tree).
+const MIN_DELTA_BYTES: usize = 64;
 /// How many ids one pack location lookup of [`BlobStore::prefetch`] asks for.
 const PREFETCH_LOOKUP: usize = 1000;
 /// How many pack trailers [`BlobStore::prefetch`] reads at once.
 const PREFETCH_PARALLEL: usize = 8;
+/// Maximum 1 MiB pack blocks prefetched per slice in [`BlobStore::get_many`].
+const GET_MANY_BLOCK_WINDOW: usize = 8;
+/// Concurrent 1 MiB pack-block reads inside [`BlobStore::get_many`].
+const GET_MANY_BLOCK_PARALLEL: usize = 4;
+/// Concurrent loose object reads inside [`BlobStore::get_many`].
+const GET_MANY_LOOSE_PARALLEL: usize = 8;
 
 /// The bytes to store for `data`: a zstd frame when it saves at least 10%, else `data` itself.
 fn encode(data: &Bytes) -> Bytes {
@@ -353,6 +381,36 @@ fn encode(data: &Bytes) -> Bytes {
         Ok(z) if z.len() < data.len() - data.len() / 10 => Bytes::from(z),
         _ => data.clone(),
     }
+}
+
+/// Same as [`encode`], reusing a per-thread zstd compression context and scratch buffer.
+fn encode_with_cctx(cctx: &mut zstd::zstd_safe::CCtx<'_>, scratch: &mut Vec<u8>, data: &Bytes) -> Bytes {
+    use zstd::zstd_safe::{CParameter, ResetDirective, compress_bound};
+
+    if data.len() < MIN_COMPRESS {
+        return data.clone();
+    }
+    if cctx.reset(ResetDirective::SessionAndParameters).is_err()
+        || cctx.set_parameter(CParameter::CompressionLevel(ZSTD_LEVEL)).is_err()
+    {
+        return encode(data);
+    }
+    let bound = compress_bound(data.len());
+    if scratch.len() < bound {
+        scratch.resize(bound, 0);
+    }
+    match cctx.compress2(&mut scratch[..bound], data) {
+        Ok(n) if n < data.len() - data.len() / 10 => Bytes::copy_from_slice(&scratch[..n]),
+        _ => data.clone(),
+    }
+}
+
+fn worker_count(items: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(items.max(1))
 }
 
 /// Maximum zstd frame size we pre-allocate from the header; larger frames fall back to streaming.
@@ -366,7 +424,11 @@ fn decompress_zstd(stored: &[u8]) -> Option<Vec<u8>> {
     {
         return Some(plain);
     }
-    zstd::stream::decode_all(stored).ok()
+    let mut plain = zstd::stream::decode_all(stored).ok()?;
+    if plain.capacity() > plain.len().saturating_add(4096) {
+        plain.shrink_to_fit();
+    }
+    Some(plain)
 }
 
 /// The object bytes from what was stored: the decompressed frame if it matches `id`, else the
@@ -390,7 +452,7 @@ async fn off_runtime<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Sen
         let n = std::thread::available_parallelism()
             .map(|v| v.get())
             .unwrap_or(4)
-            .clamp(2, 16);
+            .clamp(2, 4);
         tokio::sync::Semaphore::new(n)
     });
     match tokio::runtime::Handle::try_current() {
@@ -465,14 +527,14 @@ impl ObjectBlobStore {
 
     /// S3 兼容存储。只构造客户端，不发起网络请求；用 [`ObjectBlobStore::self_test`] 检查连通性。
     pub fn s3(cfg: &S3Config) -> Result<Self> {
-        let mut retry = RetryConfig::default();
-        if let Some(n) = cfg.max_retries {
-            retry.max_retries = n;
-        }
+        let retry = RetryConfig {
+            max_retries: cfg.max_retries.unwrap_or(S3_DEFAULT_MAX_RETRIES),
+            ..RetryConfig::default()
+        };
         Self::s3_with_retry(cfg, retry)
     }
 
-    fn s3_with_retry(cfg: &S3Config, retry: RetryConfig) -> Result<Self> {
+    fn s3_builder(cfg: &S3Config, retry: RetryConfig) -> Result<(AmazonS3Builder, S3Provider)> {
         if cfg.bucket.trim().is_empty() {
             return Err(Error::Backend("s3 bucket must not be empty".into()));
         }
@@ -491,6 +553,14 @@ impl ObjectBlobStore {
             .virtual_hosted_style
             .unwrap_or_else(|| provider.default_virtual_hosted());
         let mut b = s3_credentials(cfg)?
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(object_store::ClientConfigKey::Timeout),
+                S3_REQUEST_TIMEOUT,
+            )
+            .with_config(
+                object_store::aws::AmazonS3ConfigKey::Client(object_store::ClientConfigKey::ConnectTimeout),
+                S3_CONNECT_TIMEOUT,
+            )
             .with_retry(retry)
             .with_bucket_name(&cfg.bucket)
             .with_region(&cfg.region)
@@ -500,6 +570,11 @@ impl ObjectBlobStore {
                 .with_endpoint(endpoint)
                 .with_allow_http(endpoint.starts_with("http://"));
         }
+        Ok((b, provider))
+    }
+
+    fn s3_with_retry(cfg: &S3Config, retry: RetryConfig) -> Result<Self> {
+        let (b, provider) = Self::s3_builder(cfg, retry)?;
         let store = b.build().map_err(|e| backend("configure s3", e))?;
         Ok(Self {
             store: Arc::new(store),
@@ -791,6 +866,180 @@ impl ObjectBlobStore {
         })
     }
 
+    /// Reads loose objects concurrently with bounded parallelism.
+    async fn get_many_loose(&self, loose: &[(usize, ObjectId)], results: &mut [Option<Bytes>]) -> Result<()> {
+        if loose.is_empty() {
+            return Ok(());
+        }
+        let mut stream = futures::stream::iter(loose.iter().copied())
+            .map(|(u_idx, id)| async move { Ok::<_, Error>((u_idx, self.get_loose(&id).await?)) })
+            .buffer_unordered(GET_MANY_LOOSE_PARALLEL);
+        while let Some(item) = stream.next().await {
+            let (u_idx, data) = item?;
+            results[u_idx] = data;
+        }
+        Ok(())
+    }
+
+    /// Reads packed objects grouped by pack and sorted by offset ascending so each needed 1 MiB
+    /// pack block is fetched once per window and repacked delta chains decode in base-first waves.
+    async fn get_many_packed(
+        &self,
+        p: &Packs,
+        pack_name: [u8; 32],
+        mut entries: Vec<(usize, ObjectId, PackLocation)>,
+    ) -> Result<Vec<(usize, Option<Bytes>)>> {
+        entries.sort_unstable_by_key(|(_, _, loc)| (loc.offset, loc.len));
+        let whole_held = p.bytes.contains_key(&pack_name);
+        let mut pack_has_deltas = false;
+        let mut out: Vec<(usize, Option<Bytes>)> = Vec::with_capacity(entries.len());
+        let mut pos = 0usize;
+        while pos < entries.len() {
+            // Group consecutive entries whose block union fits in GET_MANY_BLOCK_WINDOW.
+            let start_pos = pos;
+            let mut blocks: Vec<u64> = Vec::new();
+            let mut block_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            while pos < entries.len() {
+                let loc = entries[pos].2;
+                let mut added = Vec::new();
+                if !whole_held && loc.len > 0 {
+                    let first = loc.offset / PACK_BLOCK;
+                    let last = (loc.offset + loc.len - 1) / PACK_BLOCK;
+                    if last - first < MAX_BLOCKS_PER_READ {
+                        for b in first..=last {
+                            if !block_set.contains(&b) {
+                                added.push(b);
+                            }
+                        }
+                    }
+                }
+                if pos > start_pos && blocks.len() + added.len() > GET_MANY_BLOCK_WINDOW {
+                    break;
+                }
+                for b in added {
+                    block_set.insert(b);
+                    blocks.push(b);
+                }
+                pos += 1;
+            }
+            if !blocks.is_empty() {
+                let uncached: Vec<u64> = blocks
+                    .into_iter()
+                    .filter(|b| !p.blocks.contains_key(&(pack_name, *b)))
+                    .collect();
+                if !uncached.is_empty() {
+                    let mut fetches = futures::stream::iter(uncached)
+                        .map(|b| async move { self.pack_block(p, &pack_name, b).await })
+                        .buffer_unordered(GET_MANY_BLOCK_PARALLEL);
+                    while let Some(res) = fetches.next().await {
+                        res?;
+                    }
+                }
+            }
+            let slice = &entries[start_pos..pos];
+            let mut raw: Vec<(usize, ObjectId, PackLocation, Option<Bytes>)> = Vec::with_capacity(slice.len());
+            for &(u_idx, id, loc) in slice {
+                let stored = self.stored_at(&loc).await?;
+                if let Some(s) = &stored
+                    && delta::base_of(s).is_some()
+                {
+                    pack_has_deltas = true;
+                }
+                raw.push((u_idx, id, loc, stored));
+            }
+            if !pack_has_deltas {
+                // Pre-repack packs hold independent whole objects: decode concurrently with bounded workers.
+                let mut decoded = futures::stream::iter(raw)
+                    .map(|(u_idx, id, _loc, stored)| async move {
+                        let Some(stored) = stored else {
+                            return Ok::<_, Error>((u_idx, self.get(&id).await?));
+                        };
+                        let oid = id;
+                        match off_runtime(stored.len(), move || decode(&oid, stored)).await {
+                            Some(data) => Ok((u_idx, Some(data))),
+                            None => Ok((u_idx, self.get(&id).await?)),
+                        }
+                    })
+                    .buffer_unordered(4);
+                while let Some(item) = decoded.next().await {
+                    out.push(item?);
+                }
+                continue;
+            }
+            // Repacked delta pack: decode in parallel waves where each wave holds entries whose
+            // delta base is not another undecoded entry in this slice. Seed `p.bases` after each
+            // wave so dependent deltas in later waves (and later slices) reuse decoded bases.
+            let mut pending = raw;
+            while !pending.is_empty() {
+                let pending_offsets: std::collections::HashSet<u64> =
+                    pending.iter().map(|(_, _, loc, _)| loc.offset).collect();
+                let pending_ids: std::collections::HashSet<ObjectId> =
+                    pending.iter().map(|(_, id, _, _)| *id).collect();
+                let mut ready = Vec::new();
+                let mut deferred = Vec::new();
+                for item in pending {
+                    let blocked = item
+                        .3
+                        .as_deref()
+                        .and_then(delta::base_of)
+                        .is_some_and(|base| match base {
+                            Base::At { offset, .. } => pending_offsets.contains(&offset),
+                            Base::Id(b) => pending_ids.contains(&b),
+                        });
+                    if blocked {
+                        deferred.push(item);
+                    } else {
+                        ready.push(item);
+                    }
+                }
+                // Guard against malformed cycles in stored data.
+                if ready.is_empty() {
+                    ready.push(deferred.remove(0));
+                }
+                let mut wave = futures::stream::iter(ready)
+                    .map(|(u_idx, id, loc, stored)| async move {
+                        let Some(stored) = stored else {
+                            return Ok::<_, Error>((u_idx, id, loc, self.get(&id).await?));
+                        };
+                        if let Some(base) = delta::base_of(&stored) {
+                            let found = self.undelta(&id, &loc, base, stored.clone(), 0).await?;
+                            let data = match found {
+                                Packed::Found(d) => Some(d),
+                                _ => {
+                                    let oid = id;
+                                    off_runtime(stored.len(), move || decode(&oid, stored)).await
+                                }
+                            };
+                            if let Some(d) = data {
+                                Ok((u_idx, id, loc, Some(d)))
+                            } else {
+                                Ok((u_idx, id, loc, self.get(&id).await?))
+                            }
+                        } else {
+                            let oid = id;
+                            match off_runtime(stored.len(), move || decode(&oid, stored)).await {
+                                Some(d) => Ok((u_idx, id, loc, Some(d))),
+                                None => Ok((u_idx, id, loc, self.get(&id).await?)),
+                            }
+                        }
+                    })
+                    .buffer_unordered(4);
+                while let Some(item) = wave.next().await {
+                    let (u_idx, id, loc, data) = item?;
+                    if let Some(d) = &data
+                        && id.kind() != scion_object::ObjectKind::Changeset
+                        && d.len() <= REPACK_MAX_OBJECT
+                    {
+                        p.bases.insert(BaseKey::At(pack_name, loc.offset), d.clone());
+                    }
+                    out.push((u_idx, data));
+                }
+                pending = deferred;
+            }
+        }
+        Ok(out)
+    }
+
     /// One [`PACK_BLOCK`]-sized slice of a pack, through the block cache and single-flight group.
     async fn pack_block(&self, p: &Packs, name: &[u8; 32], block: u64) -> Result<Option<Bytes>> {
         let key = (*name, block);
@@ -904,27 +1153,228 @@ impl ObjectBlobStore {
 
     /// Writes `objects` (verified, not yet packed) as packs of up to [`PACK_TARGET`] bytes.
     async fn put_packed(&self, packs: &Packs, objects: &[&(ObjectId, Bytes)]) -> Result<()> {
+        let items: Vec<BlobWrite> = objects
+            .iter()
+            .map(|(id, data)| BlobWrite {
+                id: *id,
+                data: data.clone(),
+                base: None,
+            })
+            .collect();
+        self.put_packed_with_bases(packs, items, PACK_TARGET).await
+    }
+
+    /// Writes `items` (verified, deduplicated, not yet packed) into packs of up to `pack_target`
+    /// bytes, delta-encoding items against earlier bases in the same batch in parallel across CPU
+    /// cores and uploading finished packs concurrently.
+    async fn put_packed_with_bases(&self, packs: &Packs, items: Vec<BlobWrite>, pack_target: usize) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // Compute in-batch base indices and chain depths (bases must appear before dependents).
+        let mut pos_by_id: HashMap<ObjectId, usize> = HashMap::with_capacity(items.len());
+        let mut base_idx: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        let mut depth: Vec<u8> = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let link = item
+                .base
+                .and_then(|b| pos_by_id.get(&b).copied())
+                .filter(|&bi| depth[bi] < MAX_DELTA_DEPTH);
+            let d = link.map_or(0, |bi| depth[bi] + 1);
+            base_idx.push(link);
+            depth.push(d);
+            pos_by_id.insert(item.id, i);
+        }
+
+        let compress = self.compress;
+        let total_raw: usize = items.iter().map(|o| o.data.len()).sum();
+        let encoded = if compress {
+            let items_ref = Arc::new(items);
+            let items_work = Arc::clone(&items_ref);
+            let base_idx_work = base_idx;
+            let encoded = off_runtime(total_raw, move || encode_batch_parallel(&items_work, &base_idx_work)).await;
+            (items_ref, encoded)
+        } else {
+            let encoded: Vec<EncodedItem> = items.iter().map(|o| EncodedItem::Whole(o.data.clone())).collect();
+            (Arc::new(items), encoded)
+        };
+        let (items, encoded) = encoded;
+
+        let mut builders = Vec::new();
         let mut builder = pack::PackBuilder::new();
-        for (i, (id, data)) in objects.iter().enumerate() {
-            let stored = self.stored_form(data).await;
-            builder.add(*id, &stored);
-            if builder.data_len() >= PACK_TARGET || i + 1 == objects.len() {
-                let full = std::mem::replace(&mut builder, pack::PackBuilder::new());
-                self.write_pack(packs, full).await?;
+        let mut ambiguous = std::collections::HashSet::new();
+        for (i, (item, enc)) in items.iter().zip(encoded).enumerate() {
+            // Prefer splitting packs between delta chains so bases stay in-pack (SCDP).
+            if !builder.is_empty()
+                && builder.data_len() >= pack_target
+                && (depth[i] == 0 || builder.data_len() >= pack_target + pack_target / 4)
+            {
+                builders.push(std::mem::replace(&mut builder, pack::PackBuilder::new()));
+            }
+            match enc {
+                EncodedItem::Whole(stored) => {
+                    if stored == item.data && (stored.starts_with(&ZSTD_MAGIC) || delta::base_of(&stored).is_some()) {
+                        ambiguous.insert(item.id);
+                    }
+                    builder.add(item.id, &stored);
+                }
+                EncodedItem::Delta { base, frame, whole } => {
+                    let base_ref = builder
+                        .place(&base)
+                        .filter(|_| !ambiguous.contains(&base))
+                        .unwrap_or(Base::Id(base));
+                    let delta_bytes = delta::wrap_header(base_ref, &frame);
+                    if delta_bytes.len() < whole.len() - whole.len() / 10 {
+                        builder.add(item.id, &delta_bytes);
+                    } else {
+                        if whole == item.data && (whole.starts_with(&ZSTD_MAGIC) || delta::base_of(&whole).is_some()) {
+                            ambiguous.insert(item.id);
+                        }
+                        builder.add(item.id, &whole);
+                    }
+                }
             }
         }
+        if !builder.is_empty() {
+            builders.push(builder);
+        }
+
+        let mut uploads = futures::stream::iter(builders.into_iter().map(|b| self.write_pack(packs, b)))
+            .buffer_unordered(PARALLEL_PACK_PUTS);
+        while let Some(r) = uploads.next().await {
+            r?;
+        }
         Ok(())
+    }
+
+    /// Uploads `bytes` to `path`, switching to concurrent S3-compatible multipart upload above
+    /// [`MULTIPART_THRESHOLD`] so large packs and blobs never rely on one long-running PUT.
+    async fn put_bytes(
+        &self,
+        path: &Path,
+        bytes: Bytes,
+        context: &'static str,
+        progress: Option<&AtomicU64>,
+    ) -> Result<()> {
+        if bytes.len() <= MULTIPART_THRESHOLD {
+            self.store
+                .put(path, PutPayload::from_bytes(bytes))
+                .await
+                .map_err(|e| backend(context, e))?;
+            if let Some(p) = progress {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        self.put_multipart_bytes(path, bytes, context, progress).await
+    }
+
+    async fn put_multipart_bytes(
+        &self,
+        path: &Path,
+        bytes: Bytes,
+        context: &'static str,
+        progress: Option<&AtomicU64>,
+    ) -> Result<()> {
+        let mut upload = self.store.put_multipart(path).await.map_err(|e| backend(context, e))?;
+        let mut in_flight: tokio::task::JoinSet<object_store::Result<()>> = tokio::task::JoinSet::new();
+        let mut offset = 0usize;
+        let mut upload_err: Option<object_store::Error> = None;
+
+        while offset < bytes.len() {
+            while in_flight.len() >= MULTIPART_CONCURRENCY {
+                match in_flight.join_next().await {
+                    Some(Ok(Ok(()))) => {
+                        if let Some(p) = progress {
+                            p.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Some(Ok(Err(e))) => {
+                        upload_err = Some(e);
+                        break;
+                    }
+                    Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Some(Err(e)) => {
+                        upload_err = Some(object_store::Error::Generic {
+                            store: "multipart",
+                            source: Box::new(e),
+                        });
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if upload_err.is_some() {
+                break;
+            }
+            let end = (offset + MULTIPART_PART_SIZE).min(bytes.len());
+            let chunk = bytes.slice(offset..end);
+            offset = end;
+            in_flight.spawn(upload.put_part(PutPayload::from_bytes(chunk)));
+        }
+
+        if upload_err.is_none() {
+            while let Some(res) = in_flight.join_next().await {
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(p) = progress {
+                            p.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        upload_err = Some(e);
+                        break;
+                    }
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => {
+                        upload_err = Some(object_store::Error::Generic {
+                            store: "multipart",
+                            source: Box::new(e),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = upload_err {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
+            abort_multipart(upload.as_mut(), path).await;
+            return Err(backend(context, e));
+        }
+
+        match upload.complete().await {
+            Ok(_) => {
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                abort_multipart(upload.as_mut(), path).await;
+                Err(backend(context, e))
+            }
+        }
     }
 
     /// Stores a pack, then records where its objects are (bytes before index).
     /// Returns the pack's size and name.
     async fn write_pack(&self, packs: &Packs, builder: pack::PackBuilder) -> Result<(u64, [u8; 32])> {
-        let (bytes, name, placed) = builder.finish();
+        self.write_pack_with_progress(packs, builder, None).await
+    }
+
+    async fn write_pack_with_progress(
+        &self,
+        packs: &Packs,
+        builder: pack::PackBuilder,
+        progress: Option<&AtomicU64>,
+    ) -> Result<(u64, [u8; 32])> {
+        let approx = builder.data_len();
+        let (bytes, name, placed) = off_runtime(approx, move || builder.finish()).await;
         let size = bytes.len() as u64;
-        self.store
-            .put(&self.pack_path(&name), PutPayload::from_bytes(bytes.clone()))
-            .await
-            .map_err(|e| backend("put pack", e))?;
+        self.put_bytes(&self.pack_path(&name), bytes.clone(), "put pack", progress)
+            .await?;
         packs.index.put_pack_locations(&name, &placed).await?;
         // Objects just written are likely read soon (rebase at land, clients fetching)
         self.remember_pack(packs, &name, &placed, Some(bytes));
@@ -1055,14 +1505,14 @@ impl ObjectBlobStore {
             stats.packed += 1;
             if builder.data_len() >= REPACK_TARGET {
                 let full = std::mem::replace(&mut builder, pack::PackBuilder::new());
-                let (bytes, name) = self.write_pack(packs, full).await?;
+                let (bytes, name) = self.write_pack_with_progress(packs, full, progress).await?;
                 stats.bytes += bytes;
                 stats.written.push(name);
                 stats.packs += 1;
             }
         }
         if !builder.is_empty() {
-            let (bytes, name) = self.write_pack(packs, builder).await?;
+            let (bytes, name) = self.write_pack_with_progress(packs, builder, progress).await?;
             stats.bytes += bytes;
             stats.written.push(name);
             stats.packs += 1;
@@ -1394,6 +1844,14 @@ fn normalize_prefix(p: &str) -> String {
     if p.is_empty() { String::new() } else { format!("{p}/") }
 }
 
+async fn abort_multipart(upload: &mut dyn object_store::MultipartUpload, path: &Path) {
+    match tokio::time::timeout(MULTIPART_ABORT_TIMEOUT, upload.abort()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, path = %path, "failed to abort multipart upload"),
+        Err(_) => tracing::warn!(path = %path, "timed out aborting multipart upload"),
+    }
+}
+
 fn backend(context: &'static str, e: object_store::Error) -> Error {
     tracing::warn!(error = %e, context, "blobstore error");
     Error::Backend(format!("{context}: {}", short(&e)))
@@ -1410,6 +1868,165 @@ fn short(e: &object_store::Error) -> &'static str {
         object_store::Error::InvalidPath { .. } => "invalid path",
         _ => "storage request failed",
     }
+}
+
+enum EncodedItem {
+    Whole(Bytes),
+    Delta {
+        base: ObjectId,
+        frame: Vec<u8>,
+        whole: Bytes,
+    },
+}
+
+fn encode_batch_parallel(items: &[BlobWrite], base_idx: &[Option<usize>]) -> Vec<EncodedItem> {
+    let n = items.len();
+    let workers = worker_count(n);
+    if workers <= 1 || n < 4 {
+        let mut whole_cctx = zstd::zstd_safe::CCtx::create();
+        let mut delta_cctx = zstd::zstd_safe::CCtx::create();
+        let mut scratch = Vec::new();
+        return (0..n)
+            .map(|i| encode_one(items, base_idx, i, &mut whole_cctx, &mut delta_cctx, &mut scratch))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<Vec<(usize, EncodedItem)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut whole_cctx = zstd::zstd_safe::CCtx::create();
+                    let mut delta_cctx = zstd::zstd_safe::CCtx::create();
+                    let mut scratch = Vec::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let start = next.fetch_add(8, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 8).min(n);
+                        for i in start..end {
+                            local.push((
+                                i,
+                                encode_one(items, base_idx, i, &mut whole_cctx, &mut delta_cctx, &mut scratch),
+                            ));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    let mut out: Vec<Option<EncodedItem>> = (0..n).map(|_| None).collect();
+    for part in parts.drain(..) {
+        for (i, item) in part {
+            out[i] = Some(item);
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(i, v)| v.unwrap_or_else(|| EncodedItem::Whole(items[i].data.clone())))
+        .collect()
+}
+
+fn encode_one<'a>(
+    items: &'a [BlobWrite],
+    base_idx: &[Option<usize>],
+    i: usize,
+    whole_cctx: &mut zstd::zstd_safe::CCtx<'_>,
+    delta_cctx: &mut zstd::zstd_safe::CCtx<'a>,
+    scratch: &mut Vec<u8>,
+) -> EncodedItem {
+    let item = &items[i];
+    let whole = encode_with_cctx(whole_cctx, scratch, &item.data);
+    let out = if let Some(bi) = base_idx[i]
+        && item.data.len() >= MIN_DELTA_BYTES
+        && let Some(frame) = delta::encode_frame_with_cctx(
+            delta_cctx,
+            scratch,
+            ZSTD_LEVEL,
+            &items[bi].data,
+            &item.data,
+            whole.len(),
+        ) {
+        EncodedItem::Delta {
+            base: items[bi].id,
+            frame,
+            whole,
+        }
+    } else {
+        EncodedItem::Whole(whole)
+    };
+    if scratch.capacity() > 1 << 20 {
+        *scratch = Vec::new();
+    }
+    out
+}
+
+async fn verify_all(pairs: Vec<(ObjectId, Bytes)>) -> Result<()> {
+    let total: usize = pairs.iter().map(|(_, d)| d.len()).sum();
+    let bad = off_runtime(total, move || {
+        let n = pairs.len();
+        let workers = worker_count(n);
+        if workers <= 1 || n < 4 || total <= BLOCKING_ABOVE {
+            return pairs.iter().find(|(id, d)| !id.verify(d)).map(|(id, _)| *id);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::Mutex::new(None::<ObjectId>);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let failed = &failed;
+                let pairs = &pairs;
+                s.spawn(move || {
+                    loop {
+                        if failed.lock().ok().is_some_and(|g| g.is_some()) {
+                            break;
+                        }
+                        let start = next.fetch_add(16, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 16).min(n);
+                        for (id, d) in &pairs[start..end] {
+                            if !id.verify(d) {
+                                if let Ok(mut g) = failed.lock() {
+                                    *g = Some(*id);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        failed.into_inner().ok().flatten()
+    })
+    .await;
+    if let Some(id) = bad {
+        return Err(Error::Backend(format!(
+            "refusing to store bytes that do not match {id}"
+        )));
+    }
+    Ok(())
+}
+
+async fn lookup_packed_ids(packs: &Packs, ids: &[ObjectId]) -> Result<std::collections::HashSet<ObjectId>> {
+    let mut known = std::collections::HashSet::new();
+    for chunk in ids.chunks(PACK_LOOKUP_CHUNK) {
+        for id in packs.index.pack_locations(chunk).await?.into_keys() {
+            known.insert(id);
+        }
+    }
+    Ok(known)
 }
 
 #[async_trait]
@@ -1438,19 +2055,15 @@ impl BlobStore for ObjectBlobStore {
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(backend("head object", e)),
         }
-        self.store
-            .put(&key, PutPayload::from_bytes(stored))
-            .await
-            .map_err(|e| backend("put object", e))?;
+        self.put_bytes(&key, stored, "put object", None).await?;
         Ok(())
     }
 
     async fn put_many(&self, objects: &[(ObjectId, Bytes)]) -> Result<()> {
-        if let Some((id, _)) = objects.iter().find(|(id, d)| !id.verify(d)) {
-            return Err(Error::Backend(format!(
-                "refusing to store bytes that do not match {id}"
-            )));
+        if objects.is_empty() {
+            return Ok(());
         }
+        verify_all(objects.to_vec()).await?;
         let (small, large): (Vec<_>, Vec<_>) = objects.iter().partition(|(_, d)| d.len() <= PACK_MAX_OBJECT);
         self.put_loose_many(&large).await?;
         let Some(packs) = &self.packs else {
@@ -1459,8 +2072,8 @@ impl BlobStore for ObjectBlobStore {
         let mut seen = std::collections::HashSet::new();
         let small: Vec<_> = small.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         let ids: Vec<ObjectId> = small.iter().map(|(id, _)| *id).collect();
-        let known = packs.index.pack_locations(&ids).await?;
-        let new: Vec<_> = small.into_iter().filter(|(id, _)| !known.contains_key(id)).collect();
+        let known = lookup_packed_ids(packs, &ids).await?;
+        let new: Vec<_> = small.into_iter().filter(|(id, _)| !known.contains(id)).collect();
         // A pack of one saves nothing and costs an index row
         match new.len() {
             0 => Ok(()),
@@ -1469,8 +2082,100 @@ impl BlobStore for ObjectBlobStore {
         }
     }
 
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(objects.len());
+        let unique: Vec<BlobWrite> = objects.iter().filter(|o| seen.insert(o.id)).cloned().collect();
+        verify_all(unique.iter().map(|o| (o.id, o.data.clone())).collect()).await?;
+        let (packable, large): (Vec<_>, Vec<_>) = unique.into_iter().partition(|o| o.data.len() <= REPACK_MAX_OBJECT);
+        if !large.is_empty() {
+            let pairs: Vec<(ObjectId, Bytes)> = large.into_iter().map(|o| (o.id, o.data)).collect();
+            let refs: Vec<&(ObjectId, Bytes)> = pairs.iter().collect();
+            self.put_loose_many(&refs).await?;
+        }
+        let Some(packs) = &self.packs else {
+            let pairs: Vec<(ObjectId, Bytes)> = packable.into_iter().map(|o| (o.id, o.data)).collect();
+            let refs: Vec<&(ObjectId, Bytes)> = pairs.iter().collect();
+            return self.put_loose_many(&refs).await;
+        };
+        let ids: Vec<ObjectId> = packable.iter().map(|o| o.id).collect();
+        let known = lookup_packed_ids(packs, &ids).await?;
+        let new: Vec<BlobWrite> = packable.into_iter().filter(|o| !known.contains(&o.id)).collect();
+        match new.len() {
+            0 => Ok(()),
+            1 => {
+                let pair = (new[0].id, new[0].data.clone());
+                self.put_loose_many(&[&pair]).await
+            }
+            _ => self.put_packed_with_bases(packs, new, REPACK_TARGET).await,
+        }
+    }
+
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>> {
         self.get_at(id, 0).await
+    }
+
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<ObjectId> = Vec::with_capacity(ids.len());
+        let mut index_of: HashMap<ObjectId, usize> = HashMap::with_capacity(ids.len());
+        let mut mapping: Vec<usize> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let idx = *index_of.entry(id).or_insert_with(|| {
+                let i = unique.len();
+                unique.push(id);
+                i
+            });
+            mapping.push(idx);
+        }
+        let mut results: Vec<Option<Bytes>> = vec![None; unique.len()];
+        let Some(p) = &self.packs else {
+            let loose: Vec<(usize, ObjectId)> = unique.iter().copied().enumerate().collect();
+            self.get_many_loose(&loose, &mut results).await?;
+            return Ok(mapping.into_iter().map(|i| results[i].clone()).collect());
+        };
+        let missing_locs: Vec<ObjectId> = unique
+            .iter()
+            .copied()
+            .filter(|id| !p.locations.contains_key(id))
+            .collect();
+        for chunk in missing_locs.chunks(PREFETCH_LOOKUP) {
+            for (id, loc) in p.index.pack_locations(chunk).await? {
+                p.locations.insert(id, loc);
+            }
+        }
+        let mut by_pack: HashMap<[u8; 32], Vec<(usize, ObjectId, PackLocation)>> = HashMap::new();
+        let mut loose: Vec<(usize, ObjectId)> = Vec::new();
+        for (u_idx, &id) in unique.iter().enumerate() {
+            if let Some(loc) = p.locations.get(&id) {
+                by_pack.entry(loc.pack).or_default().push((u_idx, id, loc));
+            } else {
+                loose.push((u_idx, id));
+            }
+        }
+        let mut pack_stream = futures::stream::iter(by_pack)
+            .map(|(pack_name, entries)| self.get_many_packed(p, pack_name, entries))
+            .buffer_unordered(4);
+        while let Some(part) = pack_stream.next().await {
+            for (u_idx, data) in part? {
+                results[u_idx] = data;
+            }
+        }
+        self.get_many_loose(&loose, &mut results).await?;
+        Ok(mapping.into_iter().map(|i| results[i].clone()).collect())
+    }
+
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        let Some(p) = &self.packs else {
+            return vec![None; ids.len()];
+        };
+        ids.iter()
+            .map(|id| p.locations.get(id).map(|l| (l.pack, l.offset)))
+            .collect()
     }
 
     /// Looks up the locations not cached yet in batches, then reads the trailer of each pack
@@ -3226,5 +3931,442 @@ mod tests {
         let s = ObjectBlobStore::s3_with_retry(&cfg, no_retry).expect("build");
         assert!(matches!(s.self_test().await, Err(Error::Backend(_))));
         assert!(matches!(s.check().await, Err(Error::Backend(_))));
+    }
+
+    #[tokio::test]
+    async fn put_many_with_bases_delta_packs_and_reads_back() {
+        let dir_delta = tempfile::tempdir().expect("tempdir");
+        let dir_plain = tempfile::tempdir().expect("tempdir");
+        let (s_delta, idx_delta) = packed(dir_delta.path());
+        let (s_plain, _) = packed(dir_plain.path());
+
+        // 60 versions of a 64 KiB pseudo-random blob (exceeds MAX_DELTA_DEPTH=50 so depth resets cleanly).
+        let base_noise = noise(64 << 10).to_vec();
+        let mut versions: Vec<(ObjectId, Bytes)> = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let mut v = base_noise.clone();
+            let pos = (i * 977) % (v.len() - 4);
+            v[pos..pos + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            let b = Bytes::from(v);
+            versions.push((ObjectId::of_blob(&b), b));
+        }
+        // Plus two >1 MiB (<=8 MiB) versions that put_many_with_bases packs & deltas instead of storing loose.
+        let big_base = noise(PACK_MAX_OBJECT + (256 << 10)).to_vec();
+        let mut big_prev = big_base.clone();
+        big_prev[1024] ^= 0xff;
+        let big_new_b = Bytes::from(big_base);
+        let big_old_b = Bytes::from(big_prev);
+        let big_new_id = ObjectId::of_blob(&big_new_b);
+        let big_old_id = ObjectId::of_blob(&big_old_b);
+
+        let mut writes: Vec<BlobWrite> = Vec::new();
+        for (i, (id, data)) in versions.iter().enumerate() {
+            writes.push(BlobWrite {
+                id: *id,
+                data: data.clone(),
+                base: i.checked_sub(1).map(|p| versions[p].0),
+            });
+        }
+        writes.push(BlobWrite {
+            id: big_new_id,
+            data: big_new_b.clone(),
+            base: None,
+        });
+        writes.push(BlobWrite {
+            id: big_old_id,
+            data: big_old_b.clone(),
+            base: Some(big_new_id),
+        });
+
+        let mut plain_objs = versions.clone();
+        plain_objs.push((big_new_id, big_new_b.clone()));
+        plain_objs.push((big_old_id, big_old_b.clone()));
+
+        s_delta.put_many_with_bases(&writes).await.expect("put_many_with_bases");
+        s_plain.put_many(&plain_objs).await.expect("put_many");
+
+        let dir_bytes = |root: &std::path::Path| -> u64 {
+            files(root, "packs")
+                .into_iter()
+                .chain(files(root, "objects"))
+                .map(|p| std::fs::metadata(p).expect("meta").len())
+                .sum()
+        };
+        let delta_bytes = dir_bytes(dir_delta.path());
+        let plain_bytes = dir_bytes(dir_plain.path());
+        assert_eq!(
+            files(dir_delta.path(), "objects").len(),
+            0,
+            "1-8 MiB blobs should be packed when using put_many_with_bases"
+        );
+        assert!(
+            delta_bytes * 3 < plain_bytes,
+            "expected >3x shrinkage with delta packing: delta={delta_bytes} vs plain={plain_bytes}"
+        );
+
+        // Fresh reader verifies every object (including depth-capped chain and >1 MiB delta) intact.
+        let reader = ObjectBlobStore::local(dir_delta.path())
+            .expect("open")
+            .with_packs(idx_delta);
+        for (id, data) in &plain_objs {
+            assert_eq!(reader.get(id).await.as_ref(), Ok(&Some(data.clone())));
+        }
+
+        // Corrupt id/data is rejected cleanly.
+        let bad = [BlobWrite {
+            id: versions[0].0,
+            data: Bytes::from_static(b"wrong bytes"),
+            base: None,
+        }];
+        assert!(s_delta.put_many_with_bases(&bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_packed_deltas_loose_missing_and_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (s, index) = packed(dir.path());
+        // Create a 30-version chain of a file so repack stores deltas, plus a loose object (> PACK_MAX_OBJECT).
+        let base_text = "line-content-0123456789abcdef\n".repeat(200);
+        let mut versions: Vec<(ObjectId, Bytes)> = Vec::new();
+        for i in 0..30usize {
+            let body = Bytes::from(format!("rev {i}\n{base_text}tail {i}\n"));
+            let id = ObjectId::of_blob(&body);
+            versions.push((id, body));
+        }
+        s.put_many(&versions).await.expect("put_many");
+        // Repack newest-first (rev 29 whole, rev 28 delta on 29, ..., rev 0 delta on 1).
+        let mut items = Vec::new();
+        for i in (0..versions.len()).rev() {
+            let base = (i + 1 < versions.len()).then(|| versions[i + 1].0);
+            items.push(RepackItem {
+                id: versions[i].0,
+                base,
+            });
+        }
+        let stats = s.repack(&items).await.expect("repack");
+        assert!(stats.deltas >= 25, "expected deltas after repack, got {stats:?}");
+        // Also write a loose object directly.
+        let loose_bytes = Bytes::from(vec![b'L'; PACK_MAX_OBJECT + 128]);
+        let loose_id = ObjectId::of_blob(&loose_bytes);
+        s.put(loose_id, loose_bytes.clone()).await.expect("put loose");
+        let missing_id = ObjectId::of_blob(b"does-not-exist");
+
+        // Fresh reader with empty caches exercises pack lookup, block prefetch, delta decode and loose fallback.
+        let fresh = ObjectBlobStore::local(dir.path()).expect("open").with_packs(index);
+        let mut query: Vec<ObjectId> = versions.iter().map(|(id, _)| *id).collect();
+        query.push(loose_id);
+        query.push(missing_id);
+        query.push(versions[0].0); // duplicate
+        let got = fresh.get_many(&query).await.expect("get_many");
+        assert_eq!(got.len(), query.len());
+        for (i, (_, expected)) in versions.iter().enumerate() {
+            assert_eq!(got[i].as_ref(), Some(expected), "version {i}");
+        }
+        assert_eq!(got[versions.len()].as_ref(), Some(&loose_bytes));
+        assert_eq!(got[versions.len() + 1], None);
+        assert_eq!(got[versions.len() + 2].as_ref(), Some(&versions[0].1));
+    }
+
+    #[derive(Debug, Default)]
+    struct UploadRecorder {
+        single_puts: std::sync::Mutex<Vec<usize>>,
+        multipart_starts: std::sync::atomic::AtomicUsize,
+        multipart_parts: std::sync::Mutex<Vec<usize>>,
+        multipart_completes: std::sync::atomic::AtomicUsize,
+        multipart_aborts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct RecordingMultipart {
+        inner: Box<dyn object_store::MultipartUpload>,
+        recorder: Arc<UploadRecorder>,
+        fail_part: Option<usize>,
+        part_idx: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for RecordingMultipart {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            let idx = self.part_idx;
+            self.part_idx += 1;
+            let len = data.content_length();
+            self.recorder.multipart_parts.lock().expect("parts").push(len);
+            if self.fail_part == Some(idx) {
+                return Box::pin(async move {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: format!("injected failure on part {idx}").into(),
+                    })
+                });
+            }
+            self.inner.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.recorder.multipart_completes.fetch_add(1, Ordering::SeqCst);
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.recorder.multipart_aborts.fetch_add(1, Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    /// Rejects single-shot PUTs larger than `max_single_put`, simulating S3 PUT timeouts on
+    /// multi-tens-of-MiB packs unless multipart upload is used.
+    #[derive(Debug)]
+    struct RejectLargeSinglePut {
+        inner: Arc<dyn ObjectStore>,
+        max_single_put: usize,
+        fail_part: Option<usize>,
+        recorder: Arc<UploadRecorder>,
+    }
+
+    impl std::fmt::Display for RejectLargeSinglePut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "reject-large-put({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RejectLargeSinglePut {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let len = payload.content_length();
+            self.recorder.single_puts.lock().expect("puts").push(len);
+            if len > self.max_single_put {
+                return Err(object_store::Error::Generic {
+                    store: "S3",
+                    source: format!("single PUT of {len} bytes exceeded timeout limit").into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.recorder.multipart_starts.fetch_add(1, Ordering::SeqCst);
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(RecordingMultipart {
+                inner,
+                recorder: self.recorder.clone(),
+                fail_part: self.fail_part,
+                part_idx: 0,
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Regression test (ent-78i.22): repacking into a pack larger than the multipart threshold
+    /// (e.g. ~69 MiB packs in prod) must use multipart upload in bounded parts rather than one
+    /// single-shot PUT that times out over constrained S3 links.
+    #[tokio::test]
+    async fn repack_uploads_large_packs_via_multipart_not_single_put() {
+        const THRESHOLD: usize = 8 << 20;
+        const S3_MIN_PART: usize = 5 << 20;
+        let backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let index = Arc::new(scion_store::MemStore::new());
+        let seed = ObjectBlobStore {
+            store: backing.clone(),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index.clone());
+
+        // Three 4 MiB incompressible blobs -> ~12 MiB repacked pack (> 8 MiB threshold).
+        let mut blobs = Vec::new();
+        for i in 0..3u8 {
+            let mut raw = noise(4 << 20).to_vec();
+            raw[0] = i;
+            let data = Bytes::from(raw);
+            let id = ObjectId::of_blob(&data);
+            seed.put(id, data.clone()).await.expect("seed loose blob");
+            blobs.push((id, data));
+        }
+
+        let recorder = Arc::new(UploadRecorder::default());
+        let store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: backing.clone(),
+                max_single_put: THRESHOLD,
+                fail_part: None,
+                recorder: recorder.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index.clone());
+
+        let items: Vec<RepackItem> = blobs.iter().map(|(id, _)| RepackItem { id: *id, base: None }).collect();
+        let progress = AtomicU64::new(0);
+        let stats = store
+            .repack_with_progress(&items, &progress)
+            .await
+            .expect("large pack must use multipart upload");
+        assert_eq!(stats.packs, 1);
+        assert_eq!(stats.packed, 3);
+        assert!(
+            progress.load(Ordering::Relaxed) >= 3 + 2,
+            "repack_with_progress should tick progress across multipart part completions"
+        );
+        assert_eq!(recorder.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.multipart_completes.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.multipart_aborts.load(Ordering::SeqCst), 0);
+        let parts = recorder.multipart_parts.lock().expect("parts").clone();
+        assert!(parts.len() >= 2, "expected multiple parts, got {parts:?}");
+        for &part_len in &parts {
+            assert!(part_len <= THRESHOLD, "part {part_len} exceeds max part size");
+        }
+        for &part_len in &parts[..parts.len() - 1] {
+            assert!(part_len >= S3_MIN_PART, "non-final S3 part {part_len} must be >= 5 MiB");
+        }
+
+        // Fresh reader verifies every object in the multipart-uploaded pack reads back cleanly.
+        let fresh = ObjectBlobStore {
+            store: backing,
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        }
+        .with_packs(index);
+        for (id, expected) in &blobs {
+            assert_eq!(fresh.get(id).await.as_ref(), Ok(&Some(expected.clone())));
+        }
+    }
+
+    #[tokio::test]
+    async fn put_large_loose_object_uses_multipart_and_aborts_on_part_failure() {
+        const THRESHOLD: usize = 8 << 20;
+        let backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let big = noise(10 << 20);
+        let big_id = ObjectId::of_blob(&big);
+
+        // Success path: large loose object uploads via multipart and reads back intact.
+        let ok_rec = Arc::new(UploadRecorder::default());
+        let ok_store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: backing.clone(),
+                max_single_put: THRESHOLD,
+                fail_part: None,
+                recorder: ok_rec.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        };
+        ok_store
+            .put(big_id, big.clone())
+            .await
+            .expect("large loose object must use multipart upload");
+        assert_eq!(ok_rec.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_rec.multipart_completes.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_rec.multipart_aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(ok_store.get(&big_id).await, Ok(Some(big.clone())));
+
+        // Failure path: if a part fails, multipart upload is aborted and error is surfaced.
+        let fail_backing: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let fail_rec = Arc::new(UploadRecorder::default());
+        let fail_store = ObjectBlobStore {
+            store: Arc::new(RejectLargeSinglePut {
+                inner: fail_backing,
+                max_single_put: THRESHOLD,
+                fail_part: Some(1),
+                recorder: fail_rec.clone(),
+            }),
+            prefix: String::new(),
+            compress: false,
+            s3: None,
+            packs: None,
+        };
+        assert!(fail_store.put(big_id, big).await.is_err());
+        assert_eq!(fail_rec.multipart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_rec.multipart_completes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fail_rec.multipart_aborts.load(Ordering::SeqCst),
+            1,
+            "failed multipart upload must be aborted"
+        );
+    }
+
+    #[test]
+    fn s3_client_defaults_bound_retries_and_set_request_timeout() {
+        let cfg = S3Config {
+            bucket: "b".into(),
+            region: "us-east-2".into(),
+            access_key_id: "k".into(),
+            secret_access_key: "s".into(),
+            ..Default::default()
+        };
+        let retry = RetryConfig {
+            max_retries: cfg.max_retries.unwrap_or(S3_DEFAULT_MAX_RETRIES),
+            ..RetryConfig::default()
+        };
+        assert_eq!(retry.max_retries, S3_DEFAULT_MAX_RETRIES);
+        let (builder, _) = ObjectBlobStore::s3_builder(&cfg, retry).expect("builder");
+        assert_eq!(
+            builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::Timeout
+                ))
+                .as_deref(),
+            Some(S3_REQUEST_TIMEOUT)
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
+                    object_store::ClientConfigKey::ConnectTimeout
+                ))
+                .as_deref(),
+            Some(S3_CONNECT_TIMEOUT)
+        );
+        builder.build().expect("valid s3 client options");
     }
 }

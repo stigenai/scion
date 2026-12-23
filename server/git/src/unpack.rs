@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use sha1::{Digest, Sha1};
@@ -36,6 +38,9 @@ enum Content {
     Spilled { offset: u64, len: usize },
 }
 
+/// Spill write buffer threshold before flushing sequentially to the temporary file.
+const SPILL_BUF_CAP: usize = 1 << 20;
+
 /// Contents kept in memory up to a budget, then in a temporary file.
 #[derive(Debug, Default)]
 struct Store {
@@ -44,45 +49,76 @@ struct Store {
     budget: usize,
     spill: Option<std::fs::File>,
     spill_len: u64,
+    write_buf: Vec<u8>,
 }
 
 impl Store {
     fn put(&mut self, data: Bytes) -> Result<Content> {
+        self.put_with_mem_base(data, 0)
+    }
+
+    fn put_with_mem_base(&mut self, data: Bytes, mem_base: usize) -> Result<Content> {
         if self.mem_bytes + data.len() <= self.budget {
             self.mem_bytes += data.len();
             self.mem.push(data);
-            return Ok(Content::Mem(self.mem.len() - 1));
+            return Ok(Content::Mem(mem_base + self.mem.len() - 1));
         }
-        let file = match &mut self.spill {
-            Some(f) => f,
-            None => self
-                .spill
-                .insert(tempfile::tempfile().map_err(|e| Error::Internal(format!("spill file: {e}")))?),
-        };
-        file.write_all(&data)
-            .map_err(|e| Error::Internal(format!("spill file: {e}")))?;
-        let c = Content::Spilled {
-            offset: self.spill_len,
-            len: data.len(),
-        };
+        let offset = self.spill_len;
         self.spill_len += data.len() as u64;
-        Ok(c)
+        if self.write_buf.len() + data.len() >= SPILL_BUF_CAP {
+            self.flush_spill()?;
+            if data.len() >= SPILL_BUF_CAP {
+                let file = self.spill_file()?;
+                file.write_all(&data)
+                    .map_err(|e| Error::Internal(format!("spill file: {e}")))?;
+                return Ok(Content::Spilled {
+                    offset,
+                    len: data.len(),
+                });
+            }
+        }
+        self.write_buf.extend_from_slice(&data);
+        Ok(Content::Spilled {
+            offset,
+            len: data.len(),
+        })
+    }
+
+    fn spill_file(&mut self) -> Result<&mut std::fs::File> {
+        if self.spill.is_none() {
+            self.spill = Some(tempfile::tempfile().map_err(|e| Error::Internal(format!("spill file: {e}")))?);
+        }
+        self.spill
+            .as_mut()
+            .ok_or_else(|| Error::Internal("no spill file".into()))
+    }
+
+    fn flush_spill(&mut self) -> Result<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        let buf = std::mem::take(&mut self.write_buf);
+        let file = self.spill_file()?;
+        file.write_all(&buf)
+            .map_err(|e| Error::Internal(format!("spill file: {e}")))?;
+        Ok(())
     }
 
     fn get(&self, c: Content) -> Result<Bytes> {
-        match c {
-            Content::Mem(i) => Ok(self.mem[i].clone()),
-            Content::Spilled { offset, len } => {
-                use std::os::unix::fs::FileExt;
-                let mut buf = vec![0; len];
-                let file = self
-                    .spill
-                    .as_ref()
-                    .ok_or_else(|| Error::Internal("no spill file".into()))?;
-                file.read_exact_at(&mut buf, offset)
-                    .map_err(|e| Error::Internal(format!("spill file: {e}")))?;
-                Ok(Bytes::from(buf))
-            }
+        read_content(&self.mem, self.spill.as_ref(), c)
+    }
+}
+
+fn read_content(mem: &[Bytes], spill: Option<&std::fs::File>, c: Content) -> Result<Bytes> {
+    match c {
+        Content::Mem(i) => Ok(mem[i].clone()),
+        Content::Spilled { offset, len } => {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0; len];
+            let file = spill.ok_or_else(|| Error::Internal("no spill file".into()))?;
+            file.read_exact_at(&mut buf, offset)
+                .map_err(|e| Error::Internal(format!("spill file: {e}")))?;
+            Ok(Bytes::from(buf))
         }
     }
 }
@@ -91,6 +127,8 @@ impl Store {
 #[derive(Debug, Default)]
 pub struct Unpacked {
     objects: HashMap<[u8; 20], (ObjType, Content)>,
+    /// For delta-resolved blobs: child git SHA -> base git SHA in the same pack.
+    blob_bases: HashMap<[u8; 20], [u8; 20]>,
     store: Store,
 }
 
@@ -103,6 +141,14 @@ impl Unpacked {
         }
     }
 
+    /// An object's uncompressed byte length without reading from the spill file.
+    pub fn object_len(&self, sha: &[u8; 20]) -> Option<usize> {
+        self.objects.get(sha).map(|(_, c)| match *c {
+            Content::Mem(i) => self.store.mem[i].len(),
+            Content::Spilled { len, .. } => len,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.objects.len()
     }
@@ -111,13 +157,22 @@ impl Unpacked {
         self.objects.is_empty()
     }
 
-    fn add(&mut self, t: ObjType, content: Bytes) -> Result<[u8; 20]> {
-        let sha = object_sha(t, &content);
-        if !self.objects.contains_key(&sha) {
-            let c = self.store.put(content)?;
-            self.objects.insert(sha, (t, c));
-        }
-        Ok(sha)
+    /// Number of blob objects in the pack.
+    pub fn blob_count(&self) -> usize {
+        self.objects.values().filter(|(t, _)| *t == ObjType::Blob).count()
+    }
+
+    /// Git SHAs of all blob objects in the pack.
+    pub fn blob_shas(&self) -> Vec<[u8; 20]> {
+        self.objects
+            .iter()
+            .filter_map(|(sha, (t, _))| (*t == ObjType::Blob).then_some(*sha))
+            .collect()
+    }
+
+    /// The git SHA of the pack delta base for blob `sha`, if it was sent as a delta.
+    pub fn blob_base(&self, sha: &[u8; 20]) -> Option<[u8; 20]> {
+        self.blob_bases.get(sha).copied()
     }
 }
 
@@ -197,7 +252,7 @@ pub fn unpack_with<R: BufRead>(input: R, max_object: u64, budget: usize) -> Resu
         },
         ..Default::default()
     };
-    let mut by_offset: HashMap<u64, [u8; 20]> = HashMap::new();
+    let mut whole: Vec<(u64, ObjType, Content)> = Vec::new();
     let mut pending: Vec<(u64, Base, Content)> = Vec::new();
     for _ in 0..count {
         let start = r.pos;
@@ -211,8 +266,7 @@ pub fn unpack_with<R: BufRead>(input: R, max_object: u64, budget: usize) -> Resu
             1..=4 => {
                 let t = [ObjType::Commit, ObjType::Tree, ObjType::Blob, ObjType::Tag][kind as usize - 1];
                 let content = inflate(&mut r, size)?;
-                let sha = out.add(t, content)?;
-                by_offset.insert(start, sha);
+                whole.push((start, t, out.store.put(content)?));
             }
             6 => {
                 let back = ofs(&mut r)?;
@@ -241,34 +295,282 @@ pub fn unpack_with<R: BufRead>(input: R, max_object: u64, budget: usize) -> Resu
     if r.read(&mut rest).map_err(io)? != 0 {
         return Err(bad("trailing bytes"));
     }
-    // Deltas, bases first: an ofs-delta's base comes earlier in the pack, a ref-delta's base
-    // may come anywhere, so passes repeat until nothing is left
-    while !pending.is_empty() {
-        let before = pending.len();
-        let mut left = Vec::new();
-        for (off, base, delta) in pending {
-            let base_sha = match &base {
-                Base::Offset(o) => by_offset.get(o).copied(),
-                Base::Sha(s) => out.objects.contains_key(s).then_some(*s),
-            };
-            let Some((t, base_content)) = (match base_sha {
-                Some(s) => out.get(&s)?,
-                None => None,
-            }) else {
-                left.push((off, base, delta));
-                continue;
-            };
-            let d = out.store.get(delta)?;
-            let content = Bytes::from(apply_delta(&base_content, &d, max_object)?);
-            let sha = out.add(t, content)?;
-            by_offset.insert(off, sha);
+    out.store.flush_spill()?;
+
+    let workers = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .clamp(2, 16);
+
+    // Hash whole objects in parallel.
+    let mut by_offset: HashMap<u64, [u8; 20]> = HashMap::with_capacity(whole.len() + pending.len());
+    out.objects.reserve(whole.len() + pending.len());
+    let whole_shas = hash_whole_parallel(&whole, &out.store.mem, out.store.spill.as_ref(), workers)?;
+    for ((off, t, content), sha) in whole.into_iter().zip(whole_shas) {
+        out.objects.entry(sha).or_insert((t, content));
+        by_offset.insert(off, sha);
+    }
+
+    if pending.is_empty() {
+        return Ok(out);
+    }
+
+    // Build delta adjacency maps so each independent delta tree resolves in parallel with its
+    // active chain kept in memory instead of round-tripping through the spill file.
+    let mut children_by_ofs: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut children_by_sha: HashMap<[u8; 20], Vec<usize>> = HashMap::new();
+    for (i, (_, base, _)) in pending.iter().enumerate() {
+        match base {
+            Base::Offset(o) => children_by_ofs.entry(*o).or_default().push(i),
+            Base::Sha(s) => children_by_sha.entry(*s).or_default().push(i),
         }
-        if left.len() == before {
+    }
+    let claimed: Vec<AtomicBool> = (0..pending.len()).map(|_| AtomicBool::new(false)).collect();
+    let mut remaining = pending.len();
+
+    while remaining > 0 {
+        let mut roots: Vec<(ObjType, [u8; 20], Content, Vec<usize>)> = Vec::new();
+        for (&off, kids) in &children_by_ofs {
+            if let Some(&sha) = by_offset.get(&off)
+                && let Some(&(t, content)) = out.objects.get(&sha)
+            {
+                let todo: Vec<usize> = kids
+                    .iter()
+                    .copied()
+                    .filter(|&i| !claimed[i].swap(true, Ordering::AcqRel))
+                    .collect();
+                if !todo.is_empty() {
+                    roots.push((t, sha, content, todo));
+                }
+            }
+        }
+        for (&sha, kids) in &children_by_sha {
+            if let Some(&(t, content)) = out.objects.get(&sha) {
+                let todo: Vec<usize> = kids
+                    .iter()
+                    .copied()
+                    .filter(|&i| !claimed[i].swap(true, Ordering::AcqRel))
+                    .collect();
+                if !todo.is_empty() {
+                    roots.push((t, sha, content, todo));
+                }
+            }
+        }
+        if roots.is_empty() {
             return Err(Error::Unsupported(
                 "the pack has deltas against objects it does not contain (a thin pack)".into(),
             ));
         }
-        pending = left;
+
+        let existing_mem = std::mem::take(&mut out.store.mem);
+        let mem_base = existing_mem.len();
+        let spill_reader = out
+            .store
+            .spill
+            .as_ref()
+            .map(|f| f.try_clone().map_err(|e| Error::Internal(format!("spill file: {e}"))))
+            .transpose()?;
+
+        struct Sink {
+            store: Store,
+            objects: HashMap<[u8; 20], (ObjType, Content)>,
+            by_offset: HashMap<u64, [u8; 20]>,
+            blob_bases: HashMap<[u8; 20], [u8; 20]>,
+            resolved_count: usize,
+        }
+
+        let sink = Mutex::new(Sink {
+            store: std::mem::take(&mut out.store),
+            objects: std::mem::take(&mut out.objects),
+            by_offset: std::mem::take(&mut by_offset),
+            blob_bases: std::mem::take(&mut out.blob_bases),
+            resolved_count: 0,
+        });
+        let next_root = AtomicUsize::new(0);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let n_workers = workers.min(roots.len().max(1));
+
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                let next_root = &next_root;
+                let roots = &roots;
+                let pending = &pending;
+                let existing_mem = &existing_mem;
+                let spill_reader = spill_reader.as_ref();
+                let children_by_ofs = &children_by_ofs;
+                let children_by_sha = &children_by_sha;
+                let claimed = &claimed;
+                let sink = &sink;
+                let first_err = &first_err;
+                s.spawn(move || {
+                    loop {
+                        if first_err.lock().ok().is_some_and(|e| e.is_some()) {
+                            break;
+                        }
+                        let ri = next_root.fetch_add(1, Ordering::Relaxed);
+                        if ri >= roots.len() {
+                            break;
+                        }
+                        let (root_type, root_sha, root_content, ref root_kids) = roots[ri];
+                        let root_bytes = match read_content(existing_mem, spill_reader, root_content) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                if let Ok(mut g) = first_err.lock() {
+                                    *g = Some(e);
+                                }
+                                return;
+                            }
+                        };
+                        let mut stack: Vec<(ObjType, [u8; 20], Bytes, usize)> = root_kids
+                            .iter()
+                            .rev()
+                            .map(|&ci| (root_type, root_sha, root_bytes.clone(), ci))
+                            .collect();
+                        while let Some((t, parent_sha, parent_bytes, ci)) = stack.pop() {
+                            let (child_off, _, delta_loc) = pending[ci];
+                            let d = match read_content(existing_mem, spill_reader, delta_loc) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        *g = Some(e);
+                                    }
+                                    return;
+                                }
+                            };
+                            let content = match apply_delta(&parent_bytes, &d, max_object) {
+                                Ok(c) => Bytes::from(c),
+                                Err(e) => {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        *g = Some(e);
+                                    }
+                                    return;
+                                }
+                            };
+                            let sha = object_sha(t, &content);
+                            if let Some(kids) = children_by_ofs.get(&child_off) {
+                                for &k in kids.iter().rev() {
+                                    if !claimed[k].swap(true, Ordering::AcqRel) {
+                                        stack.push((t, sha, content.clone(), k));
+                                    }
+                                }
+                            }
+                            if let Some(kids) = children_by_sha.get(&sha) {
+                                for &k in kids.iter().rev() {
+                                    if !claimed[k].swap(true, Ordering::AcqRel) {
+                                        stack.push((t, sha, content.clone(), k));
+                                    }
+                                }
+                            }
+                            let Ok(mut guard) = sink.lock() else {
+                                return;
+                            };
+                            guard.resolved_count += 1;
+                            guard.by_offset.insert(child_off, sha);
+                            if t == ObjType::Blob && sha != parent_sha {
+                                guard.blob_bases.entry(sha).or_insert(parent_sha);
+                            }
+                            if !guard.objects.contains_key(&sha) {
+                                match guard.store.put_with_mem_base(content, mem_base) {
+                                    Ok(loc) => {
+                                        guard.objects.insert(sha, (t, loc));
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = first_err.lock() {
+                                            *g = Some(e);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut sink = sink
+            .into_inner()
+            .map_err(|_| Error::Internal("unpack worker panicked".into()))?;
+        let mut combined_mem = existing_mem;
+        combined_mem.extend(sink.store.mem);
+        sink.store.mem = combined_mem;
+        out.store = sink.store;
+        out.objects = sink.objects;
+        by_offset = sink.by_offset;
+        out.blob_bases = sink.blob_bases;
+        if let Some(e) = first_err.into_inner().ok().flatten() {
+            return Err(e);
+        }
+        out.store.flush_spill()?;
+        remaining = remaining.saturating_sub(sink.resolved_count);
+    }
+    Ok(out)
+}
+
+fn hash_whole_parallel(
+    whole: &[(u64, ObjType, Content)],
+    mem: &[Bytes],
+    spill: Option<&std::fs::File>,
+    workers: usize,
+) -> Result<Vec<[u8; 20]>> {
+    let n = whole.len();
+    if n < 32 || workers <= 1 {
+        return whole
+            .iter()
+            .map(|(_, t, c)| Ok(object_sha(*t, &read_content(mem, spill, *c)?)))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    let n_workers = workers.min(n);
+    let mut parts: Vec<Vec<(usize, [u8; 20])>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_workers)
+            .map(|_| {
+                let next = &next;
+                let first_err = &first_err;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if first_err.lock().ok().is_some_and(|e| e.is_some()) {
+                            break;
+                        }
+                        let start = next.fetch_add(32, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 32).min(n);
+                        for (i, (_, t, c)) in whole[start..end].iter().enumerate() {
+                            match read_content(mem, spill, *c) {
+                                Ok(bytes) => local.push((start + i, object_sha(*t, &bytes))),
+                                Err(e) => {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        *g = Some(e);
+                                    }
+                                    return local;
+                                }
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    if let Some(e) = first_err.into_inner().ok().flatten() {
+        return Err(e);
+    }
+    let mut out = vec![[0u8; 20]; n];
+    for part in parts.drain(..) {
+        for (i, sha) in part {
+            out[i] = sha;
+        }
     }
     Ok(out)
 }
@@ -587,5 +889,61 @@ mod tests {
         assert!(u.store.spill.is_some());
         assert!(!u.is_empty());
         assert_eq!(u.get(&[0; 20]), Ok(None));
+    }
+
+    #[test]
+    fn unpack_tracks_blob_bases_and_resolves_parallel_delta_trees() {
+        // Two independent blob delta trees (ofs-delta + ref-delta), unpacked under a tiny memory
+        // budget so writes spill through the buffered spill file.
+        let base_a = b"alpha base content 0123456789";
+        let child_a = b"alpha base content 0123456789!";
+        let base_b = b"beta base content abcdefghij";
+        let child_b = b"beta base content abcdefghij?";
+        let grand_b = b"beta base content abcdefghij?!";
+
+        let (mut w, head) = PackWriter::new(5);
+        let mut pack = head.to_vec();
+        let off_a = pack.len();
+        pack.extend_from_slice(&w.object(Kind::Blob, base_a));
+        let off_child_a = pack.len();
+        let da = delta(base_a.len(), child_a, &[0x90, base_a.len() as u8, 1, b'!']);
+        pack.extend_from_slice(&raw_entry(6, &da, Some(&encode_ofs(off_child_a - off_a)), None));
+
+        let off_b = pack.len();
+        pack.extend_from_slice(&w.object(Kind::Blob, base_b));
+        let off_child_b = pack.len();
+        let db1 = delta(base_b.len(), child_b, &[0x90, base_b.len() as u8, 1, b'?']);
+        pack.extend_from_slice(&raw_entry(6, &db1, Some(&encode_ofs(off_child_b - off_b)), None));
+
+        let sha_child_b = object_sha(ObjType::Blob, child_b);
+        let db2 = delta(child_b.len(), grand_b, &[0x90, child_b.len() as u8, 1, b'!']);
+        pack.extend_from_slice(&raw_entry(7, &db2, None, Some(&sha_child_b)));
+
+        let sum = Sha1::digest(&pack);
+        pack.extend_from_slice(&sum);
+
+        let u = unpack_with(&pack[..], 1 << 20, 32).expect("unpack");
+        let sha_base_a = object_sha(ObjType::Blob, base_a);
+        let sha_child_a = object_sha(ObjType::Blob, child_a);
+        let sha_base_b = object_sha(ObjType::Blob, base_b);
+        let sha_grand_b = object_sha(ObjType::Blob, grand_b);
+
+        assert_eq!(u.blob_count(), 5);
+        assert_eq!(u.blob_base(&sha_base_a), None);
+        assert_eq!(u.blob_base(&sha_child_a), Some(sha_base_a));
+        assert_eq!(u.blob_base(&sha_base_b), None);
+        assert_eq!(u.blob_base(&sha_child_b), Some(sha_base_b));
+        assert_eq!(u.blob_base(&sha_grand_b), Some(sha_child_b));
+        for (sha, expected) in [
+            (sha_base_a, &base_a[..]),
+            (sha_child_a, &child_a[..]),
+            (sha_base_b, &base_b[..]),
+            (sha_child_b, &child_b[..]),
+            (sha_grand_b, &grand_b[..]),
+        ] {
+            let got = u.get(&sha).expect("get").expect("present");
+            assert_eq!(got.0, ObjType::Blob);
+            assert_eq!(&got.1[..], expected);
+        }
     }
 }

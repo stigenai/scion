@@ -1,0 +1,47 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/lib.rs",
+])
+
+rust_library(
+    name = "scion_store_blob",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = [
+        "//common/flight:scion_flight",
+        "//common/object:scion_object",
+        "//server/store:scion_store",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "scion_store_blob_test",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    version = "0.1.12",
+    deps = [
+        "//common/flight:scion_flight",
+        "//common/object:scion_object",
+        "//server/store:scion_store_testsuite",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

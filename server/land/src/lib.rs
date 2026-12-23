@@ -14,7 +14,7 @@ mod record;
 mod stack;
 
 pub use coordinator::{ClusterConfig, Coordinator, CoordinatorConfig};
-pub use create::{Built, ChangesetWriter};
+pub use create::{Built, BulkContext, ChangesetWriter};
 pub use land::{LandOutcome, LandRequest, Lander, check_land};
 pub use stack::{Landed, Prepared, StackOptions, prepare};
 

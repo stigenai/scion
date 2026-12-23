@@ -1,0 +1,53 @@
+module(
+    name = "scion",
+    version = "0.1.12",
+)
+
+bazel_dep(name = "rules_rust", version = "0.75.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = ["1.95.0"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = [
+        "//:Cargo.toml",
+        "//common/protocol:Cargo.toml",
+        "//common/object:Cargo.toml",
+        "//common/flight:Cargo.toml",
+        "//server/obs:Cargo.toml",
+        "//server/store:Cargo.toml",
+        "//server/store-sql:Cargo.toml",
+        "//server/store-blob:Cargo.toml",
+        "//server/auth:Cargo.toml",
+        "//server/tree:Cargo.toml",
+        "//server/merge:Cargo.toml",
+        "//server/land:Cargo.toml",
+        "//server/query:Cargo.toml",
+        "//server/git:Cargo.toml",
+        "//server/cache:Cargo.toml",
+        "//server/api:Cargo.toml",
+        "//server/scion:Cargo.toml",
+        "//client/sdk:Cargo.toml",
+        "//client/wc:Cargo.toml",
+        "//client/daemon:Cargo.toml",
+        "//client/gitimport:Cargo.toml",
+        "//client/cli:Cargo.toml",
+        "//xtask:Cargo.toml",
+    ],
+)
+crate.annotation(
+    crate = "foyer",
+    build_script_rustc_env = {
+        "CARGO_MANIFEST_DIR": ".",
+    },
+    repositories = ["crates"],
+)
+use_repo(crate, "crates")

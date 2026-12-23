@@ -22,10 +22,16 @@ pub(crate) struct Pending {
     created: Mutex<HashMap<ObjectId, Bytes>>,
     /// Pre-loaded trees carried from earlier windows of the same bulk push (read-only).
     known: Arc<HashMap<ObjectId, Bytes>>,
+    /// Decoded trees carried from earlier windows (already verified/built in this push).
+    known_decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
+    /// Decoded trees built or loaded during this batch so successive commits avoid re-decoding.
+    trees: Mutex<HashMap<ObjectId, Arc<Tree>>>,
     /// 从存储读到的对象。
     fetched: Mutex<HashMap<ObjectId, Bytes>>,
     /// 批内新产生、尚未写入的提交记录。
     records: HashMap<ObjectId, ChangesetRecord>,
+    /// Records carried from earlier windows of the same bulk push (read-only).
+    known_records: Arc<HashMap<ObjectId, ChangesetRecord>>,
     /// Records read from the store. A record never changes, so a batch reads each one once.
     stored: Mutex<HashMap<ObjectId, ChangesetRecord>>,
 }
@@ -36,12 +42,24 @@ impl Pending {
     }
 
     pub(crate) fn with_known(blobs: Arc<dyn BlobStore>, known: Arc<HashMap<ObjectId, Bytes>>) -> Self {
+        Self::with_known_state(blobs, known, Arc::new(HashMap::new()), Arc::new(HashMap::new()))
+    }
+
+    pub(crate) fn with_known_state(
+        blobs: Arc<dyn BlobStore>,
+        known: Arc<HashMap<ObjectId, Bytes>>,
+        known_decoded: Arc<HashMap<ObjectId, Arc<Tree>>>,
+        known_records: Arc<HashMap<ObjectId, ChangesetRecord>>,
+    ) -> Self {
         Self {
             blobs,
             created: Mutex::new(HashMap::new()),
             known,
+            known_decoded,
+            trees: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
             records: HashMap::new(),
+            known_records,
             stored: Mutex::new(HashMap::new()),
         }
     }
@@ -49,6 +67,26 @@ impl Pending {
     /// 是否是批内新产生的提交。
     pub(crate) fn is_pending(&self, id: &ObjectId) -> bool {
         self.records.contains_key(id)
+    }
+
+    /// Returns a record already held in memory without hitting storage.
+    pub(crate) fn cached_record(&self, id: &ObjectId) -> Option<ChangesetRecord> {
+        if let Some(r) = self.records.get(id) {
+            return Some(r.clone());
+        }
+        if let Some(r) = self.known_records.get(id) {
+            return Some(r.clone());
+        }
+        self.stored.lock().ok().and_then(|s| s.get(id).cloned())
+    }
+
+    /// Inserts records prefetched from storage so subsequent lookups avoid per-commit reads.
+    pub(crate) fn add_stored(&self, recs: Vec<ChangesetRecord>) {
+        if let Ok(mut s) = self.stored.lock() {
+            for r in recs {
+                s.entry(r.id).or_insert(r);
+            }
+        }
     }
 
     /// 读提交记录：批内的优先，其次存储。
@@ -68,6 +106,9 @@ impl Pending {
         if let Some(r) = self.records.get(&id) {
             return Ok(Some(r.clone()));
         }
+        if let Some(r) = self.known_records.get(&id) {
+            return Ok(Some(r.clone()));
+        }
         if let Some(r) = self.stored.lock().ok().and_then(|s| s.get(&id).cloned()) {
             return Ok(Some(r));
         }
@@ -85,6 +126,13 @@ impl Pending {
     pub(crate) fn add_object(&self, id: ObjectId, data: Bytes) {
         if let Ok(mut c) = self.created.lock() {
             c.insert(id, data);
+        }
+    }
+
+    pub(crate) fn add_tree(&self, id: ObjectId, data: Bytes, tree: Arc<Tree>) {
+        self.add_object(id, data);
+        if let Ok(mut t) = self.trees.lock() {
+            t.insert(id, tree);
         }
     }
 
@@ -149,12 +197,26 @@ impl BlobStore for Pending {
 #[async_trait]
 impl TreeSource for Pending {
     async fn load_tree(&self, id: &ObjectId) -> scion_tree::Result<Tree> {
+        Ok((*self.load_tree_arc(id).await?).clone())
+    }
+
+    async fn load_tree_arc(&self, id: &ObjectId) -> scion_tree::Result<Arc<Tree>> {
+        if let Some(t) = self.trees.lock().ok().and_then(|t| t.get(id).cloned()) {
+            return Ok(t);
+        }
+        if let Some(t) = self.known_decoded.get(id) {
+            return Ok(Arc::clone(t));
+        }
         let bytes = self
             .get(id)
             .await
             .map_err(|e| TreeError::Storage(e.to_string()))?
             .ok_or_else(|| TreeError::BadTree(*id, "not found".into()))?;
-        Tree::decode(&bytes).map_err(|e| TreeError::BadTree(*id, e.to_string()))
+        let tree = Arc::new(Tree::decode(&bytes).map_err(|e| TreeError::BadTree(*id, e.to_string()))?);
+        if let Ok(mut t) = self.trees.lock() {
+            t.insert(*id, Arc::clone(&tree));
+        }
+        Ok(tree)
     }
 }
 

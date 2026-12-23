@@ -1,0 +1,55 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/lib.rs",
+])
+
+_COMMON_WORKSPACE_DEPS = [
+    "//common/object:scion_object",
+    "//server/obs:scion_obs",
+    "//server/query:scion_query",
+    "//server/store:scion_store",
+]
+
+rust_library(
+    name = "scion_git",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _COMMON_WORKSPACE_DEPS + [
+        "//server/auth:scion_auth",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_library(
+    name = "scion_git_testing",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "scion_git",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = _COMMON_WORKSPACE_DEPS + [
+        "//server/auth:scion_auth_testing",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "scion_git_test",
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate = ":scion_git",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//server/land:scion_land",
+    ] + all_crate_deps(normal_dev = True),
+)

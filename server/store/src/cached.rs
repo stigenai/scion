@@ -14,9 +14,10 @@ use moka::sync::Cache;
 use scion_object::ObjectId;
 
 use crate::{
-    ChangesetRecord, CommitBatch, IdempotencyRecord, IndexedObject, LandedChange, Lease, MetaStore, OrgMember,
-    OrgRecord, PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction, RedactionFilter, RefEvent,
-    RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result, TagAnnotation, TokenRecord,
+    ChangesetRecord, CommitBatch, DerivedWrite, IdempotencyRecord, IndexedObject, LandedChange, Lease, MetaStore,
+    OrgMember, OrgRecord, PackLocation, PackedObject, PathChange, PathCommitHistory, PathHistoryEntry, Redaction,
+    RedactionFilter, RefEvent, RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result,
+    TagAnnotation, TokenRecord,
 };
 
 /// 提交记录在缓存中的最长保留时间。
@@ -154,6 +155,33 @@ impl MetaStore for CachedMeta {
         Ok(rec)
     }
 
+    async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
+        if ids.is_empty() {
+            return self.inner.get_changesets(repo, ids).await;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            if let Some(rec) = self.cached_changeset(repo, id) {
+                out.push(rec);
+            } else {
+                missing.push(*id);
+            }
+        }
+        if !missing.is_empty() {
+            let fetched = self.inner.get_changesets(repo, &missing).await?;
+            for r in &fetched {
+                self.remember(repo, r);
+            }
+            out.extend(fetched);
+        }
+        Ok(out)
+    }
+
     fn cached_changeset(&self, repo: &str, id: &ObjectId) -> Option<ChangesetRecord> {
         self.records.get(&Self::key(repo, *id))
     }
@@ -202,6 +230,16 @@ impl MetaStore for CachedMeta {
         self.inner.path_history(repo, path, max_generation, limit).await
     }
 
+    async fn path_commits(
+        &self,
+        repo: &str,
+        path: &str,
+        max_generation: u64,
+        limit: usize,
+    ) -> Result<PathCommitHistory> {
+        self.inner.path_commits(repo, path, max_generation, limit).await
+    }
+
     async fn get_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.inner.get_derived(repo, kind, version, key).await
     }
@@ -228,6 +266,10 @@ impl MetaStore for CachedMeta {
         entries: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
         self.inner.put_derived_many(repo, kind, version, entries).await
+    }
+
+    async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> Result<()> {
+        self.inner.put_derived_batches(repo, batches).await
     }
 
     async fn put_commit_batch(&self, repo: &str, batch: &CommitBatch<'_>) -> Result<()> {

@@ -12,7 +12,7 @@ use common::{Guard, SCN_DEADLINE, run_captured, run_captured_input, wait_within}
 
 fn scn(args: &[&str]) -> std::process::Output {
     run_captured(
-        Command::new(env!("CARGO_BIN_EXE_scn"))
+        Command::new(common::scn_bin())
             .args(args)
             .env_remove("SCION_ENDPOINT")
             .env_remove("SCION_TOKEN")
@@ -129,7 +129,7 @@ fn head_now(wc: &std::path::Path) -> String {
 /// 在指定目录运行 scn。
 fn scn_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     run_captured(
-        Command::new(env!("CARGO_BIN_EXE_scn"))
+        Command::new(common::scn_bin())
             .current_dir(dir)
             .args(args)
             .env_remove("SCION_ENDPOINT")
@@ -181,7 +181,7 @@ async fn watch_prints_commits_as_they_land() {
         };
         let first = land("a");
         let mut g = Guard(
-            std::process::Command::new(env!("CARGO_BIN_EXE_scn"))
+            std::process::Command::new(common::scn_bin())
                 .current_dir(&wc)
                 .args(["watch", "main", "--count", "2"])
                 .env("SCION_NO_DAEMON", "1")
@@ -537,7 +537,7 @@ async fn cherry_pick_applies_a_commit_from_another_branch() {
         json_of(&run(&["switch", "release", "--json"]));
         // SCION_AUTHOR, an agent's own identity, does not replace the original author
         let out = run_captured(
-            Command::new(env!("CARGO_BIN_EXE_scn"))
+            Command::new(common::scn_bin())
                 .current_dir(&wc)
                 .args(["cherry-pick", &fix, "--json"])
                 .env("SCION_AUTHOR", me)
@@ -1232,7 +1232,7 @@ async fn annotated_tags_carry_a_message_and_a_tagger() {
         let wc = root.join("app");
         let as_ada = |args: &[&str]| {
             run_captured(
-                Command::new(env!("CARGO_BIN_EXE_scn"))
+                Command::new(common::scn_bin())
                     .current_dir(&wc)
                     .args(args)
                     .env_remove("SCION_ENDPOINT")
@@ -1401,7 +1401,7 @@ async fn clone_commit_land_sync_workflow() {
         // Default author: `scn config` first, then git's settings; a hint when neither is set
         let cfg = root.join("scion-config.json");
         let iso = |args: &[&str], with_git: bool| {
-            let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+            let mut c = Command::new(common::scn_bin());
             c.current_dir(&wc)
                 .args(args)
                 .env_remove("SCION_AUTHOR")
@@ -2064,7 +2064,7 @@ async fn daemon_is_started_on_demand_and_can_be_stopped() {
         let url = url.clone();
         std::thread::spawn(move || {
             run_captured(
-                Command::new(env!("CARGO_BIN_EXE_scn"))
+                Command::new(common::scn_bin())
                     .args(&args)
                     .env("SCION_ENDPOINT", &url)
                     .env("SCION_DAEMON_SOCKET", &socket)
@@ -2141,7 +2141,7 @@ async fn auth_server_with(toml: &str) -> (String, Arc<scion_api::scion_auth::Gua
 }
 
 fn scn_auth(url: &str, creds: &std::path::Path, args: &[&str], stdin: Option<&str>) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let mut cmd = Command::new(common::scn_bin());
     cmd.args(args)
         .env("SCION_ENDPOINT", url)
         .env("SCION_CREDENTIALS_FILE", creds)
@@ -2589,7 +2589,7 @@ async fn organizations_from_the_command_line() {
     tokio::task::spawn_blocking(move || {
         let scn = |token: &str, args: &[&str]| {
             run_captured(
-                Command::new(env!("CARGO_BIN_EXE_scn"))
+                Command::new(common::scn_bin())
                     .args(args)
                     .env("SCION_ENDPOINT", &u)
                     .env("SCION_TOKEN", token)
@@ -2660,7 +2660,7 @@ async fn organizations_from_the_command_line() {
         .expect("pat")
         .0;
     let out = run_captured(
-        Command::new(env!("CARGO_BIN_EXE_scn"))
+        Command::new(common::scn_bin())
             .args(["org", "ls"])
             .env("SCION_ENDPOINT", &url)
             .env("SCION_TOKEN", &t)

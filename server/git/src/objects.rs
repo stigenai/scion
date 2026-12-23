@@ -2,7 +2,10 @@
 //! git SHAs, and a commit's object is its raw git object, the object rebuilt from its fields, or
 //! the computed one with the `scion-id` header.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use scion_object::{Changeset, EntryMode, ObjectId, ObjectKind, Tree};
 use scion_query::{
@@ -18,10 +21,170 @@ use crate::{Error, Result};
 pub const REVERSE_INDEXED_KIND: &str = "git-reverse-indexed";
 
 /// The extension holding a commit's git object exactly as git wrote it.
-pub const GIT_COMMIT_EXTENSION: &str = "git.commit";
+pub use scion_query::GIT_COMMIT_EXTENSION;
+
+/// The extension holding a historical commit's opaque gitlink (submodule, mode `160000`) entries,
+/// encoded as repeated `<20-byte-sha><utf8-path>\0` in sorted path order.
+pub const GIT_GITLINKS_EXTENSION: &str = "git.gitlinks";
+
+/// Derived data mapping a Scion commit id to its encoded [`GIT_GITLINKS_EXTENSION`] bytes,
+/// written only for commits that have at least one gitlink.
+pub const GIT_GITLINKS_KIND: &str = "git-gitlinks";
+
+/// Encodes opaque gitlink entries in canonical sorted-path order (`<20-byte-sha><path>\0`).
+pub fn encode_gitlinks(gitlinks: &BTreeMap<String, [u8; 20]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (path, sha) in gitlinks {
+        out.extend_from_slice(sha);
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+/// Decodes opaque gitlink entries from a [`GIT_GITLINKS_EXTENSION`] value.
+pub fn decode_gitlinks(bytes: &[u8]) -> Result<BTreeMap<String, [u8; 20]>> {
+    let mut out = BTreeMap::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.len() < 21 {
+            return Err(Error::Internal("malformed git.gitlinks extension".into()));
+        }
+        let sha: [u8; 20] = rest[..20].try_into().expect("20 bytes");
+        let after = &rest[20..];
+        let nul = after
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| Error::Internal("malformed git.gitlinks extension: missing NUL".into()))?;
+        let path = std::str::from_utf8(&after[..nul])
+            .map_err(|_| Error::Internal("malformed git.gitlinks extension: non-UTF-8 path".into()))?
+            .to_string();
+        scion_object::validate_path(&path)
+            .map_err(|e| Error::Internal(format!("malformed git.gitlinks path {path:?}: {e}")))?;
+        if out.insert(path, sha).is_some() {
+            return Err(Error::Internal(
+                "malformed git.gitlinks extension: duplicate path".into(),
+            ));
+        }
+        rest = &after[nul + 1..];
+    }
+    Ok(out)
+}
+
+/// Returns the non-empty opaque gitlinks recorded on `cs`, or `None` when none are recorded.
+pub fn gitlinks_of(cs: &Changeset) -> Result<Option<BTreeMap<String, [u8; 20]>>> {
+    let Some(raw) = cs.extensions.get(GIT_GITLINKS_EXTENSION) else {
+        return Ok(None);
+    };
+    let map = decode_gitlinks(raw)?;
+    Ok((!map.is_empty()).then_some(map))
+}
+
+/// A directory-level trie of opaque gitlink entries (`mode 160000`) for one commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitlinkNode {
+    /// Direct gitlink entries in this directory (`name -> 20-byte git commit SHA`).
+    pub links: BTreeMap<String, [u8; 20]>,
+    /// Child directories that contain gitlinks directly or in descendants.
+    pub dirs: BTreeMap<String, Arc<GitlinkNode>>,
+}
+
+impl GitlinkNode {
+    pub fn from_map(gitlinks: &BTreeMap<String, [u8; 20]>) -> Self {
+        let mut root = Self::default();
+        for (path, sha) in gitlinks {
+            let mut cur = &mut root;
+            let mut parts = path.split('/').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    cur.links.insert(part.to_string(), *sha);
+                } else {
+                    cur = Arc::make_mut(cur.dirs.entry(part.to_string()).or_default());
+                }
+            }
+        }
+        root
+    }
+
+    pub fn from_changeset(cs: &Changeset) -> Result<Option<Self>> {
+        Ok(gitlinks_of(cs)?.map(|m| Self::from_map(&m)))
+    }
+
+    /// Whether a base tree with `base_overlay` already emitted every non-overlaid tree and object
+    /// needed by a tree with `overlay` when both share the same Scion `ObjectId`.
+    pub fn covers_tree(overlay: Option<&GitlinkNode>, base_overlay: Option<&GitlinkNode>) -> bool {
+        let Some(bo) = base_overlay else {
+            return true;
+        };
+        let Some(o) = overlay else {
+            return false;
+        };
+        bo.dirs
+            .iter()
+            .all(|(name, bchild)| Self::covers_tree(o.dirs.get(name).map(Arc::as_ref), Some(bchild.as_ref())))
+    }
+}
+
+/// A git tree entry mode, including opaque gitlinks (`160000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTreeEntryMode {
+    File,
+    Executable,
+    Symlink,
+    Tree,
+    Gitlink,
+}
+
+impl From<EntryMode> for GitTreeEntryMode {
+    fn from(mode: EntryMode) -> Self {
+        match mode {
+            EntryMode::File => Self::File,
+            EntryMode::Executable => Self::Executable,
+            EntryMode::Symlink => Self::Symlink,
+            EntryMode::Tree => Self::Tree,
+        }
+    }
+}
+
+impl GitTreeEntryMode {
+    fn octal(self) -> &'static str {
+        match self {
+            Self::File => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+            Self::Tree => "40000",
+            Self::Gitlink => "160000",
+        }
+    }
+}
+
+/// Encodes a git tree body in git's canonical sort order (directories sort with a trailing `/`,
+/// while files, symlinks, and `160000` gitlinks do not).
+pub fn git_tree_body_raw(entries: &[(String, GitTreeEntryMode, [u8; 20])]) -> Vec<u8> {
+    let key = |name: &str, mode: GitTreeEntryMode| {
+        let mut k = name.as_bytes().to_vec();
+        if mode == GitTreeEntryMode::Tree {
+            k.push(b'/');
+        }
+        k
+    };
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_by_cached_key(|(name, mode, _)| key(name, *mode));
+    let mut out = Vec::new();
+    for (name, mode, sha) in sorted {
+        out.extend_from_slice(mode.octal().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(sha);
+    }
+    out
+}
 
 /// How many keys one derived-data query asks for.
 const BATCH: usize = 1000;
+
+type OverlaidFuture<'a> = Pin<Box<dyn Future<Output = Result<([u8; 20], Vec<([u8; 20], Vec<u8>)>)>> + Send + 'a>>;
 
 /// Reads git objects out of one repository, remembering the SHAs it has looked up.
 pub struct Objects<'a> {
@@ -31,6 +194,8 @@ pub struct Objects<'a> {
     commits: HashMap<ObjectId, [u8; 20]>,
     trees: HashMap<ObjectId, [u8; 20]>,
     files: HashMap<ObjectId, [u8; 20]>,
+    /// Pre-computed overlaid git root tree SHAs for commits carrying `git.gitlinks`.
+    overlaid_roots: HashMap<ObjectId, [u8; 20]>,
 }
 
 impl<'a> Objects<'a> {
@@ -42,6 +207,7 @@ impl<'a> Objects<'a> {
             commits: HashMap::new(),
             trees: HashMap::new(),
             files: HashMap::new(),
+            overlaid_roots: HashMap::new(),
         }
     }
 
@@ -139,6 +305,83 @@ impl<'a> Objects<'a> {
         Ok(sha)
     }
 
+    /// Records a pre-computed overlaid git root tree SHA for a commit carrying `git.gitlinks` so
+    /// [`Objects::commit_of`] need not recompute it.
+    pub fn insert_overlaid_root_sha(&mut self, commit_id: ObjectId, sha: [u8; 20]) {
+        self.overlaid_roots.insert(commit_id, sha);
+    }
+
+    /// Reconstructs all git tree objects along the directories affected by `node` when overlaid on
+    /// Scion tree `root_tree`. Returns `(root_git_tree_sha, overlaid_trees)` where each element of
+    /// `overlaid_trees` is `(git_tree_sha, raw_git_tree_body)`.
+    pub async fn overlaid_trees(
+        &mut self,
+        root_tree: ObjectId,
+        node: &GitlinkNode,
+    ) -> Result<([u8; 20], Vec<([u8; 20], Vec<u8>)>)> {
+        self.overlaid_trees_inner(Some(root_tree), node).await
+    }
+
+    /// The overlaid git root tree SHA of `root_tree` with `node`'s gitlinks applied.
+    pub async fn overlaid_tree_sha(&mut self, root_tree: ObjectId, node: &GitlinkNode) -> Result<[u8; 20]> {
+        let (sha, _) = self.overlaid_trees(root_tree, node).await?;
+        Ok(sha)
+    }
+
+    fn overlaid_trees_inner<'b>(
+        &'b mut self,
+        scion_tree_id: Option<ObjectId>,
+        node: &'b GitlinkNode,
+    ) -> OverlaidFuture<'b> {
+        Box::pin(async move {
+            let scion_tree = match scion_tree_id {
+                Some(id) => {
+                    let bytes = self
+                        .blobs
+                        .get(&id)
+                        .await?
+                        .ok_or_else(|| Error::Internal(format!("tree {id} is missing")))?;
+                    let tree = Tree::decode(&bytes).map_err(|e| Error::Internal(format!("tree {id}: {e}")))?;
+                    Some((id, tree))
+                }
+                None => None,
+            };
+
+            let mut built = Vec::new();
+            let mut child_overlaid: HashMap<String, [u8; 20]> = HashMap::with_capacity(node.dirs.len());
+            for (dir_name, child_node) in &node.dirs {
+                let child_scion = scion_tree
+                    .as_ref()
+                    .and_then(|(_, t)| t.get(dir_name).filter(|e| e.mode == EntryMode::Tree).map(|e| e.id));
+                let (child_sha, child_trees) = self.overlaid_trees_inner(child_scion, child_node).await?;
+                built.extend(child_trees);
+                child_overlaid.insert(dir_name.clone(), child_sha);
+            }
+
+            let mut entries: Vec<(String, GitTreeEntryMode, [u8; 20])> = Vec::new();
+            if let Some((id, tree)) = &scion_tree {
+                let shas = self.entry_git_shas(*id, tree).await?;
+                for (e, sha) in tree.entries().iter().zip(shas) {
+                    if e.mode == EntryMode::Tree && child_overlaid.contains_key(&e.name) {
+                        continue;
+                    }
+                    entries.push((e.name.clone(), GitTreeEntryMode::from(e.mode), sha));
+                }
+            }
+            for (dir_name, child_sha) in child_overlaid {
+                entries.push((dir_name, GitTreeEntryMode::Tree, child_sha));
+            }
+            for (link_name, link_sha) in &node.links {
+                entries.push((link_name.clone(), GitTreeEntryMode::Gitlink, *link_sha));
+            }
+
+            let body = git_tree_body_raw(&entries);
+            let sha = git_hash("tree", &body);
+            built.push((sha, body));
+            Ok((sha, built))
+        })
+    }
+
     /// A commit's git object.
     pub async fn commit(&mut self, rec: &ChangesetRecord) -> Result<Vec<u8>> {
         let cs = load_changeset(self.blobs, rec.id).await?;
@@ -158,7 +401,15 @@ impl<'a> Objects<'a> {
                 None => self.commit_sha(rec.id).await?,
             },
         };
-        let tree = self.tree_sha(rec.root_tree).await?;
+        let tree = if let Some(overlaid) = self.overlaid_roots.get(&rec.id).copied() {
+            overlaid
+        } else if let Some(node) = GitlinkNode::from_changeset(cs)? {
+            let overlaid = self.overlaid_tree_sha(rec.root_tree, &node).await?;
+            self.overlaid_roots.insert(rec.id, overlaid);
+            overlaid
+        } else {
+            self.tree_sha(rec.root_tree).await?
+        };
         let mut parents = Vec::with_capacity(rec.parents.len());
         for p in &rec.parents {
             parents.push(self.commit_sha(*p).await?);
@@ -382,5 +633,50 @@ mod tests {
         assert_eq!(check_blob(ObjectId::of_blob(b"x")), Ok(()));
         let chunked = ObjectId::hash(ObjectKind::ChunkList, b"x");
         assert!(check_blob(chunked).is_err());
+    }
+
+    #[test]
+    fn gitlinks_encode_decode_roundtrip_and_errors() {
+        let mut map = BTreeMap::new();
+        map.insert("infra-blocks-specs".to_string(), [0x11; 20]);
+        map.insert("vendor/nested/sub".to_string(), [0x22; 20]);
+        let encoded = encode_gitlinks(&map);
+        assert_eq!(decode_gitlinks(&encoded), Ok(map.clone()));
+        assert_eq!(decode_gitlinks(&[]), Ok(BTreeMap::new()));
+        // Truncated, missing NUL, invalid path, duplicate path
+        assert!(decode_gitlinks(&[0u8; 20]).is_err());
+        assert!(decode_gitlinks(&[0u8; 21]).is_err());
+        let mut dup = encoded.clone();
+        dup.extend_from_slice(&encoded);
+        assert!(decode_gitlinks(&dup).is_err());
+    }
+
+    #[test]
+    fn git_tree_body_raw_sorts_gitlink_without_trailing_slash() {
+        // In git's base_name_compare, mode 160000 does NOT append '/', so "sub" sorts before
+        // "sub-extra" (whereas a directory "sub" sorts as "sub/", which is AFTER "sub-extra"
+        // because '-' (0x2d) < '/' (0x2f)).
+        let body = git_tree_body_raw(&[
+            ("sub-extra".into(), GitTreeEntryMode::File, [0xaa; 20]),
+            ("sub".into(), GitTreeEntryMode::Gitlink, [0xbb; 20]),
+        ]);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"160000 sub\0");
+        expected.extend_from_slice(&[0xbb; 20]);
+        expected.extend_from_slice(b"100644 sub-extra\0");
+        expected.extend_from_slice(&[0xaa; 20]);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn gitlink_node_covers_tree_cases() {
+        let root_only = GitlinkNode::from_map(&BTreeMap::from([("sub".into(), [1; 20])]));
+        let nested = GitlinkNode::from_map(&BTreeMap::from([("vendor/sub".into(), [1; 20])]));
+        assert!(GitlinkNode::covers_tree(None, None));
+        assert!(GitlinkNode::covers_tree(Some(&root_only), None));
+        assert!(!GitlinkNode::covers_tree(None, Some(&root_only)));
+        assert!(GitlinkNode::covers_tree(Some(&root_only), Some(&root_only)));
+        assert!(!GitlinkNode::covers_tree(Some(&root_only), Some(&nested)));
+        assert!(GitlinkNode::covers_tree(Some(&nested), Some(&root_only)));
     }
 }

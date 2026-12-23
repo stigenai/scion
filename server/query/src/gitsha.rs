@@ -21,6 +21,8 @@ use crate::{QueryError, Result, load_changeset};
 
 /// 记录 git 提交 sha 的扩展字段（SPEC.md §5）。
 pub const GIT_SHA1_EXTENSION: &str = "git.sha1";
+/// The extension holding a commit's git object exactly as git wrote it (SPEC.md §5).
+pub const GIT_COMMIT_EXTENSION: &str = "git.commit";
 pub const GITSHA_KIND: &str = "git-sha1";
 pub const GITSHA_VERSION: u32 = 1;
 /// 提交 id → git sha。

@@ -50,7 +50,7 @@ async fn auth_server_with(toml: &str) -> (String, Arc<scion_api::scion_auth::Gua
 }
 
 fn scn_cmd(cwd: &Path, vars: &[(&str, &str)], args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_scn"));
+    let mut c = Command::new(common::scn_bin());
     c.args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

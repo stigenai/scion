@@ -1,0 +1,42 @@
+load("@crates//:crates.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/lib.rs",
+])
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    aliases = aliases(build = True),
+    data = ["//proto:proto_srcs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(build_proc_macro = True),
+    version = "0.1.12",
+    deps = all_crate_deps(build = True),
+)
+
+rust_library(
+    name = "scion_proto",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.1.12",
+    deps = all_crate_deps(normal = True) + [":build_script"],
+)
+
+rust_test(
+    name = "scion_proto_test",
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    crate = ":scion_proto",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)

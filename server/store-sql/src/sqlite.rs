@@ -1,6 +1,7 @@
 //! Lite 档：SQLite（WAL 模式）。
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -8,9 +9,9 @@ use async_trait::async_trait;
 use scion_object::ObjectId;
 use scion_store::{
     ChangesetRecord, Error, IdempotencyRecord, IndexedObject, LandedChange, Lease, MetaStore, OrgMember, OrgRecord,
-    PackLocation, PackedObject, PathChange, PathHistoryEntry, Redaction, RedactionFilter, RefEvent, RefExpect,
-    RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result, TagAnnotation, TokenRecord, prefix_upper_bound,
-    validate_repo_name,
+    PackLocation, PackedObject, PathChange, PathCommitHistory, PathHistoryEntry, Redaction, RedactionFilter, RefEvent,
+    RefExpect, RefLogEntry, RefState, RepoFilter, RepoInfo, RepoPatch, Result, TagAnnotation, TokenRecord,
+    ancestor_dirs, prefix_upper_bound, validate_repo_name,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
 
@@ -1370,6 +1371,35 @@ impl MetaStore for SqliteMetaStore {
             .transpose()
     }
 
+    async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
+        let repo_id = self.repo_id(repo).await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(MAX_IDS_PER_QUERY - 1) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
+                "SELECT {CHANGESET_COLUMNS} FROM changesets WHERE repo_id = "
+            ));
+            qb.push_bind(repo_id);
+            qb.push(" AND cs_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.to_bytes().to_vec());
+            }
+            qb.push(")");
+            let rows = qb
+                .build_query_as::<ChangesetRow>()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| backend("get changesets", e))?;
+            for row in rows {
+                out.push(record_from_row(row)?);
+            }
+        }
+        Ok(out)
+    }
+
     async fn changesets_below(&self, repo: &str, max_generation: u64, limit: usize) -> Result<Vec<ChangesetRecord>> {
         let repo_id = self.repo_id(repo).await?;
         let sql = format!(
@@ -1420,8 +1450,11 @@ impl MetaStore for SqliteMetaStore {
         }
         let generation = version_to_db(generation)?;
         let cs_bytes = cs.to_bytes().to_vec();
+        let mut dirs: Vec<&str> = changes.iter().flat_map(|c| ancestor_dirs(&c.path)).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
         let mut tx = self.pool.begin().await.map_err(|e| backend("begin", e))?;
-        for chunk in changes.chunks(MAX_IDS_PER_QUERY) {
+        for chunk in changes.chunks(MAX_IDS_PER_QUERY / 5) {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) ",
             );
@@ -1438,6 +1471,21 @@ impl MetaStore for SqliteMetaStore {
                 .await
                 .map_err(|e| backend("index paths", e))?;
         }
+        for chunk in dirs.chunks(MAX_IDS_PER_QUERY / 4) {
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("INSERT INTO dir_changes (repo_id, path, generation, cs_id) ");
+            qb.push_values(chunk, |mut b, dir| {
+                b.push_bind(repo_id)
+                    .push_bind((*dir).to_owned())
+                    .push_bind(generation)
+                    .push_bind(cs_bytes.clone());
+            });
+            qb.push(" ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| backend("index dirs", e))?;
+        }
         tx.commit().await.map_err(|e| backend("commit", e))?;
         Ok(())
     }
@@ -1445,14 +1493,20 @@ impl MetaStore for SqliteMetaStore {
     async fn index_paths_many(&self, repo: &str, entries: &[(ObjectId, u64, Vec<PathChange>)]) -> Result<()> {
         let repo_id = self.repo_id(repo).await?;
         let mut rows = Vec::new();
+        let mut dir_rows: Vec<(String, i64, Vec<u8>)> = Vec::new();
         for (cs, generation, changes) in entries {
             let generation = version_to_db(*generation)?;
             let cs = cs.to_bytes().to_vec();
-            rows.extend(
-                changes
-                    .iter()
-                    .map(|c| (c.path.clone(), cs.clone(), generation, c.deleted)),
-            );
+            let mut dirs: Vec<&str> = Vec::new();
+            for c in changes {
+                rows.push((c.path.clone(), cs.clone(), generation, c.deleted));
+                dirs.extend(ancestor_dirs(&c.path));
+            }
+            dirs.sort_unstable();
+            dirs.dedup();
+            for dir in dirs {
+                dir_rows.push((dir.to_owned(), generation, cs.clone()));
+            }
         }
         if rows.is_empty() {
             return Ok(());
@@ -1475,6 +1529,21 @@ impl MetaStore for SqliteMetaStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| backend("index paths", e))?;
+        }
+        for chunk in dir_rows.chunks(MAX_IDS_PER_QUERY / 4) {
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("INSERT INTO dir_changes (repo_id, path, generation, cs_id) ");
+            qb.push_values(chunk, |mut b, (path, generation, cs)| {
+                b.push_bind(repo_id)
+                    .push_bind(path.clone())
+                    .push_bind(*generation)
+                    .push_bind(cs.clone());
+            });
+            qb.push(" ON CONFLICT (repo_id, path, generation, cs_id) DO NOTHING");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| backend("index dirs", e))?;
         }
         tx.commit().await.map_err(|e| backend("commit", e))?;
         Ok(())
@@ -1513,6 +1582,67 @@ impl MetaStore for SqliteMetaStore {
                 })
             })
             .collect()
+    }
+
+    async fn path_commits(
+        &self,
+        repo: &str,
+        path: &str,
+        max_generation: u64,
+        limit: usize,
+    ) -> Result<PathCommitHistory> {
+        let repo_id = self.repo_id(repo).await?;
+        let max_gen = version_to_db(max_generation.min(i64::MAX as u64))?;
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut hits: BTreeSet<(Reverse<u64>, Reverse<ObjectId>)> = BTreeSet::new();
+        let dir_rows = sqlx::query_as::<_, (Vec<u8>, i64)>(
+            "SELECT cs_id, generation FROM dir_changes \
+             WHERE repo_id = ? AND path = ? AND generation <= ? \
+             ORDER BY generation DESC, cs_id DESC LIMIT ?",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .bind(max_gen)
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| backend("dir commits", e))?;
+        for (cs, g) in dir_rows {
+            hits.insert((Reverse(version_from_db(g)?), Reverse(id_from_db(&cs)?)));
+        }
+        for target in std::iter::once(path).chain(ancestor_dirs(path)) {
+            let file_rows = sqlx::query_as::<_, (Vec<u8>, i64)>(
+                "SELECT cs_id, generation FROM path_changes \
+                 WHERE repo_id = ? AND path = ? AND generation <= ? \
+                 ORDER BY generation DESC, cs_id DESC LIMIT ?",
+            )
+            .bind(repo_id)
+            .bind(target)
+            .bind(max_gen)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| backend("path commits", e))?;
+            for (cs, g) in file_rows {
+                hits.insert((Reverse(version_from_db(g)?), Reverse(id_from_db(&cs)?)));
+            }
+        }
+        let commits: Vec<(ObjectId, u64)> = hits
+            .into_iter()
+            .take(limit)
+            .map(|(Reverse(g), Reverse(cs))| (cs, g))
+            .collect();
+        let indexed = if !commits.is_empty() {
+            true
+        } else {
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM path_changes WHERE repo_id = ? LIMIT 1")
+                .bind(repo_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| backend("has path index", e))?
+                .is_some()
+        };
+        Ok(PathCommitHistory { commits, indexed })
     }
 
     async fn get_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1940,8 +2070,9 @@ mod tests {
                     .expect("location");
             }
             sqlx::query(
-                "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) VALUES (1, 'p', ?, 4, 0)",
+                "INSERT INTO path_changes (repo_id, path, cs_id, generation, deleted) VALUES (1, 'p', ?, 4, 0), (1, 'a/b/c.rs', ?, 5, 0)",
             )
+            .bind(cs.to_bytes().to_vec())
             .bind(cs.to_bytes().to_vec())
             .execute(&pool)
             .await
@@ -1955,6 +2086,11 @@ mod tests {
         assert_eq!(s.delta_dependents(&a).await.expect("deps"), vec![b]);
         let h = s.path_history("r", "p", u64::MAX >> 1, 10).await.expect("history");
         assert_eq!((h.len(), h[0].cs, h[0].generation), (1, cs, 4));
+        // 0022 backfills dir_changes from pre-existing path_changes rows
+        let da = s.path_commits("r", "a", u64::MAX >> 1, 10).await.expect("dir a");
+        assert_eq!((da.indexed, da.commits), (true, vec![(cs, 5)]));
+        let dab = s.path_commits("r", "a/b", u64::MAX >> 1, 10).await.expect("dir a/b");
+        assert_eq!((dab.indexed, dab.commits), (true, vec![(cs, 5)]));
         // The same change recorded again is still one row
         let change = PathChange {
             path: "p".into(),

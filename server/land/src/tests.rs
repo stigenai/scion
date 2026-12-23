@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use scion_merge::ConflictKind;
 use scion_object::{Changeset, EntryMode, FileChange, ObjectId, ObjectKind, REBASED_FROM_EXTENSION, Signature};
-use scion_query::{GIT_SHA1_EXTENSION, load_changeset};
+use scion_query::{GIT_COMMIT_EXTENSION, GIT_SHA1_EXTENSION, load_changeset};
 use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore};
 use scion_tree::{BlobTreeSource, lookup};
 
@@ -294,6 +294,35 @@ async fn prepare_rebases_disjoint_stack() {
     assert_eq!(r1.extensions.get("other").map(Vec::as_slice), Some(&b"kept"[..]));
     // 相同输入得到相同结果（rebase 是确定的）
     assert_eq!(fx.prepare(s2, Some(head)).await.expect("again").tip, p.tip);
+}
+
+#[tokio::test]
+async fn prepare_rebase_strips_git_commit_extension() {
+    let fx = Fx::new().await;
+    let base = fx.commit(&[], &[("a", Some("1")), ("b", Some("1"))]).await;
+    let head = fx.commit(&[base], &[("b", Some("2"))]).await;
+    let mut ext = BTreeMap::new();
+    ext.insert(GIT_SHA1_EXTENSION.to_string(), vec![7; 20]);
+    ext.insert(
+        GIT_COMMIT_EXTENSION.to_string(),
+        b"tree 0000000000000000000000000000000000000000\n\
+          author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\
+          gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nc2\n"
+            .to_vec(),
+    );
+    ext.insert("other".to_string(), b"kept".to_vec());
+    let cs1 = fx.changeset_ext(&[base], &[("a", Some("2"))], ext).await;
+    let s1 = fx.w.create(REPO, &cs1).await.expect("s1").id;
+
+    let p = fx.prepare(s1, Some(head)).await.expect("rebase");
+    assert_eq!(p.landed.len(), 1);
+    assert_ne!(p.landed[0].original, p.landed[0].landed);
+    let r1 = load_changeset(fx.store.as_ref(), p.landed[0].landed)
+        .await
+        .expect("load");
+    assert!(!r1.extensions.contains_key(GIT_SHA1_EXTENSION));
+    assert!(!r1.extensions.contains_key(GIT_COMMIT_EXTENSION));
+    assert_eq!(r1.extensions.get("other").map(Vec::as_slice), Some(&b"kept"[..]));
 }
 
 #[tokio::test]
@@ -1559,4 +1588,184 @@ async fn check_says_what_a_land_would_do_and_writes_nothing() {
     let c = coordinator(fx.w.clone());
     let out = c.check(REPO, "main", a, false).await.expect("coordinator");
     assert_eq!(out.state.version, 3);
+}
+
+#[tokio::test]
+async fn fast_forward_land_skips_empty_persist_and_batches_record_reads() {
+    use async_trait::async_trait;
+    use scion_store::{
+        ChangesetRecord, CommitBatch, DerivedWrite, IdempotencyRecord, LandedChange, Lease, PathChange,
+        PathHistoryEntry, RefExpect, RefState, Result as StoreResult,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingMeta {
+        inner: Arc<MemStore>,
+        get_changesets: AtomicUsize,
+        changesets_below: AtomicUsize,
+        commit_batches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MetaStore for CountingMeta {
+        async fn create_repo(&self, repo: &str) -> StoreResult<()> {
+            self.inner.create_repo(repo).await
+        }
+        async fn repo_exists(&self, repo: &str) -> StoreResult<bool> {
+            self.inner.repo_exists(repo).await
+        }
+        async fn list_repos(&self) -> StoreResult<Vec<String>> {
+            self.inner.list_repos().await
+        }
+        async fn get_ref(&self, repo: &str, name: &str) -> StoreResult<Option<RefState>> {
+            self.inner.get_ref(repo, name).await
+        }
+        async fn land_commit_as(
+            &self,
+            repo: &str,
+            name: &str,
+            expect: RefExpect,
+            target: ObjectId,
+            landed: &[LandedChange],
+            requests: &[IdempotencyRecord],
+            actor: &str,
+        ) -> StoreResult<RefState> {
+            self.inner
+                .land_commit_as(repo, name, expect, target, landed, requests, actor)
+                .await
+        }
+        async fn landed_changes(
+            &self,
+            repo: &str,
+            name: &str,
+            change_ids: &[[u8; 16]],
+        ) -> StoreResult<Vec<LandedChange>> {
+            self.inner.landed_changes(repo, name, change_ids).await
+        }
+        async fn get_idempotency(&self, repo: &str, request_id: &str) -> StoreResult<Option<IdempotencyRecord>> {
+            self.inner.get_idempotency(repo, request_id).await
+        }
+        async fn expire_idempotency(&self, before_ms: i64) -> StoreResult<u64> {
+            self.inner.expire_idempotency(before_ms).await
+        }
+        async fn acquire_lease(&self, scope: &str, holder: &str, ttl_ms: i64, now_ms: i64) -> StoreResult<Lease> {
+            self.inner.acquire_lease(scope, holder, ttl_ms, now_ms).await
+        }
+        async fn release_lease(&self, scope: &str, holder: &str) -> StoreResult<()> {
+            self.inner.release_lease(scope, holder).await
+        }
+        async fn index_objects(&self, repo: &str, objects: &[IndexedObject]) -> StoreResult<()> {
+            self.inner.index_objects(repo, objects).await
+        }
+        async fn missing_objects(&self, repo: &str, ids: &[ObjectId]) -> StoreResult<Vec<ObjectId>> {
+            self.inner.missing_objects(repo, ids).await
+        }
+        async fn object_sizes(&self, repo: &str, ids: &[ObjectId]) -> StoreResult<HashMap<ObjectId, u64>> {
+            self.inner.object_sizes(repo, ids).await
+        }
+        async fn put_changeset(&self, repo: &str, rec: &ChangesetRecord) -> StoreResult<()> {
+            self.inner.put_changeset(repo, rec).await
+        }
+        async fn get_changeset(&self, repo: &str, id: &ObjectId) -> StoreResult<Option<ChangesetRecord>> {
+            self.get_changesets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_changeset(repo, id).await
+        }
+        async fn list_refs(&self, repo: &str) -> StoreResult<Vec<(String, RefState)>> {
+            self.inner.list_refs(repo).await
+        }
+        async fn changesets_below(
+            &self,
+            repo: &str,
+            max_generation: u64,
+            limit: usize,
+        ) -> StoreResult<Vec<ChangesetRecord>> {
+            self.changesets_below.fetch_add(1, Ordering::SeqCst);
+            self.inner.changesets_below(repo, max_generation, limit).await
+        }
+        async fn repair_lineage(
+            &self,
+            repo: &str,
+            id: &ObjectId,
+            parents: &[ObjectId],
+            fp_depth: u64,
+            fp_jump: Option<ObjectId>,
+        ) -> StoreResult<()> {
+            self.inner.repair_lineage(repo, id, parents, fp_depth, fp_jump).await
+        }
+        async fn index_paths(
+            &self,
+            repo: &str,
+            cs: ObjectId,
+            generation: u64,
+            changes: &[PathChange],
+        ) -> StoreResult<()> {
+            self.inner.index_paths(repo, cs, generation, changes).await
+        }
+        async fn path_history(
+            &self,
+            repo: &str,
+            path: &str,
+            max_generation: u64,
+            limit: usize,
+        ) -> StoreResult<Vec<PathHistoryEntry>> {
+            self.inner.path_history(repo, path, max_generation, limit).await
+        }
+        async fn get_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8]) -> StoreResult<Option<Vec<u8>>> {
+            self.inner.get_derived(repo, kind, version, key).await
+        }
+        async fn put_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8], value: &[u8]) -> StoreResult<()> {
+            self.inner.put_derived(repo, kind, version, key, value).await
+        }
+        async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> StoreResult<()> {
+            self.inner.put_derived_batches(repo, batches).await
+        }
+        async fn put_commit_batch(&self, repo: &str, batch: &CommitBatch<'_>) -> StoreResult<()> {
+            self.commit_batches.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_commit_batch(repo, batch).await
+        }
+    }
+
+    let fx = Fx::new().await;
+    let base = fx.commit(&[], &[("a.txt", Some("base"))]).await;
+    Lander::new(fx.w.clone())
+        .land(req(REPO, "main", base, false))
+        .await
+        .expect("init main");
+    let mut tip = base;
+    for i in 0..15 {
+        let body = format!("v{i}");
+        tip = fx.commit(&[tip], &[("a.txt", Some(&body))]).await;
+    }
+
+    let counting = Arc::new(CountingMeta {
+        inner: fx.store.clone(),
+        get_changesets: AtomicUsize::new(0),
+        changesets_below: AtomicUsize::new(0),
+        commit_batches: AtomicUsize::new(0),
+    });
+    // Wrap in CachedMeta (as the server does) so is_ancestor populates tip's immediate parent
+    // before fast_forward_stack runs; prefetch must still trigger on the first uncached ancestor.
+    let cached = Arc::new(scion_store::CachedMeta::new(counting.clone(), 1024));
+    let writer = Arc::new(ChangesetWriter::new(cached, fx.store.clone()));
+    let out = Lander::new(writer)
+        .land(req(REPO, "main", tip, true))
+        .await
+        .expect("ff land");
+    assert_eq!(out.landed.len(), 15);
+    assert_eq!(
+        counting.commit_batches.load(Ordering::SeqCst),
+        0,
+        "fast-forward land with no rebased commits must not call put_commit_batch"
+    );
+    assert_eq!(
+        counting.changesets_below.load(Ordering::SeqCst),
+        1,
+        "fast-forward stack should prefetch ancestors in one changesets_below call"
+    );
+    assert!(
+        counting.get_changesets.load(Ordering::SeqCst) <= 8,
+        "expected O(log N) get_changeset reads (is_ancestor + tip/onto), got {}",
+        counting.get_changesets.load(Ordering::SeqCst)
+    );
 }

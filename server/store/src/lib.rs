@@ -280,6 +280,26 @@ pub trait MetaStore: Send + Sync + 'static {
 
     async fn get_changeset(&self, repo: &str, id: &ObjectId) -> Result<Option<ChangesetRecord>>;
 
+    /// Batch lookup of changeset records by id. Missing ids are omitted; order is unspecified.
+    async fn get_changesets(&self, repo: &str, ids: &[ObjectId]) -> Result<Vec<ChangesetRecord>> {
+        if ids.is_empty() {
+            if !self.repo_exists(repo).await? {
+                return Err(Error::RepoNotFound(repo.to_owned()));
+            }
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(*id)
+                && let Some(rec) = self.get_changeset(repo, id).await?
+            {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
     /// 只查内存缓存、不访问存储的提交记录读取；没有缓存层的实现返回 None。
     /// 查询层在批量预取之前先调用它，命中缓存就不必发出窗口查询。
     fn cached_changeset(&self, _repo: &str, _id: &ObjectId) -> Option<ChangesetRecord> {
@@ -326,6 +346,28 @@ pub trait MetaStore: Send + Sync + 'static {
         limit: usize,
     ) -> Result<Vec<PathHistoryEntry>>;
 
+    /// Distinct commits that touched `path`, any descendant under `path/`, or any strict ancestor
+    /// of `path`, with `generation <= max_generation`, ordered by `(generation DESC, cs_id)`,
+    /// up to `limit` commits.
+    async fn path_commits(
+        &self,
+        repo: &str,
+        path: &str,
+        max_generation: u64,
+        limit: usize,
+    ) -> Result<PathCommitHistory> {
+        let hist = self.path_history(repo, path, max_generation, limit).await?;
+        let mut seen = std::collections::HashSet::with_capacity(hist.len());
+        let mut commits = Vec::new();
+        for e in hist {
+            if seen.insert(e.cs) {
+                commits.push((e.cs, e.generation));
+            }
+        }
+        let indexed = !commits.is_empty();
+        Ok(PathCommitHistory { commits, indexed })
+    }
+
     /// 读取派生数据（服务端设计文档 §8）。`kind` 区分种类，`version` 为派生算法版本：
     /// 算法变化时提升版本，旧值自然失效，提交 id 不受影响。
     async fn get_derived(&self, repo: &str, kind: &str, version: u32, key: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -359,6 +401,16 @@ pub trait MetaStore: Send + Sync + 'static {
     ) -> Result<()> {
         for (k, val) in entries {
             self.put_derived(repo, kind, version, k, val).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes several derived-value batches in one transaction where the store supports it.
+    async fn put_derived_batches(&self, repo: &str, batches: &[DerivedWrite<'_>]) -> Result<()> {
+        for (kind, version, entries) in batches {
+            if !entries.is_empty() {
+                self.put_derived_many(repo, kind, *version, entries).await?;
+            }
         }
         Ok(())
     }
@@ -767,6 +819,22 @@ pub struct PathHistoryEntry {
     pub deleted: bool,
 }
 
+/// Result of [`MetaStore::path_commits`]: distinct candidate commits plus whether the repository
+/// has any indexed path changes at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCommitHistory {
+    /// Distinct `(cs_id, generation)` pairs ordered by `(generation DESC, cs_id)`.
+    pub commits: Vec<(ObjectId, u64)>,
+    /// True when the repository has at least one row in `path_changes`, so an empty `commits`
+    /// means no commit at or below `max_generation` touched the path rather than an unindexed repo.
+    pub indexed: bool,
+}
+
+/// Strict ancestor directory prefixes of `path` (e.g. `"a/b/c.rs"` yields `"a"`, `"a/b"`).
+pub fn ancestor_dirs(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i])
+}
+
 /// `candidate` 是否等于 `path` 或在 `path` 之下（按路径段）。
 pub fn path_within(candidate: &str, path: &str) -> bool {
     candidate == path
@@ -814,6 +882,16 @@ pub struct PackLocation {
     pub len: u64,
 }
 
+/// An object to store via [`BlobStore::put_many_with_bases`], optionally paired with a delta base
+/// (an object already stored or earlier in the same batch that shares most of its bytes, such as
+/// the next version of the same file or directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobWrite {
+    pub id: ObjectId,
+    pub data: Bytes,
+    pub base: Option<ObjectId>,
+}
+
 /// 按内容寻址的对象字节存储，**全局共享**：相同内容在所有仓库中只存一份。
 /// 仓库能访问哪些对象由 [`MetaStore`] 的对象索引决定。
 #[async_trait]
@@ -830,12 +908,38 @@ pub trait BlobStore: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Writes several objects with optional delta-base hints. Stores that support pack deltas may
+    /// encode each object against its base when smaller; callers should order bases before
+    /// dependents. The default ignores base hints and delegates to [`BlobStore::put_many`].
+    async fn put_many_with_bases(&self, objects: &[BlobWrite]) -> Result<()> {
+        let plain: Vec<(ObjectId, Bytes)> = objects.iter().map(|o| (o.id, o.data.clone())).collect();
+        self.put_many(&plain).await
+    }
+
     async fn get(&self, id: &ObjectId) -> Result<Option<Bytes>>;
+
+    /// Reads several objects, returning results in the same order as `ids`. Implementations backed
+    /// by packs can group reads by pack and offset to minimize object-store requests and decode
+    /// delta chains in base-first order.
+    async fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Option<Bytes>>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.get(id).await?);
+        }
+        Ok(out)
+    }
 
     /// Prepares to read these objects soon, for example by finding where they are in a few
     /// batched calls. Only an optimisation: the default does nothing.
     async fn prefetch(&self, _ids: &[ObjectId]) -> Result<()> {
         Ok(())
+    }
+
+    /// Best-effort in-memory storage locality hints `(pack_id, offset)` for `ids`, in order,
+    /// without issuing I/O. Callers that can emit objects in flexible order (e.g. git upload-pack)
+    /// can use these hints to read packs sequentially and avoid block-cache thrashing.
+    fn pack_order_hints(&self, ids: &[ObjectId]) -> Vec<Option<([u8; 32], u64)>> {
+        vec![None; ids.len()]
     }
 
     async fn exists(&self, id: &ObjectId) -> Result<bool>;

@@ -249,6 +249,7 @@ pub const REPO_TABLES: &[(&str, &str)] = &[
     ("idempotency", "request_id"),
     ("redactions", "object_id"),
     ("derived", "kind, version, key"),
+    ("dir_changes", "path, generation, cs_id"),
     ("path_changes", "path, generation, cs_id"),
     ("changesets", "cs_id"),
     ("objects_index", "id"),
@@ -267,6 +268,7 @@ pub const FORK_TABLES: &[(&str, &str)] = &[
         "cs_id, root_tree, first_parent, generation, parents, fp_depth, fp_jump",
     ),
     ("derived", "kind, version, key, value"),
+    ("dir_changes", "path, generation, cs_id"),
     ("path_changes", "path, cs_id, generation, deleted"),
     (
         "tag_annotations",

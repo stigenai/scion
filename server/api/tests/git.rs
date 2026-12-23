@@ -1175,3 +1175,982 @@ async fn authenticated_git_push_through_follower_reauthenticates_on_leader() {
         );
     }
 }
+
+/// A repository whose history contains gitlinks (submodules) that HEAD no longer has can be pushed
+/// unmodified, served by git with identical object SHAs (passing `git fsck --strict`), and read by
+/// `scn` / native Scion clients. Pushing a branch whose tip still holds a gitlink is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_push_and_clone_with_historical_submodules() {
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    store.create_repo("infra").await.expect("repo");
+    let (url, _stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&url)
+        .repo("infra")
+        .build()
+        .await
+        .expect("connect");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    let src = root.join("src");
+    std::fs::create_dir(&src).expect("mkdir");
+    ok(&src, &["init", "-q", "-b", "main"]).await;
+
+    // C0: initial regular files (including a file that will become a gitlink and back)
+    std::fs::create_dir_all(src.join("src")).expect("mkdir");
+    std::fs::create_dir_all(src.join("libs")).expect("mkdir");
+    std::fs::write(src.join("README.md"), "v0\n").expect("write");
+    std::fs::write(src.join("src/old.txt"), "regular file\n").expect("write");
+    std::fs::write(src.join("libs/keep.txt"), "keep\n").expect("write");
+    std::fs::write(src.join("infra-blocks-specs-extra.txt"), "sort order check\n").expect("write");
+    commit_all(&src, "c0: initial").await;
+
+    // C1: add root gitlink, gitlink-only nested dir, and gitlink alongside files
+    let sub1 = "1111111111111111111111111111111111111111";
+    let sub2 = "2222222222222222222222222222222222222222";
+    let sub3 = "3333333333333333333333333333333333333333";
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub1},infra-blocks-specs"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub2},vendor/nested-sub"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub3},libs/sub"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c1: add submodules",
+        ],
+    )
+    .await;
+    let c1_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+    // C2: modify README.md without touching gitlinks (tests inheritance across unchanged subtrees)
+    std::fs::write(src.join("README.md"), "v2\n").expect("write");
+    ok(&src, &["add", "README.md"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c2: edit readme while keeping submodules",
+        ],
+    )
+    .await;
+
+    // C3: update ONLY root gitlink SHA (identical Scion root_tree, different git root tree)
+    let sub1_v2 = "4444444444444444444444444444444444444444";
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub1_v2},infra-blocks-specs"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c3: bump submodule pointer only",
+        ],
+    )
+    .await;
+
+    // C4: replace gitlink `libs/sub` with a real directory `libs/sub/inlined.txt`, and replace
+    // regular file `src/old.txt` with a gitlink.
+    ok(&src, &["rm", "-q", "--cached", "libs/sub"]).await;
+    std::fs::create_dir_all(src.join("libs/sub")).expect("mkdir");
+    std::fs::write(src.join("libs/sub/inlined.txt"), "inlined\n").expect("write");
+    ok(&src, &["add", "libs/sub/inlined.txt"]).await;
+    ok(&src, &["rm", "-q", "-f", "src/old.txt"]).await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub2},src/old.txt"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c4: gitlink to dir and file to gitlink",
+        ],
+    )
+    .await;
+
+    // C5: signed commit while gitlinks are present
+    let raw = ok(&src, &["cat-file", "commit", "HEAD"]).await;
+    let (headers, _) = raw.split_once("\n\n").expect("commit");
+    let tree = headers.lines().next().expect("tree");
+    let signed = format!(
+        "{tree}\nparent {}\nauthor Grace <grace@x> 1600000000 +0000\ncommitter Grace <grace@x> 1600000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nc5: signed with submodules\n",
+        ok(&src, &["rev-parse", "HEAD"]).await.trim()
+    );
+    std::fs::write(root.join("signed-sub.txt"), signed).expect("write");
+    let signed_sha = ok(
+        &src,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            root.join("signed-sub.txt").to_str().expect("path"),
+        ],
+    )
+    .await;
+    ok(&src, &["reset", "-q", "--soft", signed_sha.trim()]).await;
+
+    // C6: replace `src/old.txt` gitlink back to a regular file, and remove remaining gitlinks
+    ok(&src, &["rm", "-q", "--cached", "src/old.txt"]).await;
+    std::fs::create_dir_all(src.join("src")).expect("mkdir");
+    std::fs::write(src.join("src/old.txt"), "back to file\n").expect("write");
+    ok(&src, &["add", "src/old.txt"]).await;
+    ok(&src, &["rm", "-q", "--cached", "infra-blocks-specs"]).await;
+    ok(&src, &["rm", "-q", "--cached", "vendor/nested-sub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "c6: remove all submodules",
+        ],
+    )
+    .await;
+    let head_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+    // Push unmodified main (HEAD has no submodules; history has several)
+    ok(&src, &["remote", "add", "origin", &format!("{url}/infra")]).await;
+    ok(&src, &["push", "-q", "origin", "main"]).await;
+
+    // Verify Scion sees the exact HEAD SHA and HEAD files (without removed submodules)
+    assert_eq!(
+        c.git_sha("main").await.expect("sha").as_deref(),
+        Some(head_sha.as_str())
+    );
+    assert_eq!(c.read_file("main", "README.md").await.expect("read").as_ref(), b"v2\n");
+    assert_eq!(
+        c.read_file("main", "libs/sub/inlined.txt")
+            .await
+            .expect("read")
+            .as_ref(),
+        b"inlined\n"
+    );
+    assert_eq!(
+        c.read_file("main", "src/old.txt").await.expect("read").as_ref(),
+        b"back to file\n"
+    );
+    assert!(c.read_file("main", "infra-blocks-specs").await.is_err());
+
+    // Clone back over both protocol v2 and v0 and verify every git object matches byte-for-byte
+    let src_objects = ok(&src, &["cat-file", "--batch-all-objects", "--batch-check"]).await;
+    for (dir, version) in [("mirror-v2", "2"), ("mirror-v0", "0")] {
+        ok(
+            root,
+            &[
+                "-c",
+                &format!("protocol.version={version}"),
+                "clone",
+                "-q",
+                "--mirror",
+                &format!("{url}/infra"),
+                dir,
+            ],
+        )
+        .await;
+        let m = root.join(dir);
+        ok(&m, &["fsck", "--strict"]).await;
+        assert_eq!(
+            ok(&m, &["cat-file", "--batch-all-objects", "--batch-check"]).await,
+            src_objects,
+            "protocol {version} mirror objects must match original repo identically"
+        );
+        let ls = ok(&m, &["ls-tree", "-r", &c1_sha]).await;
+        assert!(
+            ls.contains(&format!("160000 commit {sub1}\tinfra-blocks-specs")),
+            "{ls}"
+        );
+        assert!(ls.contains(&format!("160000 commit {sub2}\tvendor/nested-sub")), "{ls}");
+        assert!(ls.contains(&format!("160000 commit {sub3}\tlibs/sub")), "{ls}");
+    }
+
+    // Shallow clone + unshallow pulls historical gitlinks cleanly
+    ok(
+        root,
+        &["clone", "-q", "--depth", "1", &format!("{url}/infra"), "shallow"],
+    )
+    .await;
+    let shallow = root.join("shallow");
+    ok(&shallow, &["fetch", "-q", "--unshallow", "origin"]).await;
+    ok(&shallow, &["fsck", "--strict"]).await;
+    assert_eq!(ok(&shallow, &["rev-parse", "HEAD"]).await.trim(), head_sha);
+
+    // Partial clone (--filter=blob:none) + checkout + log -p works cleanly
+    ok(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &format!("{url}/infra"),
+            "partial",
+        ],
+    )
+    .await;
+    let partial = root.join("partial");
+    ok(&partial, &["checkout", "-q", "main"]).await;
+    assert_eq!(
+        std::fs::read_to_string(partial.join("libs/sub/inlined.txt")).expect("read"),
+        "inlined\n"
+    );
+    let diff = ok(&partial, &["log", "-p", "--format=%s"]).await;
+    assert!(diff.contains("c6: remove all submodules"), "{diff}");
+
+    // Landing a new native Scion commit on top of main works and git pull receives it
+    let head_cs = c.resolve_ref("main").await.expect("main").expect("main").changeset;
+    let next = c
+        .changeset(Some(head_cs))
+        .put("README.md", "v7 from scn\n")
+        .message("c7: native scion commit\n")
+        .create()
+        .await
+        .expect("commit");
+    c.land("main", &next.id).await.expect("land");
+    ok(&shallow, &["pull", "-q", "--ff-only"]).await;
+    assert_eq!(
+        std::fs::read_to_string(shallow.join("README.md")).expect("read"),
+        "v7 from scn\n"
+    );
+    ok(&shallow, &["fsck", "--strict"]).await;
+
+    // Pushing a branch whose tip STILL contains a submodule is refused
+    let err = fails(&src, &["push", "origin", &format!("{c1_sha}:refs/heads/still-has-sub")]).await;
+    assert!(
+        err.contains("is a submodule; Scion repositories cannot hold submodules"),
+        "{err}"
+    );
+
+    // Historical tags pointing at commits with submodules are allowed, and an incremental fetch
+    // from a client that only has that historical gitlink commit to a commit that removes the
+    // gitlink (sharing the exact same Scion root tree!) must send the gitlink-free tree cleanly.
+    ok(&src, &["tag", "v-with-sub", &c1_sha]).await;
+    ok(&src, &["push", "-q", "origin", "v-with-sub"]).await;
+    // Create a branch off c1 that ONLY removes all submodules (identical Scion root_tree to c1!)
+    // and push it in a second push (so c1 is already stored in the repo before this push).
+    ok(&src, &["checkout", "-qb", "clean-from-c1", &c1_sha]).await;
+    ok(&src, &["rm", "-q", "--cached", "infra-blocks-specs"]).await;
+    ok(&src, &["rm", "-q", "--cached", "vendor/nested-sub"]).await;
+    ok(&src, &["rm", "-q", "--cached", "libs/sub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "remove submodules directly from stored c1",
+        ],
+    )
+    .await;
+    let clean_sha = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+    ok(&src, &["push", "-q", "origin", "clean-from-c1"]).await;
+
+    // Incremental fetch: clone only v-with-sub (depth/single-branch), then fetch clean-from-c1
+    ok(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--branch",
+            "v-with-sub",
+            "--single-branch",
+            &format!("{url}/infra"),
+            "inc.git",
+        ],
+    )
+    .await;
+    let inc = root.join("inc.git");
+    ok(
+        &inc,
+        &[
+            "fetch",
+            "-q",
+            "origin",
+            "refs/heads/clean-from-c1:refs/heads/clean-from-c1",
+        ],
+    )
+    .await;
+    ok(&inc, &["fsck", "--strict"]).await;
+    assert_eq!(ok(&inc, &["rev-parse", "clean-from-c1"]).await.trim(), clean_sha);
+
+    // Merge commit involving a branch that had a gitlink, plus gitlink-only dir replaced by file
+    ok(&src, &["checkout", "-q", "main"]).await;
+    ok(&src, &["checkout", "-qb", "merge-side"]).await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub1},onlysub/mod"),
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "side adds gitlink-only dir",
+        ],
+    )
+    .await;
+    ok(&src, &["checkout", "-q", "main"]).await;
+    std::fs::write(src.join("main-only.txt"), "main\n").expect("write");
+    ok(&src, &["add", "main-only.txt"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "main diverges",
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "merge",
+            "-q",
+            "--no-edit",
+            "merge-side",
+        ],
+    )
+    .await;
+    // Replace gitlink-only dir `onlysub` with a regular file `onlysub`
+    ok(&src, &["rm", "-q", "--cached", "onlysub/mod"]).await;
+    let _ = std::fs::remove_dir_all(src.join("onlysub"));
+    std::fs::write(src.join("onlysub"), "now a regular file\n").expect("write");
+    ok(&src, &["add", "onlysub"]).await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "replace gitlink-only dir with regular file",
+        ],
+    )
+    .await;
+    let merged_head = ok(&src, &["rev-parse", "HEAD"]).await.trim().to_string();
+    // Force-push main (since native scion commit c7 was landed earlier on main)
+    ok(&src, &["push", "-q", "--force", "origin", "main"]).await;
+    assert_eq!(
+        c.git_sha("main").await.expect("sha").as_deref(),
+        Some(merged_head.as_str())
+    );
+    assert_eq!(
+        c.read_file("main", "onlysub").await.expect("read").as_ref(),
+        b"now a regular file\n"
+    );
+    ok(
+        root,
+        &["clone", "-q", "--mirror", &format!("{url}/infra"), "mirror-merged"],
+    )
+    .await;
+    ok(&root.join("mirror-merged"), &["fsck", "--strict"]).await;
+}
+
+/// A rejected git push (such as one whose branch tip still contains a submodule) must not write
+/// unreferenced blobs to the blob store before failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_git_push_with_head_submodule_writes_no_blobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+
+    struct PutCountingBlobs {
+        inner: Arc<MemStore>,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl scion_store::BlobStore for PutCountingBlobs {
+        async fn put(&self, id: scion_object::ObjectId, data: bytes::Bytes) -> scion_store::Result<()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put(id, data).await
+        }
+        async fn put_many(&self, objects: &[(scion_object::ObjectId, bytes::Bytes)]) -> scion_store::Result<()> {
+            self.puts.fetch_add(objects.len(), Ordering::SeqCst);
+            self.inner.put_many(objects).await
+        }
+        async fn put_many_with_bases(&self, objects: &[scion_store::BlobWrite]) -> scion_store::Result<()> {
+            self.puts.fetch_add(objects.len(), Ordering::SeqCst);
+            self.inner.put_many_with_bases(objects).await
+        }
+        async fn get(&self, id: &scion_object::ObjectId) -> scion_store::Result<Option<bytes::Bytes>> {
+            self.inner.get(id).await
+        }
+        async fn exists(&self, id: &scion_object::ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    let meta = Arc::new(MemStore::new());
+    meta.create_repo("rejected").await.expect("repo");
+    let blobs = Arc::new(PutCountingBlobs {
+        inner: meta.clone(),
+        puts: AtomicUsize::new(0),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = App {
+        config: Arc::new(ServerConfig {
+            warm_record_cache: false,
+            ..ServerConfig::default()
+        }),
+        meta: meta.clone(),
+        blobs: blobs.clone(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve(listener, app, async {
+        let _ = rx.await;
+    }));
+    let _stop = tx;
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).expect("mkdir");
+    ok(&src, &["init", "-q", "-b", "main"]).await;
+    // Create > 64 unique files so bulk blob pre-store (`BULK_BLOB_THRESHOLD = 64`) would trigger
+    // if validation ran after pre-storing blobs.
+    for i in 0..80 {
+        std::fs::write(src.join(format!("f{i:03}.txt")), format!("blob payload {i}\n")).expect("write");
+    }
+    commit_all(&src, "many blobs").await;
+    ok(
+        &src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,live-sub",
+        ],
+    )
+    .await;
+    ok(
+        &src,
+        &[
+            "-c",
+            "user.name=Grace",
+            "-c",
+            "user.email=grace@x",
+            "commit",
+            "-qm",
+            "head still has submodule",
+        ],
+    )
+    .await;
+
+    ok(&src, &["remote", "add", "origin", &format!("{url}/rejected")]).await;
+    let err = fails(&src, &["push", "origin", "main"]).await;
+    assert!(
+        err.contains("path live-sub is a submodule; Scion repositories cannot hold submodules"),
+        "{err}"
+    );
+    assert_eq!(
+        blobs.puts.load(Ordering::SeqCst),
+        0,
+        "rejected receive-pack must not write unreferenced blobs to blob storage"
+    );
+}
+
+/// An HTTP/2 reverse proxy that mirrors Envoy's `stream_idle_timeout` behavior: once upstream
+/// sends `200 OK` response headers, if no DATA frame arrives within `idle_timeout`, the proxy
+/// resets the downstream HTTP/2 stream with `INTERNAL_ERROR`.
+async fn start_h2_idle_proxy(upstream_addr: String, idle_timeout: std::time::Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr").to_string();
+    tokio::spawn(async move {
+        while let Ok((downstream, _)) = listener.accept().await {
+            let upstream_addr = upstream_addr.clone();
+            tokio::spawn(async move {
+                let Ok(mut server) = h2::server::handshake(downstream).await else {
+                    return;
+                };
+                let Ok(upstream_tcp) = tokio::net::TcpStream::connect(&upstream_addr).await else {
+                    return;
+                };
+                let Ok((client, conn)) = h2::client::handshake(upstream_tcp).await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                while let Some(Ok((req, mut respond))) = server.accept().await {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let (parts, mut req_body) = req.into_parts();
+                        let mut body_bytes = Vec::new();
+                        while let Some(Ok(chunk)) = req_body.data().await {
+                            let _ = req_body.flow_control().release_capacity(chunk.len());
+                            body_bytes.extend_from_slice(&chunk);
+                        }
+                        let Ok(mut ready) = client.ready().await else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        let fwd = http::Request::from_parts(parts, ());
+                        let end_of_stream = body_bytes.is_empty();
+                        let Ok((resp_fut, mut send_req)) = ready.send_request(fwd, end_of_stream) else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        if !end_of_stream {
+                            let _ = send_req.send_data(bytes::Bytes::from(body_bytes), true);
+                        }
+                        let Ok(Ok(up_resp)) = tokio::time::timeout(idle_timeout, resp_fut).await else {
+                            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        };
+                        let (up_parts, mut up_body) = up_resp.into_parts();
+                        let down_resp = http::Response::from_parts(up_parts, ());
+                        let Ok(mut down_send) = respond.send_response(down_resp, false) else {
+                            return;
+                        };
+                        loop {
+                            match tokio::time::timeout(idle_timeout, up_body.data()).await {
+                                Ok(Some(Ok(chunk))) => {
+                                    let _ = up_body.flow_control().release_capacity(chunk.len());
+                                    if down_send.send_data(chunk, false).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {
+                                    let _ = down_send.send_data(bytes::Bytes::new(), true);
+                                    return;
+                                }
+                                Ok(Some(Err(_))) | Err(_) => {
+                                    down_send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn pkt_line(line: &str) -> Vec<u8> {
+    format!("{:04x}{line}\n", line.len() + 5).into_bytes()
+}
+
+/// Regression test for ent-78i.23: `git clone --depth 1` over HTTP/2 through an Envoy-like proxy
+/// with a stream idle timeout must not reset stream 5 with `INTERNAL_ERROR` during slow planning
+/// or large-blob pack generation, and real `git` must accept the emitted side-band-2 keepalives.
+#[tokio::test(flavor = "multi_thread")]
+async fn shallow_clone_survives_http2_proxy_idle_timeout_and_large_blob() {
+    use std::time::Duration;
+
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+
+    struct SlowBlobs {
+        inner: Arc<MemStore>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl scion_store::BlobStore for SlowBlobs {
+        async fn put(&self, id: scion_object::ObjectId, data: bytes::Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &scion_object::ObjectId) -> scion_store::Result<Option<bytes::Bytes>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get(id).await
+        }
+        async fn get_many(&self, ids: &[scion_object::ObjectId]) -> scion_store::Result<Vec<Option<bytes::Bytes>>> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get_many(ids).await
+        }
+        async fn exists(&self, id: &scion_object::ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    let store = Arc::new(MemStore::new());
+    store.create_repo("infra").await.expect("repo");
+
+    // Seed two commits with a 3-level tree and a blob larger than INLINE_PREPARE_BYTES (4 KiB).
+    let (seed_url, _seed_stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&seed_url)
+        .repo("infra")
+        .build()
+        .await
+        .expect("connect");
+    let c1 = c
+        .changeset(None)
+        .put("base.txt", "base\n")
+        .message("first\n")
+        .create()
+        .await
+        .expect("c1");
+    c.land("main", &c1.id).await.expect("land c1");
+    let big_payload = "schema-metadata-line-0123456789abcdef\n".repeat(4096);
+    let c2 = c
+        .changeset(Some(c1.id))
+        .put("shapefile/generated/aws/schema_metadata.json", big_payload.clone())
+        .message("second\n")
+        .create()
+        .await
+        .expect("c2");
+    c.land("main", &c2.id).await.expect("land c2");
+    let tip_sha = c.git_shas(&[c2.id]).await.expect("shas").remove(0);
+
+    // Serve the same repo with a slow blob store so `plan_with_options` (3 tree levels x 2.1 s
+    // = ~6.3 s) exceeds the proxy's 5.8 s stream idle timeout (while exceeding the 5 s keepalive).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+    let slow_addr = listener.local_addr().expect("addr").to_string();
+    let slow_url = format!("http://{slow_addr}");
+    let app = App {
+        config: Arc::new(ServerConfig {
+            warm_record_cache: false,
+            ..ServerConfig::default()
+        }),
+        meta: store.clone(),
+        blobs: Arc::new(SlowBlobs {
+            inner: store.clone(),
+            delay: Duration::from_millis(2100),
+        }),
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve(listener, app, async {
+        let _ = stop_rx.await;
+    }));
+    let _stop = stop_tx;
+
+    let proxy_addr = start_h2_idle_proxy(slow_addr, Duration::from_millis(5800)).await;
+
+    // 1. Replay the exact 3-stream HTTP/2 `git clone --depth 1` exchange over one h2 connection:
+    //    stream 1 = GET /info/refs, stream 3 = POST ls-refs, stream 5 = POST fetch (deepen 1).
+    let tcp = tokio::net::TcpStream::connect(&proxy_addr)
+        .await
+        .expect("connect proxy");
+    let (client, conn) = h2::client::handshake(tcp).await.expect("h2");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Stream 1: info/refs
+    let mut ready = client.clone().ready().await.expect("ready 1");
+    let (r1, _) = ready
+        .send_request(
+            http::Request::get(format!("http://{proxy_addr}/infra/info/refs?service=git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .body(())
+                .expect("r1"),
+            true,
+        )
+        .expect("send 1");
+    let r1 = r1.await.expect("resp 1");
+    assert_eq!(r1.status(), http::StatusCode::OK);
+    let mut b1 = r1.into_body();
+    while let Some(c) = b1.data().await {
+        let c = c.expect("chunk 1");
+        let _ = b1.flow_control().release_capacity(c.len());
+    }
+
+    // Stream 3: ls-refs
+    let mut ls_body = Vec::new();
+    ls_body.extend_from_slice(&pkt_line("command=ls-refs"));
+    ls_body.extend_from_slice(b"0001");
+    ls_body.extend_from_slice(&pkt_line("symrefs"));
+    ls_body.extend_from_slice(b"0000");
+    let mut ready = client.clone().ready().await.expect("ready 3");
+    let (r3, mut s3) = ready
+        .send_request(
+            http::Request::post(format!("http://{proxy_addr}/infra/git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(())
+                .expect("r3"),
+            false,
+        )
+        .expect("send 3");
+    s3.send_data(bytes::Bytes::from(ls_body), true).expect("data 3");
+    let r3 = r3.await.expect("resp 3");
+    assert_eq!(r3.status(), http::StatusCode::OK);
+    let mut b3 = r3.into_body();
+    while let Some(c) = b3.data().await {
+        let c = c.expect("chunk 3");
+        let _ = b3.flow_control().release_capacity(c.len());
+    }
+
+    // Stream 5: fetch --depth 1
+    let mut fetch_body = Vec::new();
+    fetch_body.extend_from_slice(&pkt_line("command=fetch"));
+    fetch_body.extend_from_slice(&pkt_line("agent=git/2.54.0"));
+    fetch_body.extend_from_slice(b"0001");
+    fetch_body.extend_from_slice(&pkt_line("thin-pack"));
+    fetch_body.extend_from_slice(&pkt_line("ofs-delta"));
+    fetch_body.extend_from_slice(&pkt_line(&format!("want {tip_sha}")));
+    fetch_body.extend_from_slice(&pkt_line("deepen 1"));
+    fetch_body.extend_from_slice(&pkt_line("done"));
+    fetch_body.extend_from_slice(b"0000");
+    let mut ready = client.clone().ready().await.expect("ready 5");
+    let (r5, mut s5) = ready
+        .send_request(
+            http::Request::post(format!("http://{proxy_addr}/infra/git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(())
+                .expect("r5"),
+            false,
+        )
+        .expect("send 5");
+    s5.send_data(bytes::Bytes::from(fetch_body), true).expect("data 5");
+    let r5 = r5.await.expect("resp 5");
+    assert_eq!(r5.status(), http::StatusCode::OK);
+    let mut b5 = r5.into_body();
+    let mut received = Vec::new();
+    let mut keepalives = 0usize;
+    while let Some(chunk) = b5.data().await {
+        let chunk = chunk.expect("HTTP/2 stream 5 must not reset with INTERNAL_ERROR");
+        if chunk.as_ref() == b"0005\x02" {
+            keepalives += 1;
+        }
+        let _ = b5.flow_control().release_capacity(chunk.len());
+        received.extend_from_slice(&chunk);
+    }
+    assert!(
+        keepalives >= 1,
+        "expected at least one side-band-2 keepalive on stream 5"
+    );
+    assert!(
+        received.windows(b"packfile\n".len()).any(|w| w == b"packfile\n"),
+        "expected packfile header in stream 5 response"
+    );
+
+    // 2. Verify real `git clone --depth 1` (both normal and `-q` / `no-progress`, v2 and v0)
+    //    cleanly accepts the side-band-2 keepalive frames emitted during slow planning.
+    let tmp = tempfile::tempdir().expect("tmp");
+    for (dir, extra) in [
+        ("v2-default", vec!["-c", "protocol.version=2", "clone", "--depth", "1"]),
+        (
+            "v2-quiet",
+            vec!["-c", "protocol.version=2", "clone", "-q", "--depth", "1"],
+        ),
+        ("v0-default", vec!["-c", "protocol.version=0", "clone", "--depth", "1"]),
+    ] {
+        let mut args = extra;
+        let repo_url = format!("{slow_url}/infra");
+        args.push(&repo_url);
+        args.push(dir);
+        ok(tmp.path(), &args).await;
+        let w = tmp.path().join(dir);
+        assert_eq!(ok(&w, &["rev-list", "--count", "HEAD"]).await.trim(), "1");
+        assert_eq!(
+            std::fs::read_to_string(w.join(".git/shallow")).expect("shallow").trim(),
+            tip_sha
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.join("shapefile/generated/aws/schema_metadata.json")).expect("read big"),
+            big_payload
+        );
+        ok(&w, &["fsck", "--no-dangling"]).await;
+    }
+}
+
+/// Server-side Land rebase of a signed git-pushed commit (which carries `git.commit`) strips the
+/// stale raw git object so git clients can clone and fetch the rebased commit with valid identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn land_rebase_of_signed_git_commit_is_cloneable() {
+    if !have_git() {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    store.create_repo("mono").await.expect("repo");
+    let (url, _stop) = start(ServerConfig::default(), store.clone()).await;
+    let c = Client::builder()
+        .endpoint(&url)
+        .repo("mono")
+        .build()
+        .await
+        .expect("connect");
+
+    let base = c
+        .changeset(None)
+        .put("a.txt", "1\n")
+        .put("b.txt", "1\n")
+        .message("base\n")
+        .create()
+        .await
+        .expect("base");
+    c.land("main", &base.id).await.expect("land base");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    let repo_url = format!("{url}/mono");
+    ok(root, &["clone", "-q", &repo_url, "w"]).await;
+    let w = root.join("w");
+    let base_sha = ok(&w, &["rev-parse", "HEAD"]).await;
+    let base_sha = base_sha.trim();
+
+    // Build a signed git commit on top of `base` (carrying gpgsig -> stored with git.commit)
+    // and push it to a feature branch.
+    std::fs::write(w.join("a.txt"), "2\n").expect("write a");
+    ok(&w, &["add", "a.txt"]).await;
+    let tree_sha = ok(&w, &["write-tree"]).await;
+    let tree_sha = tree_sha.trim();
+    let signed = format!(
+        "tree {tree_sha}\nparent {base_sha}\n\
+         author Grace <grace@x> 1600000000 +0000\n\
+         committer Grace <grace@x> 1600000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\n\
+         signed feature\n"
+    );
+    let signed_file = root.join("signed.txt");
+    std::fs::write(&signed_file, signed).expect("write signed");
+    let signed_sha = ok(
+        &w,
+        &["hash-object", "-t", "commit", "-w", signed_file.to_str().expect("path")],
+    )
+    .await;
+    let signed_sha = signed_sha.trim();
+    ok(
+        &w,
+        &["push", "-q", "origin", &format!("{signed_sha}:refs/heads/feature")],
+    )
+    .await;
+    assert_eq!(
+        c.git_sha("feature").await.expect("feature sha").as_deref(),
+        Some(signed_sha)
+    );
+
+    // Advance `main` with a disjoint commit so landing `feature` requires server-side rebase.
+    let head = c
+        .changeset(Some(base.id))
+        .put("b.txt", "2\n")
+        .message("main advance\n")
+        .create()
+        .await
+        .expect("head");
+    c.land("main", &head.id).await.expect("land head");
+    let head_sha = c.git_shas(&[head.id]).await.expect("head sha").remove(0);
+
+    // Server-side rebase the signed commit onto `main`.
+    let signed_id = store
+        .get_ref("mono", "feature")
+        .await
+        .expect("get feature ref")
+        .expect("feature ref exists")
+        .target;
+    c.land("main", &signed_id).await.expect("land rebase signed");
+    let landed_sha = c.git_sha("main").await.expect("main sha").expect("main sha some");
+    assert_ne!(landed_sha, signed_sha, "rebased commit must get a new git SHA");
+
+    // Git clients must be able to clone and fetch the rebased commit cleanly.
+    ok(root, &["clone", "-q", &repo_url, "fresh"]).await;
+    let fresh = root.join("fresh");
+    assert_eq!(ok(&fresh, &["rev-parse", "HEAD"]).await.trim(), landed_sha);
+    assert_eq!(ok(&fresh, &["rev-parse", "HEAD^"]).await.trim(), head_sha);
+    assert_eq!(std::fs::read_to_string(fresh.join("a.txt")).expect("read a"), "2\n");
+    assert_eq!(std::fs::read_to_string(fresh.join("b.txt")).expect("read b"), "2\n");
+    let raw_rebased = ok(&fresh, &["cat-file", "commit", "HEAD"]).await;
+    assert!(
+        !raw_rebased.contains("gpgsig"),
+        "rebased commit must not carry stale gpgsig"
+    );
+    ok(&fresh, &["fsck", "--strict", "--no-dangling"]).await;
+
+    ok(&w, &["fetch", "-q", "origin", "main"]).await;
+    assert_eq!(ok(&w, &["rev-parse", "FETCH_HEAD"]).await.trim(), landed_sha);
+    ok(&w, &["fsck", "--strict", "--no-dangling"]).await;
+}

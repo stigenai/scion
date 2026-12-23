@@ -50,6 +50,52 @@ pub(crate) fn encode(base: Base, base_bytes: &[u8], data: &[u8], whole: usize) -
     (out.len() < whole - whole / 10).then_some(out)
 }
 
+/// Encodes only the zstd delta frame of `data` against `base_bytes` at `level` using a reusable
+/// compression context, returning `None` if the frame alone cannot beat `whole` by at least 10%
+/// even with the shortest possible header. Pair with [`wrap_header`] once the base's placement is
+/// known.
+pub(crate) fn encode_frame_with_cctx<'a>(
+    cctx: &mut zstd::zstd_safe::CCtx<'a>,
+    scratch: &mut Vec<u8>,
+    level: i32,
+    base_bytes: &'a [u8],
+    data: &[u8],
+    whole: usize,
+) -> Option<Vec<u8>> {
+    use zstd::zstd_safe::{CParameter, ResetDirective, compress_bound};
+
+    // Even the shortest SCDP header is 6 bytes ("SCDP" + 1-byte offset + 1-byte len).
+    let limit = whole.saturating_sub(whole / 10);
+    if limit <= 6 {
+        return None;
+    }
+    let span = base_bytes.len() + data.len();
+    cctx.reset(ResetDirective::SessionAndParameters).ok()?;
+    cctx.set_parameter(CParameter::CompressionLevel(level)).ok()?;
+    cctx.set_parameter(CParameter::WindowLog(window(span))).ok()?;
+    if span > 1 << 20 {
+        cctx.set_parameter(CParameter::EnableLongDistanceMatching(true)).ok()?;
+    }
+    cctx.ref_prefix(base_bytes).ok()?;
+    let bound = compress_bound(data.len());
+    if scratch.len() < bound {
+        scratch.resize(bound, 0);
+    }
+    let n = cctx.compress2(&mut scratch[..bound], data).ok()?;
+    if n + 6 >= limit {
+        return None;
+    }
+    Some(scratch[..n].to_vec())
+}
+
+/// Prepends the delta header for `base` to a zstd delta frame from [`encode_frame_with_cctx`].
+pub(crate) fn wrap_header(base: Base, frame: &[u8]) -> Vec<u8> {
+    let mut out = header(base);
+    out.reserve(frame.len());
+    out.extend_from_slice(frame);
+    out
+}
+
 fn header(base: Base) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     match base {
@@ -122,14 +168,22 @@ pub(crate) fn base_of(stored: &[u8]) -> Option<Base> {
     parse(stored).map(|(b, _)| b)
 }
 
+/// Largest pre-allocation for a decoded delta output (matches `REPACK_MAX_OBJECT`).
+const MAX_DELTA_PREALLOC: usize = 8 << 20;
+
 /// The object from its delta and its base's bytes. None when the delta does not decode.
 pub(crate) fn decode(stored: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read;
     let (_, at) = parse(stored)?;
     let mut d = zstd::stream::read::Decoder::with_ref_prefix(&stored[at..], base).ok()?;
     d.window_log_max(MAX_WINDOW_LOG).ok()?;
-    let mut out = Vec::new();
+    // A delta's target is usually close in size to its base; pre-sizing avoids repeated
+    // geometric reallocations and shrinks oversized spare capacity before caching as Bytes.
+    let mut out = Vec::with_capacity(base.len().min(MAX_DELTA_PREALLOC));
     d.read_to_end(&mut out).ok()?;
+    if out.capacity() > out.len().saturating_add(4096) {
+        out.shrink_to_fit();
+    }
     Some(out)
 }
 
@@ -211,5 +265,38 @@ mod tests {
         let d = encode(Base::Id(ObjectId::of_blob(&new)), &new, &old, old.len()).expect("delta");
         assert!(d.len() < 4096, "{}", d.len());
         assert_eq!(decode(&d, &new), Some(old));
+    }
+
+    #[test]
+    fn cctx_frame_roundtrips_small_and_large() {
+        let (old, new) = (version(1), version(2));
+        let mut x = 0x517cc1b727220a95u64;
+        let big_new: Vec<u8> = (0..2 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut big_old = big_new.clone();
+        big_old[4096] ^= 0x5a;
+
+        let mut cctx = zstd::zstd_safe::CCtx::create();
+        let mut scratch = Vec::new();
+        let base_id = ObjectId::of_blob(&new);
+        let whole = zstd::bulk::compress(&old, 3).expect("compress").len();
+        let frame = encode_frame_with_cctx(&mut cctx, &mut scratch, 3, &new, &old, whole).expect("small frame");
+        let wrapped_at = wrap_header(Base::At { offset: 5, len: 120 }, &frame);
+        let wrapped_id = wrap_header(Base::Id(base_id), &frame);
+        assert_eq!(decode(&wrapped_at, &new), Some(old.clone()));
+        assert_eq!(decode(&wrapped_id, &new), Some(old));
+
+        // Reuse the same CCtx for a >1 MiB LDM delta.
+        let big_frame =
+            encode_frame_with_cctx(&mut cctx, &mut scratch, 3, &big_new, &big_old, big_old.len()).expect("big frame");
+        let wrapped_big = wrap_header(Base::Id(ObjectId::of_blob(&big_new)), &big_frame);
+        assert!(wrapped_big.len() < 8192, "{}", wrapped_big.len());
+        assert_eq!(decode(&wrapped_big, &big_new), Some(big_old));
     }
 }
