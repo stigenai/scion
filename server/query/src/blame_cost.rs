@@ -317,3 +317,53 @@ fn memo_stays_below_its_limit() {
     assert!(!memo.entries.contains_key(&key(99)));
     assert_eq!(memo.entries.len(), 10);
 }
+
+/// A line of one of `alphabet` kinds, from a fixed pseudo-random sequence.
+fn lines(seed: u64, count: usize, alphabet: u64, ending: &str) -> Vec<u8> {
+    let mut x = seed;
+    let mut out = String::new();
+    for _ in 0..count {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push_str(&format!("line {}{ending}", (x >> 33) % alphabet));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn line_ops_match_text_diff() {
+    let base = |old: &[u8], new: &[u8]| {
+        similar::TextDiff::configure()
+            .algorithm(super::diff_algorithm(old, new))
+            .diff_lines(old, new)
+            .ops()
+            .to_vec()
+    };
+    let mut cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"".to_vec(), b"".to_vec()),
+        (b"".to_vec(), b"a\n".to_vec()),
+        (b"a\n".to_vec(), b"".to_vec()),
+        (b"a\nb".to_vec(), b"a\nb\n".to_vec()),
+        (b"a\nb\nc".to_vec(), b"a\nc".to_vec()),
+        (b"a\r\nb\r\n".to_vec(), b"a\r\nc\r\n".to_vec()),
+        (b"a\rb\nc\n".to_vec(), b"a\rd\nc\n".to_vec()),
+        (b"a\nb\nb\nb\nc\n".to_vec(), b"a\nb\nc\nb\nb\n".to_vec()),
+    ];
+    // Repeated lines: small alphabets, so that the LCS has many choices
+    for (seed, n, alphabet) in [(1, 10, 2), (2, 40, 3), (3, 150, 5), (4, 150, 40)] {
+        cases.push((lines(seed, n, alphabet, "\n"), lines(seed + 100, n + 7, alphabet, "\n")));
+        cases.push((lines(seed, n, alphabet, "\r\n"), lines(seed + 100, n, alphabet, "\r\n")));
+    }
+    // Cells just below and just above 100,000, and above 4,000,000
+    for n in [316, 317, 2100] {
+        cases.push((lines(7, n, 30, "\n"), lines(8, n, 30, "\n")));
+    }
+    for (old, new) in &cases {
+        assert_eq!(
+            super::line_ops(old, new),
+            base(old, new),
+            "{:?} -> {:?}",
+            String::from_utf8_lossy(&old[..old.len().min(30)]),
+            String::from_utf8_lossy(&new[..new.len().min(30)])
+        );
+    }
+}

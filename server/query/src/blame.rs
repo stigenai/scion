@@ -295,13 +295,39 @@ fn diff_algorithm(old: &[u8], new: &[u8]) -> similar::Algorithm {
     }
 }
 
+/// The line diff of `old` and `new`, the same ops as the `TextDiff` of [`diff_algorithm`].
+/// A middle part of at most 100,000 cells goes straight to the LCS on the lines: this skips the
+/// hash of all lines. LCS and `Compact` only compare lines for equality, so the ops are the
+/// same. A `\r` goes the long way: `similar` divides lines also at a lone `\r`, and
+/// [`diff_algorithm`] only at `\n`. Myers goes the long way too: its heuristics depend on the
+/// integer that each line gets.
+fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
+    use similar::DiffableStr;
+    const SHORT_CELLS: usize = 100_000;
+    if !old.contains(&b'\r') && !new.contains(&b'\r') {
+        let (a, b) = (old.tokenize_lines(), new.tokenize_lines());
+        let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let suf = a[pre..]
+            .iter()
+            .rev()
+            .zip(b[pre..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        if (a.len() - pre - suf).saturating_mul(b.len() - pre - suf) <= SHORT_CELLS {
+            return similar::capture_diff_slices(similar::Algorithm::Lcs, &a, &b);
+        }
+    }
+    similar::TextDiff::configure()
+        .algorithm(diff_algorithm(old, new))
+        .diff_lines(old, new)
+        .ops()
+        .to_vec()
+}
+
 /// 由上一版的逐行归属和两个版本的内容，算出新版本的逐行归属。
 fn carry(old: &[u8], old_lines: &[ObjectId], new: &[u8], introduced_by: ObjectId) -> Vec<ObjectId> {
-    let diff = similar::TextDiff::configure()
-        .algorithm(diff_algorithm(old, new))
-        .diff_lines(old, new);
     let mut out = Vec::new();
-    for op in diff.ops() {
+    for op in line_ops(old, new) {
         match op.tag() {
             similar::DiffTag::Equal => out.extend_from_slice(&old_lines[op.old_range()]),
             similar::DiffTag::Delete => {}
@@ -316,10 +342,7 @@ fn carry(old: &[u8], old_lines: &[ObjectId], new: &[u8], introduced_by: ObjectId
 /// Lines of `new` still blamed on `merge` that `old` (another parent's version, blamed as
 /// `old_lines`) has unchanged take their blame from `old`.
 fn adopt(old: &[u8], old_lines: &[ObjectId], new: &[u8], lines: &mut [ObjectId], merge: ObjectId) {
-    let diff = similar::TextDiff::configure()
-        .algorithm(diff_algorithm(old, new))
-        .diff_lines(old, new);
-    for op in diff.ops() {
+    for op in line_ops(old, new) {
         if op.tag() == similar::DiffTag::Equal {
             for (o, n) in op.old_range().zip(op.new_range()) {
                 if lines[n] == merge {
