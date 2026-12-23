@@ -73,6 +73,8 @@ struct Ctx<'a> {
     /// Generation of the requested commit. No commit that this request reaches is above it.
     top: u64,
     history: HashMap<String, Arc<[Candidate]>>,
+    /// The result of [`file_at`]: path, then commit, then the blob (None: no file there).
+    files: HashMap<String, HashMap<ObjectId, Option<ObjectId>>>,
     memo: Memo,
 }
 
@@ -144,6 +146,7 @@ impl<'a> Ctx<'a> {
             g,
             top,
             history: HashMap::new(),
+            files: HashMap::new(),
             memo: Memo::new(memo_limit),
         }
     }
@@ -169,6 +172,78 @@ impl<'a> Ctx<'a> {
             .collect();
         self.history.insert(path.to_owned(), rows.clone());
         Ok(rows)
+    }
+
+    /// [`file_at`] for this request: one read for each commit and path. An error is not stored.
+    async fn file_at(&mut self, cs: ObjectId, path: &str) -> Result<Option<ObjectId>> {
+        if let Some(blob) = self.files.get(path).and_then(|m| m.get(&cs)) {
+            return Ok(*blob);
+        }
+        let blob = file_at(&mut self.g, &Trees(self.blobs), cs, path).await?;
+        self.files.entry(path.to_owned()).or_default().insert(cs, blob);
+        Ok(blob)
+    }
+
+    /// Finds [`Ctx::file_at`] of many commits with one tree read for each level of `path`. It
+    /// never fails: when a record, a tree or a call fails, it stores nothing for the commits
+    /// that this touches. The single read in [`Ctx::file_at`] then gives the error, and only if
+    /// the request needs that commit.
+    async fn prefetch_files(&mut self, ids: &[ObjectId], path: &str) {
+        let known = self.files.get(path);
+        let mut seen = std::collections::HashSet::new();
+        let todo: Vec<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !known.is_some_and(|m| m.contains_key(id)) && seen.insert(*id))
+            .collect();
+        if todo.is_empty() || self.g.prefetch_ids(&todo).await.is_err() {
+            return;
+        }
+        // (commit, the tree of its directory at this level)
+        let mut cur: Vec<(ObjectId, ObjectId)> = todo
+            .iter()
+            .filter_map(|c| self.g.records.get(c).map(|r| (*c, r.root_tree)))
+            .collect();
+        let mut done: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (n, name) in parts.iter().enumerate() {
+            let mut tids: Vec<ObjectId> = Vec::new();
+            let mut distinct = std::collections::HashSet::new();
+            for (_, t) in &cur {
+                if distinct.insert(*t) {
+                    tids.push(*t);
+                }
+            }
+            let Ok(raw) = self.blobs.get_many(&tids).await else {
+                return;
+            };
+            let trees: HashMap<ObjectId, Tree> = tids
+                .iter()
+                .zip(raw)
+                .filter_map(|(id, bytes)| Some((*id, Tree::decode(&bytes?).ok()?)))
+                .collect();
+            let mut next = Vec::new();
+            for (cs, tid) in cur {
+                // A tree that is missing or bad: nothing for this commit
+                let Some(tree) = trees.get(&tid) else {
+                    continue;
+                };
+                match tree.get(name) {
+                    None => {
+                        done.insert(cs, None);
+                    }
+                    Some(e) if n + 1 == parts.len() => {
+                        done.insert(cs, (e.mode != EntryMode::Tree).then_some(e.id));
+                    }
+                    Some(e) if e.mode != EntryMode::Tree => {
+                        done.insert(cs, None);
+                    }
+                    Some(e) => next.push((cs, e.id)),
+                }
+            }
+            cur = next;
+        }
+        self.files.entry(path.to_owned()).or_default().extend(done);
     }
 }
 
@@ -364,16 +439,15 @@ fn from_other_parents<'a>(
     lines: &'a mut [ObjectId],
 ) -> Boxed<'a, ()> {
     Box::pin(async move {
-        let trees = Trees(ctx.blobs);
         let parents = ctx.g.get(merge).await?.parents.clone();
         for p in parents.iter().skip(1) {
             if !lines.contains(&merge) {
                 break;
             }
-            let Some(blob) = file_at(&mut ctx.g, &trees, *p, path).await? else {
+            let Some(blob) = ctx.file_at(*p, path).await? else {
                 continue;
             };
-            let side = blame_in(ctx, *p, path).await?;
+            let side = blame_in(ctx, *p, path, blob).await?;
             let old = content(ctx.blobs, &blob).await?;
             adopt(&old, &side.lines, data, lines, merge);
         }
@@ -395,7 +469,8 @@ fn renamed<'a>(ctx: &'a mut Ctx<'_>, cs: ObjectId, path: &'a str) -> Boxed<'a, O
         let Some(old) = crate::follow::renamed_from(&mut ctx.g, ctx.blobs, cs, &changeset, path, false).await? else {
             return Ok(None);
         };
-        let before = blame_in(ctx, parent, &old).await?;
+        let blob = ctx.file_at(parent, &old).await?.ok_or_else(|| QueryError::PathNotFound(old.clone()))?;
+        let before = blame_in(ctx, parent, &old, blob).await?;
         Ok(Some((content(ctx.blobs, &before.blob).await?, before.lines)))
     })
 }
@@ -433,12 +508,10 @@ async fn first_parent(g: &mut Graph<'_>, id: ObjectId) -> Result<Option<ObjectId
 /// 索引缺失、深度未知（旧数据）或与实际不一致时返回 None，由调用方退回扫描。
 async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path: &str) -> Result<Option<Versions>> {
     let (meta, repo) = (ctx.meta, ctx.repo);
-    let trees = Trees(ctx.blobs);
     let generation = ctx.g.get(cs).await?.generation;
     // 按代数从高到低（path_history 已排序）；只取不高于 cs 的部分
     let history = ctx.history(path).await?;
     let candidates = &history[history.partition_point(|c| c.generation > generation)..];
-    let g = &mut ctx.g;
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -466,7 +539,7 @@ async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path
     // versions[..probed] 已查过缓存
     let mut probed = 0;
     let mut blob = blob;
-    let mut idx = match next_on_chain(g, candidates, 0, cs).await? {
+    let mut idx = match next_on_chain(&mut ctx.g, candidates, 0, cs).await? {
         Some(Some(i)) => i,
         // 深度未知，或文件存在却没有任何改动记录：索引不可用
         _ => return Ok(None),
@@ -487,10 +560,10 @@ async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path
         {
             return Ok(Some((versions, Some(lines))));
         }
-        let Some(parent) = first_parent(g, intro).await? else {
+        let Some(parent) = first_parent(&mut ctx.g, intro).await? else {
             break;
         };
-        let older = match next_on_chain(g, candidates, idx + 1, parent).await? {
+        let older = match next_on_chain(&mut ctx.g, candidates, idx + 1, parent).await? {
             Some(Some(i)) => i,
             // 链上更早没有改动：文件在 intro 之前不存在
             Some(None) => break,
@@ -504,7 +577,16 @@ async fn versions_by_index(ctx: &mut Ctx<'_>, cs: ObjectId, blob: ObjectId, path
         if y_deleted {
             break;
         }
-        match file_at(g, &trees, y, path).await? {
+        // Read the trees of a window of candidates in a few calls
+        if !ctx.files.get(path).is_some_and(|m| m.contains_key(&y)) {
+            let window: Vec<ObjectId> = candidates[older..(older + PROBE_BATCH).min(candidates.len())]
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| c.cs)
+                .collect();
+            ctx.prefetch_files(&window, path).await;
+        }
+        match ctx.file_at(y, path).await? {
             Some(b) => blob = b,
             None => return Ok(None),
         }
@@ -596,23 +678,29 @@ pub async fn blame(
     let mut g = Graph::new(meta, repo);
     let top = g.get(cs).await?.generation;
     let mut ctx = Ctx::new(meta, blobs, repo, g, top, MEMO_BYTES);
-    blame_in(&mut ctx, cs, path).await
+    blame_at(&mut ctx, cs, path).await
 }
-/// `blame` inside one request: the calls for other parents and other paths share `ctx`.
-async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameResult> {
-    let (meta, blobs, repo) = (ctx.meta, ctx.blobs, ctx.repo);
-    let trees = Trees(blobs);
+
+/// `blame_in` for a path that the caller has not looked up: the error is `PathNotFound` or
+/// `NotAFile`.
+async fn blame_at(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameResult> {
     let root = ctx.g.get(cs).await?.root_tree;
-    let entry = lookup(&trees, root, path)
+    let entry = lookup(&Trees(ctx.blobs), root, path)
         .await?
         .ok_or_else(|| QueryError::PathNotFound(path.to_owned()))?;
     if entry.mode == EntryMode::Tree {
         return Err(QueryError::NotAFile(path.to_owned()));
     }
+    blame_in(ctx, cs, path, entry.id).await
+}
 
-    let (mut versions, base) = match versions_by_index(ctx, cs, entry.id, path).await? {
+/// `blame` inside one request: the calls for other parents and other paths share `ctx`. `blob`
+/// is the file at `cs`.
+async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -> Result<BlameResult> {
+    let (meta, blobs, repo) = (ctx.meta, ctx.blobs, ctx.repo);
+    let (mut versions, base) = match versions_by_index(ctx, cs, blob, path).await? {
         Some(v) => v,
-        None => versions_by_scan(ctx, cs, entry.id, path).await?,
+        None => versions_by_scan(ctx, cs, blob, path).await?,
     };
 
     // 从最老的版本往新计算。只缓存最终版本和每 CHECKPOINT_EVERY 个版本一个检查点：
@@ -645,10 +733,14 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str) -> Result<BlameRe
     let mut batch = 1usize;
     for (k, &(i, (introduced_by, blob))) in items.iter().enumerate() {
         if ahead.is_empty() {
-            let ids: Vec<ObjectId> = items[k..(k + batch).min(items.len())]
-                .iter()
-                .map(|(_, (_, b))| *b)
-                .collect();
+            let window = &items[k..(k + batch).min(items.len())];
+            let ids: Vec<ObjectId> = window.iter().map(|(_, (_, b))| *b).collect();
+            // The trees of the other parents of the merges in this batch
+            let mut others = Vec::new();
+            for (_, (cs, _)) in window {
+                others.extend(ctx.g.get(*cs).await?.parents.iter().skip(1).copied());
+            }
+            ctx.prefetch_files(&others, path).await;
             for (id, got) in ids.iter().zip(blobs.get_many(&ids).await?) {
                 ahead.push_back(got.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
             }

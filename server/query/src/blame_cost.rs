@@ -12,7 +12,7 @@ use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, PathChange, Red
 
 use super::tests::REPO;
 use super::tests::Repo;
-use super::{Ctx, MEMO_BYTES, Memo, QueryError, blame, blame_in};
+use super::{Ctx, MEMO_BYTES, Memo, QueryError, blame, blame_at};
 use crate::Graph;
 
 /// A blob store that counts how often each object is read.
@@ -102,7 +102,6 @@ async fn merge_history(r: &mut Repo, rounds: usize) -> (ObjectId, usize) {
 
 /// A cold blame reads the trees of the next versions in batches (ent-grdy AC3).
 #[tokio::test]
-#[ignore = "red until the trees are read in batches (ent-grdy.9)"]
 async fn finding_versions_reads_trees_in_batches() {
     let mut r = Repo::new().await;
     let (tip, _) = merge_history(&mut r, 60).await;
@@ -251,7 +250,7 @@ async fn a_history_loaded_for_a_low_commit_has_the_rows_of_a_higher_sibling() {
     }
     let mut ctx = ctx_for(&r, tip).await;
     // The first call asks for the low commit. The history must still reach the generation of tip.
-    assert_eq!(blame_in(&mut ctx, low, "f").await.expect("blame").lines.len(), 2);
+    assert_eq!(blame_at(&mut ctx, low, "f").await.expect("blame").lines.len(), 2);
     let rows = ctx.history("f").await.expect("history");
     assert!(rows.iter().any(|c| c.cs == tip), "the history stops at the low commit");
     assert_eq!(rows.len(), 5);
@@ -330,7 +329,7 @@ async fn cold_in(r: &mut Repo, cs: ObjectId, path: &str, limit: usize) -> Cold {
     let mut g = Graph::new(&*store, REPO);
     let top = g.get(cs).await.expect("cs").generation;
     let mut ctx = Ctx::new(&*store, &blobs, REPO, g, top, limit);
-    let result = format!("{:?}", blame_in(&mut ctx, cs, path).await);
+    let result = format!("{:?}", blame_at(&mut ctx, cs, path).await);
     Cold {
         result,
         reads: blobs.total(),
@@ -462,6 +461,6 @@ async fn a_later_merge_reads_the_credit_of_an_earlier_merge_from_the_memo() {
     let mut g = Graph::new(&*store, REPO);
     let top = g.get(tip).await.expect("tip").generation;
     let mut ctx = Ctx::new(&*store, &*store, REPO, g, top, MEMO_BYTES);
-    let res = blame_in(&mut ctx, tip, "f").await.expect("blame");
+    let res = blame_at(&mut ctx, tip, "f").await.expect("blame");
     assert_eq!(res.lines, vec![a, t, side, s2]);
 }
