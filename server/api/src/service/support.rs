@@ -63,13 +63,13 @@ pub(crate) async fn resolve_revision(
     revision: &str,
 ) -> Result<ChangesetRecord, Status> {
     check_repo(meta, repo).await?;
-    if let Some(rec) = resolve_exact(meta, repo, revision).await? {
+    if let Some(rec) = resolve_base(meta, repo, revision).await? {
         return Ok(rec);
     }
     let Some((base, steps)) = split_nav(revision) else {
         return Err(status::ref_not_found(revision));
     };
-    let mut rec = resolve_exact(meta, repo, base)
+    let mut rec = resolve_base(meta, repo, base)
         .await?
         .ok_or_else(|| status::ref_not_found(revision))?;
     for step in steps {
@@ -116,26 +116,48 @@ async fn get_ref_or_tag(meta: &dyn MetaStore, repo: &str, name: &str) -> Result<
         .map_err(status::from_store)
 }
 
-/// A revision without suffixes: a changeset id, a ref name, a tag name, or a git SHA.
-async fn resolve_exact(meta: &dyn MetaStore, repo: &str, revision: &str) -> Result<Option<ChangesetRecord>, Status> {
-    let cs_id = match revision.parse::<ObjectId>() {
-        Ok(id) if id.kind() == ObjectKind::Changeset => id,
-        _ => match get_ref_or_tag(meta, repo, revision).await? {
-            Some(r) => r.target,
-            // 40 位 git sha
-            None => match scion_query::parse_git_sha(revision) {
-                Some(sha) => match scion_query::lookup_git_sha(meta, repo, &sha)
-                    .await
-                    .map_err(crate::service::history::from_query)?
-                {
-                    Some(id) => id,
-                    None => return Ok(None),
-                },
-                None => return Ok(None),
-            },
-        },
+/// Resolve a full ID, exact ref or tag, mapped Git SHA, or unique changeset prefix.
+async fn resolve_base(meta: &dyn MetaStore, repo: &str, revision: &str) -> Result<Option<ChangesetRecord>, Status> {
+    let exact = if let Ok(id) = revision.parse::<ObjectId>()
+        && id.kind() == ObjectKind::Changeset
+    {
+        Some(id)
+    } else if let Some(r) = get_ref_or_tag(meta, repo, revision).await? {
+        Some(r.target)
+    } else if let Some(sha) = scion_query::parse_git_sha(revision) {
+        scion_query::lookup_git_sha(meta, repo, &sha)
+            .await
+            .map_err(crate::service::history::from_query)?
+    } else {
+        None
+    };
+    let cs_id = if let Some(id) = exact {
+        id
+    } else {
+        let Some((lower, upper)) = changeset_prefix_bounds(revision) else {
+            return Ok(None);
+        };
+        let ids = meta
+            .changeset_ids_in_range(repo, &lower, &upper)
+            .await
+            .map_err(status::from_store)?;
+        match ids.as_slice() {
+            [] => return Ok(None),
+            [id] => *id,
+            _ => return Err(Status::invalid_argument("ambiguous revision")),
+        }
     };
     meta.get_changeset(repo, &cs_id).await.map_err(status::from_store)
+}
+
+fn changeset_prefix_bounds(revision: &str) -> Option<(ObjectId, ObjectId)> {
+    if !(3..66).contains(&revision.len()) || !revision.starts_with("c1") {
+        return None;
+    }
+    Some((
+        format!("{revision:0<66}").parse().ok()?,
+        format!("{revision:f<66}").parse().ok()?,
+    ))
 }
 
 #[cfg(test)]

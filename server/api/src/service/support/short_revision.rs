@@ -39,7 +39,7 @@ async fn short_revision_lengths_and_navigation() {
         vec![first.parse().unwrap(), second.parse().unwrap()],
     )
     .await;
-    record(&meta, "other", "c1c", '5', vec![]).await;
+    record(&meta, "other", "c1c555555555", '0', vec![]).await;
     assert_eq!(resolved(&meta, &merge).await, merge);
     for len in [3, 11, 12, 13, 40, 65] {
         assert_eq!(resolved(&meta, &merge[..len]).await, merge);
@@ -54,7 +54,7 @@ async fn short_revision_rejects_invalid_and_absent_bases() {
     let meta = MemStore::new();
     meta.create_repo("r").await.unwrap();
     let full = record(&meta, "r", "c1a", '0', vec![]).await;
-    for rev in [
+    let invalid = [
         "c1",
         "C1a",
         "c1A",
@@ -64,14 +64,18 @@ async fn short_revision_rejects_invalid_and_absent_bases() {
         "c1a ",
         "c1é",
         "c1g",
-        "c1d",
         "a00",
         "deadbeef",
         "c1a^1",
         "c1a~1",
         "c1a^z",
         &format!("{full}0"),
-    ] {
+    ];
+    assert!(changeset_prefix_bounds(&full).is_none());
+    for rev in invalid {
+        assert!(changeset_prefix_bounds(rev).is_none(), "{rev}");
+    }
+    for rev in invalid.into_iter().chain(["c1d"]) {
         assert_eq!(
             resolve_revision(&meta, "r", rev).await.unwrap_err().code(),
             Code::NotFound,
