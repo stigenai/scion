@@ -932,6 +932,12 @@ pub trait BlobStore: Send + Sync + 'static {
         Ok(out)
     }
 
+    /// Like [`BlobStore::get_many`], but a redacted blob fails only its own item. The default goes
+    /// through `get_many`, so a wrapper that does not override it refuses the whole batch.
+    async fn get_each(&self, ids: &[ObjectId]) -> Result<Vec<Result<Option<Bytes>>>> {
+        Ok(self.get_many(ids).await?.into_iter().map(Ok).collect())
+    }
+
     /// Prepares to read these objects soon, for example by finding where they are in a few
     /// batched calls. Only an optimisation: the default does nothing.
     async fn prefetch(&self, _ids: &[ObjectId]) -> Result<()> {
