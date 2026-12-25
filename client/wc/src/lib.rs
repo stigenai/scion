@@ -512,6 +512,23 @@ impl WorkingCopy {
         Sparse::from_state(self.state.sparse.as_deref())
     }
 
+    /// The paths that a sparse checkout holds: its directories with at least one checked-out file,
+    /// and the checked-out root files. `None` for a full checkout.
+    pub fn sparse_paths(&self) -> Result<Option<Vec<String>>> {
+        let sparse = self.sparse()?;
+        let Some(dirs) = sparse.list() else { return Ok(None) };
+        let files = self.paths.load_dirstate()?.files;
+        let holds = |dir: &String| {
+            files
+                .keys()
+                .any(|p| p.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        };
+        let mut out: Vec<String> = dirs.iter().filter(|d| holds(d)).cloned().collect();
+        out.extend(files.keys().filter(|p| !p.contains('/')).cloned());
+        out.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        Ok(Some(out))
+    }
+
     /// 改变稀疏检出的范围：检出新加入的目录，删除移出范围的文件。要求没有未提交的改动。
     /// 返回 (写入数, 删除数)。
     ///

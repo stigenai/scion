@@ -1871,6 +1871,14 @@ pub(crate) async fn split_tree_spec(
     }
 }
 
+/// Whether the command reads the working copy's own repository: `--repo` and `--endpoint` can
+/// name another one.
+pub(crate) fn is_own(ctx: &Ctx, wc: &WorkingCopy) -> bool {
+    let state = wc.state();
+    ctx.repo.as_ref().is_none_or(|r| *r == state.repo)
+        && state.endpoint.trim_end_matches('/') == ctx.endpoint_or(Some(wc)).trim_end_matches('/')
+}
+
 /// 不需要工作副本的命令：仓库来自 --repo 或当前工作副本。
 pub(crate) async fn query_client(ctx: &Ctx) -> Result<(Client, String), CliError> {
     let wc = ctx.working_copy();
@@ -1883,9 +1891,7 @@ pub(crate) async fn query_client(ctx: &Ctx) -> Result<(Client, String), CliError
     // As in git, revisions default to the working copy's current commit (HEAD), which may not
     // be the branch's tip on the server yet; the branch's name (`main`) names that tip. Only for
     // the working copy's own repository: `--repo` can name another one
-    let own = wc.as_ref().filter(|w| {
-        w.state().repo == repo && w.state().endpoint.trim_end_matches('/') == endpoint.trim_end_matches('/')
-    });
+    let own = wc.as_ref().filter(|w| is_own(ctx, w));
     let default_rev = match own {
         Some(w) if w.state().current()?.is_some() => "HEAD".to_owned(),
         Some(w) => w.state().reference.clone(),
