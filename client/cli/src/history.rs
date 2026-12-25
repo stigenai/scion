@@ -1211,6 +1211,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_narrows_paths_to_what_is_checked_out() {
+        let s = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let held = s(&["a/b", "c", "top.txt"]);
+        let cases: [(&[&str], &[&str]); 8] = [
+            (&[], &["a/b", "c", "top.txt"]),
+            (&["a"], &["a/b"]),
+            (&["a/b/x"], &["a/b/x"]),
+            (&["a/bc"], &[]),
+            (&["z"], &[]),
+            (&["top.txt"], &["top.txt"]),
+            (&["c", "z", "a", "c"], &["a/b", "c"]),
+            (&["c/d", "c"], &["c", "c/d"]),
+        ];
+        for (given, want) in cases {
+            assert_eq!(scoped(&s(given), &held), s(want), "{given:?}");
+        }
+    }
+
+    #[test]
     fn ranges() {
         assert_eq!(split_range("a..b"), Some(("a", "b", false)));
         assert_eq!(split_range("main...feat"), Some(("main", "feat", true)));
