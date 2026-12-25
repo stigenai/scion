@@ -1282,7 +1282,11 @@ async fn grep_stays_in_the_sparse_checkout() {
         none(&wc, &["grep", "-l", "needle", "--", "b"], Some("b"));
         none(&a, &["grep", "-l", "needle", "--", "../b"], Some("../b"));
         none(&wc, &["grep", "-l", "needle", "--", "nosuch.txt"], Some("nosuch.txt"));
-        found(&wc, &["grep", "-l", "needle", "--", "a", "b"], "a/sub/z.txt\na/x.txt\n");
+        // With a match, no note about the path that is not checked out
+        let (code, stdout, stderr) = out(&wc, &["grep", "-l", "needle", "--", "a", "b"]);
+        assert_eq!((code, stdout.as_str(), stderr.as_str()), (Some(0), "a/sub/z.txt\na/x.txt\n", ""));
+        none(&wc, &["grep", "absent", "--", "a"], None);
+        none(&wc, &["grep", "--quiet", "needle", "--", "b"], None);
         let v = json_of(&scn_in(&wc, &["grep", "needle", "--json"]));
         assert_eq!(v["files_searched"].as_u64(), Some(3));
         found(&wc, &["grep", "-l", "-m", "1", "needle"], "a/sub/z.txt\n");

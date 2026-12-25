@@ -358,6 +358,7 @@ mod tests {
             self.inner.get(id).await
         }
         async fn get_each(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<scion_store::Result<Option<Bytes>>>> {
+            assert!(!ids.is_empty(), "an empty batch makes no progress");
             self.batches.lock().expect("lock").push(ids.len());
             let mut out = Vec::new();
             for id in ids {
@@ -403,6 +404,12 @@ mod tests {
             assert_eq!(*s.batches.lock().expect("lock"), want);
             assert_eq!(s.blob_gets.load(Ordering::Relaxed), 0);
         }
+        // A file over the batch size is a batch of its own
+        let s = Recording::default();
+        let start = dir(&s, &big[..2], 17 << 20).await;
+        let o = GrepOptions::new("needle", false, false, 10, 32 << 20).expect("pattern");
+        grep(&s, &[start], &o).await.expect("grep");
+        assert_eq!(*s.batches.lock().expect("lock"), [1, 1]);
     }
 
     #[tokio::test]
