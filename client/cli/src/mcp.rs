@@ -115,10 +115,11 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "grep",
-            "Lines matching a regular expression (Rust syntax) in the files at a revision.",
+            "Lines matching a regular expression (Rust syntax) in the files at a revision. In a working \
+             copy without revision, it searches the working tree, and only the checked-out files of a sparse one.",
             json!({
                 "pattern": {"type": "string"},
-                "revision": revision,
+                "revision": {"type": "string", "description": "Branch, tag, commit id, git SHA or HEAD~N; default the working tree in a working copy, else the default branch"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Only under these paths"},
                 "ignore_case": {"type": "boolean"},
                 "fixed": {"type": "boolean", "description": "The pattern is a literal string"},

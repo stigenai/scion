@@ -135,7 +135,7 @@ impl Render for GrepOut {
 
 /// `scn grep`: searches a commit on the server. In a working copy without a revision it searches
 /// the working tree, as git does: HEAD on the server, with the files changed locally searched here
-/// in their place. In a working copy, paths are relative to the current directory, and with none
+/// in their place. In a sparse checkout it searches only the checked-out files. In a working copy, paths are relative to the current directory, and with none
 /// given it searches the current directory.
 pub async fn grep(
     ctx: &Ctx,
