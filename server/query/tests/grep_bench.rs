@@ -196,7 +196,7 @@ async fn grep_on_monorepo() {
         Ok(url) => scion_store_sql::connect(&url).await.expect("postgres"),
         Err(_) => Arc::new(MemStore::new()),
     };
-    // A new name each run, so an existing database can be reused.
+    // Use a new database for each run: a second run on the same database fails with MissingObject.
     let name = format!("grep-bench-{}", std::process::id());
     meta.create_repo(&name).await.expect("repo");
     let open = || {
