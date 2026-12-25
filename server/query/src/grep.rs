@@ -344,6 +344,9 @@ mod tests {
         inner: MemStore,
         batches: Mutex<Vec<usize>>,
         blob_gets: AtomicUsize,
+        /// Fail the whole batch read, or each item of it.
+        fail_call: bool,
+        fail_item: bool,
     }
 
     #[async_trait]
@@ -360,8 +363,16 @@ mod tests {
         async fn get_each(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<scion_store::Result<Option<Bytes>>>> {
             assert!(!ids.is_empty(), "an empty batch makes no progress");
             self.batches.lock().expect("lock").push(ids.len());
+            let down = || scion_store::Error::Backend("down".into());
+            if self.fail_call {
+                return Err(down());
+            }
             let mut out = Vec::new();
             for id in ids {
+                if self.fail_item {
+                    out.push(Err(down()));
+                    continue;
+                }
                 out.push(Ok(self.inner.get(id).await?));
             }
             Ok(out)
@@ -410,6 +421,20 @@ mod tests {
         let o = GrepOptions::new("needle", false, false, 10, 32 << 20).expect("pattern");
         grep(&s, &[start], &o).await.expect("grep");
         assert_eq!(*s.batches.lock().expect("lock"), [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_fails_the_search() {
+        for (fail_call, fail_item) in [(true, false), (false, true)] {
+            let s = Recording {
+                fail_call,
+                fail_item,
+                ..Default::default()
+            };
+            let start = dir(&s, &[b"needle\n".to_vec()], 0).await;
+            let err = grep(&s, &[start], &opts("needle", 10)).await.expect_err("read fails");
+            assert!(err.to_string().contains("down"), "{fail_call} {fail_item}: {err}");
+        }
     }
 
     #[tokio::test]
