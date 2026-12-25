@@ -577,7 +577,8 @@ enum Command {
         paths: Vec<String>,
     },
     /// Search files like `git grep`: without a revision the working tree (HEAD on the server, local
-    /// changes searched here), else that commit on the server. Exits 1 when nothing matches.
+    /// changes searched here; a sparse checkout narrows it to its files), else that commit on the
+    /// server. Exits 1 when nothing matches.
     #[command(
         after_help = "Inside a working copy, paths are relative to the current directory, which is also \
         what it searches without paths.\n\nExamples:\n  scn grep TODO\n  scn grep -n -i 'fn main' -- src\n  \

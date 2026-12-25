@@ -1,18 +1,21 @@
 //! Searching file contents at a revision (`scn grep`): the files under the paths asked for are
-//! read in parallel and matched line by line, in path order, as `git grep` prints them.
+//! read in batches and matched line by line, in path order, as `git grep` prints them.
 
 use std::future::Future;
 use std::pin::Pin;
 
-use futures::StreamExt;
 use regex::bytes::{Regex, RegexBuilder};
 use scion_object::{EntryMode, ObjectId, Tree};
 use scion_store::BlobStore;
 
 use crate::{QueryError, Result};
 
-/// Files read at once.
-const CONCURRENCY: usize = 16;
+/// Files in the first batch and in the largest batch. The size doubles after each batch, so that a
+/// low `max_matches` reads little.
+const FIRST_BATCH: usize = 64;
+const MAX_BATCH: usize = 1000;
+/// The declared bytes of one batch. One larger file is a batch of its own.
+const BATCH_BYTES: u64 = 16 << 20;
 /// git calls a file binary when its first 8000 bytes hold a NUL.
 const BINARY_PROBE: usize = 8000;
 /// Longer lines are cut to this many bytes in a match.
@@ -22,6 +25,8 @@ pub const MAX_LINE: usize = 1000;
 #[derive(Debug, Clone)]
 pub struct GrepOptions {
     pattern: Regex,
+    /// The pattern is a literal, so a file that does not match has no matching line.
+    fixed: bool,
     /// Stop after this many matching lines.
     pub max_matches: usize,
     /// Files larger than this are skipped.
@@ -53,6 +58,7 @@ impl GrepOptions {
         }
         Ok(Self {
             pattern,
+            fixed,
             max_matches,
             max_file_size,
         })
@@ -114,41 +120,51 @@ pub async fn grep(blobs: &dyn BlobStore, starts: &[GrepStart], opts: &GrepOption
             keep
         })
         .collect();
-    let mut contents = futures::stream::iter(wanted)
-        .map(|f| async move {
-            let data = blobs.get(&f.id).await;
-            (f, data)
-        })
-        .buffered(CONCURRENCY);
-    while let Some((f, data)) = contents.next().await {
-        let data = match data {
-            Ok(Some(d)) => d,
-            Ok(None) => return Err(QueryError::MissingObject(f.id)),
-            Err(scion_store::Error::Redacted { .. }) => {
+    let mut rest = wanted.as_slice();
+    let mut limit = FIRST_BATCH;
+    while !rest.is_empty() {
+        let mut bytes = 0u64;
+        let fits = rest.iter().take(limit).take_while(|f| {
+            bytes = bytes.saturating_add(f.size);
+            bytes <= BATCH_BYTES
+        });
+        let (batch, tail) = rest.split_at(fits.count().max(1));
+        rest = tail;
+        limit = (limit * 2).min(MAX_BATCH);
+        let ids: Vec<ObjectId> = batch.iter().map(|f| f.id).collect();
+        for (f, data) in batch.iter().zip(blobs.get_each(&ids).await?) {
+            let data = match data {
+                Ok(Some(d)) => d,
+                Ok(None) => return Err(QueryError::MissingObject(f.id)),
+                Err(scion_store::Error::Redacted { .. }) => {
+                    out.skipped += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
                 out.skipped += 1;
                 continue;
             }
-            Err(e) => return Err(e.into()),
-        };
-        if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
-            out.skipped += 1;
-            continue;
-        }
-        out.searched += 1;
-        for (i, line) in data.split(|b| *b == b'\n').enumerate() {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !opts.pattern.is_match(line) {
+            out.searched += 1;
+            if opts.fixed && !opts.pattern.is_match(&data) {
                 continue;
             }
-            if out.matches.len() == opts.max_matches {
-                out.truncated = true;
-                return Ok(out);
+            for (i, line) in data.split(|b| *b == b'\n').enumerate() {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if !opts.pattern.is_match(line) {
+                    continue;
+                }
+                if out.matches.len() == opts.max_matches {
+                    out.truncated = true;
+                    return Ok(out);
+                }
+                out.matches.push(GrepMatch {
+                    path: f.path.clone(),
+                    line: i as u64 + 1,
+                    text: line[..line.len().min(MAX_LINE)].to_vec(),
+                });
             }
-            out.matches.push(GrepMatch {
-                path: f.path.clone(),
-                line: i as u64 + 1,
-                text: line[..line.len().min(MAX_LINE)].to_vec(),
-            });
         }
     }
     Ok(out)
@@ -185,9 +201,12 @@ fn collect<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use bytes::Bytes;
-    use scion_object::TreeEntry;
-    use scion_store::MemStore;
+    use scion_object::{ObjectKind, TreeEntry};
+    use scion_store::{MemStore, MetaStore, RedactedBlobs, Redaction};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     async fn blob(s: &MemStore, data: &[u8]) -> (ObjectId, u64) {
         let id = ObjectId::of_blob(data);
@@ -317,5 +336,186 @@ mod tests {
             grep(&s, &[missing], &opts("x", 1)).await,
             Err(QueryError::MissingObject(_))
         ));
+    }
+
+    /// A MemStore that records the size of each batch read, and the blobs read one by one.
+    #[derive(Default)]
+    struct Recording {
+        inner: MemStore,
+        batches: Mutex<Vec<usize>>,
+        blob_gets: AtomicUsize,
+        /// Fail the whole batch read, or each item of it.
+        fail_call: bool,
+        fail_item: bool,
+    }
+
+    #[async_trait]
+    impl BlobStore for Recording {
+        async fn put(&self, id: ObjectId, data: Bytes) -> scion_store::Result<()> {
+            self.inner.put(id, data).await
+        }
+        async fn get(&self, id: &ObjectId) -> scion_store::Result<Option<Bytes>> {
+            if id.kind() == ObjectKind::Blob {
+                self.blob_gets.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.get(id).await
+        }
+        async fn get_each(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<scion_store::Result<Option<Bytes>>>> {
+            assert!(!ids.is_empty(), "an empty batch makes no progress");
+            self.batches.lock().expect("lock").push(ids.len());
+            let down = || scion_store::Error::Backend("down".into());
+            if self.fail_call {
+                return Err(down());
+            }
+            let mut out = Vec::new();
+            for id in ids {
+                if self.fail_item {
+                    out.push(Err(down()));
+                    continue;
+                }
+                out.push(Ok(self.inner.get(id).await?));
+            }
+            Ok(out)
+        }
+        async fn exists(&self, id: &ObjectId) -> scion_store::Result<bool> {
+            self.inner.exists(id).await
+        }
+    }
+
+    /// One directory of `files`, each with the declared size `size` (the real one when 0).
+    async fn dir(s: &Recording, files: &[Vec<u8>], size: u64) -> GrepStart {
+        let mut entries = Vec::new();
+        for (i, data) in files.iter().enumerate() {
+            let (id, len) = blob(&s.inner, data).await;
+            let declared = if size == 0 { len } else { size };
+            entries.push(entry(&format!("f{i:04}"), EntryMode::File, (id, declared)));
+        }
+        GrepStart {
+            path: String::new(),
+            mode: EntryMode::Tree,
+            id: tree(&s.inner, entries).await,
+            size: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_files_in_growing_batches() {
+        let files: Vec<Vec<u8>> = (0..3000)
+            .map(|i| format!("{} {i}\n", if i < 2 { "needle" } else { "hay" }).into_bytes())
+            .collect();
+        let big: Vec<Vec<u8>> = (0..40).map(|i| format!("{i}\n").into_bytes()).collect();
+        for (files, size, max, want) in [
+            (&files, 0, 100, vec![64, 128, 256, 512, 1000, 1000, 40]),
+            (&files, 0, 1, vec![64]),
+            (&big, 1 << 20, 100, vec![16, 16, 8]),
+        ] {
+            let s = Recording::default();
+            let start = dir(&s, files, size).await;
+            grep(&s, &[start], &opts("needle", max)).await.expect("grep");
+            assert_eq!(*s.batches.lock().expect("lock"), want);
+            assert_eq!(s.blob_gets.load(Ordering::Relaxed), 0);
+        }
+        // A file over the batch size is a batch of its own
+        let s = Recording::default();
+        let start = dir(&s, &big[..2], 17 << 20).await;
+        let o = GrepOptions::new("needle", false, false, 10, 32 << 20).expect("pattern");
+        grep(&s, &[start], &o).await.expect("grep");
+        assert_eq!(*s.batches.lock().expect("lock"), [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_fails_the_search() {
+        for (fail_call, fail_item) in [(true, false), (false, true)] {
+            let s = Recording {
+                fail_call,
+                fail_item,
+                ..Default::default()
+            };
+            let start = dir(&s, &[b"needle\n".to_vec()], 0).await;
+            let err = grep(&s, &[start], &opts("needle", 10)).await.expect_err("read fails");
+            assert!(err.to_string().contains("down"), "{fail_call} {fail_item}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redacted_files_are_skipped_in_a_batch() {
+        let s = Arc::new(MemStore::new());
+        s.create_repo("r").await.expect("repo");
+        let before = blob(&s, b"needle before\n").await;
+        let secret = blob(&s, b"needle secret\n").await;
+        let after = blob(&s, b"needle after\n").await;
+        let root = tree(
+            &s,
+            vec![
+                entry("a", EntryMode::File, before),
+                entry("b", EntryMode::File, secret),
+                entry("c", EntryMode::File, after),
+                entry("d", EntryMode::File, secret),
+            ],
+        )
+        .await;
+        s.put_redactions(&[Redaction {
+            repo: "r".into(),
+            id: secret.0,
+            redaction_id: "rd1".into(),
+            reason: String::new(),
+            created_by: String::new(),
+            created_at_ms: 0,
+            active: true,
+            purge_after_ms: None,
+            purged_at_ms: None,
+            seq: 0,
+        }])
+        .await
+        .expect("redact");
+        let blobs = RedactedBlobs::new(s.clone(), s.clone(), "r");
+        let start = GrepStart {
+            path: String::new(),
+            mode: EntryMode::Tree,
+            id: root,
+            size: 0,
+        };
+        let r = grep(&blobs, &[start], &opts("needle", 10)).await.expect("grep");
+        let paths: Vec<&str> = r.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, ["a", "c"]);
+        assert_eq!((r.searched, r.skipped), (2, 2));
+
+        // Every file of the batch redacted
+        let one = GrepStart {
+            path: "b".into(),
+            mode: EntryMode::File,
+            id: secret.0,
+            size: secret.1,
+        };
+        let r = grep(&blobs, &[one], &opts("needle", 10)).await.expect("grep");
+        assert_eq!((r.matches.len(), r.searched, r.skipped), (0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn literal_patterns_match_as_before() {
+        let s = MemStore::new();
+        let fixed = |p: &str, ignore_case| GrepOptions::new(p, true, ignore_case, 10, 1 << 20).expect("fixed");
+        // (content, options, matching lines, searched, skipped)
+        type Case<'a> = (&'a [u8], GrepOptions, Vec<u64>, u64, u64);
+        let cases: [Case; 6] = [
+            (b"one\r\ntwo a.b\r\n", fixed("a.b", false), vec![2], 1, 0),
+            (b"Two A.B\r\n", fixed("a.b", true), vec![1], 1, 0),
+            (b"one\ntwo\n", fixed("one\ntwo", false), vec![], 1, 0),
+            (b"nothing\n", fixed("absent", false), vec![], 1, 0),
+            (b"absent\0", fixed("absent", false), vec![], 0, 1),
+            (b"x\nfn main\n", opts("^fn", 10), vec![2], 1, 0),
+        ];
+        for (data, o, lines, searched, skipped) in cases {
+            let (id, size) = blob(&s, data).await;
+            let start = GrepStart {
+                path: "f".into(),
+                mode: EntryMode::File,
+                id,
+                size,
+            };
+            let r = grep(&s, &[start], &o).await.expect("grep");
+            let found: Vec<u64> = r.matches.iter().map(|m| m.line).collect();
+            assert_eq!((found, r.searched, r.skipped), (lines, searched, skipped), "{data:?}");
+        }
     }
 }

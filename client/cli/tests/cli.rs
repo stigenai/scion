@@ -1212,6 +1212,161 @@ async fn grep_searches_the_commit_on_the_server() {
     .expect("test");
 }
 
+/// Without a revision, grep reads the working tree: in a sparse copy, only what is checked out.
+#[tokio::test(flavor = "multi_thread")]
+async fn grep_stays_in_the_sparse_checkout() {
+    use scion_store::MetaStore;
+    use serde_json::json;
+    let mut urls = Vec::new();
+    // The second server has a repository with the name of one on the first
+    for repos in [&["app", "other", "nested", "order"][..], &["app"]] {
+        let store = Arc::new(MemStore::new());
+        for repo in repos {
+            store.create_repo(repo).await.expect("repo");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        urls.push(format!("http://{}", listener.local_addr().expect("addr")));
+        let app = App {
+            config: Arc::new(ServerConfig::default()),
+            meta: store.clone(),
+            blobs: store,
+        };
+        tokio::spawn(serve(listener, app, std::future::pending()));
+    }
+    let [url, url2]: [String; 2] = urls.try_into().expect("two servers");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let seed = |url: &str, name: &str, repo: &str, files: &[&str]| {
+            let dir = root.join(name);
+            let at = format!("{url}/{repo}");
+            json_of(&scn_in(&root, &["clone", &at, name, "--json"]));
+            for f in files {
+                std::fs::create_dir_all(dir.join(f).parent().expect("parent")).expect("mkdir");
+                std::fs::write(dir.join(f), "needle\n").expect("write");
+            }
+            let commit = ["commit", "-m", "base", "--author", "Ada <ada@example.com>", "--json"];
+            json_of(&scn_in(&dir, &commit));
+            json_of(&scn_in(&dir, &["land", "--json"]));
+        };
+        let app_files = ["top.txt", "a/x.txt", "a/sub/z.txt", "ab/w.txt", "b/y.txt"];
+        seed(&url, "seed-app", "app", &app_files);
+        seed(&url, "seed-other", "other", &["top.txt", "c/q.txt"]);
+        seed(&url, "seed-nested", "nested", &["b/y.txt"]);
+        seed(&url, "seed-order", "order", &["README", "a/x.txt", "b/y.txt"]);
+        seed(&url2, "seed-app2", "app", &["c/far.txt"]);
+        let sparse = |repo: &str, name: &str, dirs: &str| {
+            let at = format!("{url}/{repo}");
+            json_of(&scn_in(&root, &["clone", &at, name, "--sparse", dirs, "--json"]));
+            root.join(name)
+        };
+        let wc = sparse("app", "app", "a");
+        let a = wc.join("a");
+        let out = |dir: &std::path::Path, args: &[&str]| {
+            let o = scn_in(dir, args);
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (o.status.code(), text(&o.stdout), text(&o.stderr))
+        };
+        let found = |dir: &std::path::Path, args: &[&str], files: &str| {
+            let (code, stdout, stderr) = out(dir, args);
+            assert_eq!((code, stdout.as_str()), (Some(0), files), "{args:?}: {stderr}");
+        };
+        let none = |dir: &std::path::Path, args: &[&str], note: Option<&str>| {
+            let (code, stdout, stderr) = out(dir, args);
+            assert_eq!((code, stdout.as_str()), (Some(1), ""), "{args:?}: {stderr}");
+            let want = note.map_or(String::new(), |p| {
+                format!("note: no checked-out file at {p}; to search the whole commit: scn grep PATTERN HEAD -- {p}\n")
+            });
+            assert_eq!(stderr, want, "{args:?}");
+        };
+        let checked_out = "a/sub/z.txt\na/x.txt\ntop.txt\n";
+        let all = "a/sub/z.txt\na/x.txt\nab/w.txt\nb/y.txt\ntop.txt\n";
+
+        found(&wc, &["grep", "-l", "needle"], checked_out);
+        found(&wc, &["grep", "-l", "needle", "HEAD"], all);
+        found(&a, &["grep", "-l", "needle"], "sub/z.txt\nx.txt\n");
+        found(&wc, &["grep", "-l", "needle", "--", "a/sub"], "a/sub/z.txt\n");
+        none(&wc, &["grep", "-l", "needle", "--", "b"], Some("b"));
+        none(&a, &["grep", "-l", "needle", "--", "../b"], Some("../b"));
+        none(&wc, &["grep", "-l", "needle", "--", "nosuch.txt"], Some("nosuch.txt"));
+        // With a match, no note about the path that is not checked out
+        let (code, stdout, stderr) = out(&wc, &["grep", "-l", "needle", "--", "a", "b"]);
+        assert_eq!((code, stdout.as_str(), stderr.as_str()), (Some(0), "a/sub/z.txt\na/x.txt\n", ""));
+        none(&wc, &["grep", "absent", "--", "a"], None);
+        none(&wc, &["grep", "--quiet", "needle", "--", "b"], None);
+        let v = json_of(&scn_in(&wc, &["grep", "needle", "--json"]));
+        assert_eq!(v["files_searched"].as_u64(), Some(3));
+        found(&wc, &["grep", "-l", "-m", "1", "needle"], "a/sub/z.txt\n");
+
+        // Local changes
+        std::fs::write(wc.join("new.txt"), "needle\n").expect("write");
+        none(&wc, &["grep", "absent", "--", "new.txt"], None);
+        std::fs::write(a.join("new.txt"), "needle\n").expect("write");
+        found(&wc, &["grep", "-l", "needle"], "a/new.txt\na/sub/z.txt\na/x.txt\nnew.txt\ntop.txt\n");
+        // Another repository: no sparse scope and no local changes of this copy
+        let other = format!("{url}/other");
+        found(&wc, &["grep", "-l", "needle", "--repo", &other], "c/q.txt\ntop.txt\n");
+        // The same repository name on another server is another repository too
+        found(&wc, &["grep", "-l", "needle", "--endpoint", &url2], "c/far.txt\n");
+        std::fs::remove_file(wc.join("new.txt")).expect("rm");
+        std::fs::remove_file(a.join("new.txt")).expect("rm");
+        std::fs::remove_file(a.join("x.txt")).expect("rm");
+        found(&wc, &["grep", "-l", "needle"], "a/sub/z.txt\ntop.txt\n");
+        json_of(&scn_in(&wc, &["restore", ".", "--json"]));
+
+        // The MCP tool
+        let mut mcp = Command::new(common::scn_bin());
+        mcp.arg("mcp")
+            .current_dir(&wc)
+            .env("SCION_NO_DAEMON", "1")
+            .env_remove("SCION_ENDPOINT")
+            .env_remove("SCION_TOKEN");
+        let mut input = String::new();
+        for (id, args) in [(1, json!({"pattern": "needle"})), (2, json!({"pattern": "needle", "revision": "HEAD"}))] {
+            let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "grep", "arguments": args}});
+            input.push_str(&format!("{msg}\n"));
+        }
+        let o = run_captured_input(&mut mcp, input.as_bytes(), SCN_DEADLINE).unwrap_or_else(|e| panic!("scn mcp: {e}"));
+        let files: Vec<usize> = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| {
+                let reply: serde_json::Value = serde_json::from_str(l).expect("json");
+                let text = reply["result"]["content"][0]["text"].as_str().expect("text");
+                let found: serde_json::Value = serde_json::from_str(text).expect("json");
+                found["matches"].as_array().expect("matches").len()
+            })
+            .collect();
+        assert_eq!(files, [3, 5], "{o:?}");
+
+        // A sparse directory that HEAD does not have
+        json_of(&scn_in(&wc, &["sparse", "set", "gone", "--json"]));
+        found(&wc, &["grep", "-l", "needle"], "top.txt\n");
+        // The root file top.txt starts with "to", but is not in the directory "to"
+        json_of(&scn_in(&wc, &["sparse", "set", "to", "--json"]));
+        found(&wc, &["grep", "-l", "needle"], "top.txt\n");
+        // A root file that sorts before a sparse directory: path order, also under -m
+        let order = sparse("order", "ordered", "a");
+        found(&order, &["grep", "-l", "needle"], "README\na/x.txt\n");
+        found(&order, &["grep", "-l", "-m", "1", "needle"], "README\n");
+        // Nothing checked out: the server is not asked, because no paths means the whole tree
+        let empty = sparse("nested", "empty", "gone");
+        none(&empty, &["grep", "needle"], None);
+        // The result still names the commit of the working copy
+        let at_head = json_of(&scn_in(&empty, &["grep", "needle", "HEAD", "--json"]));
+        let v: serde_json::Value = serde_json::from_slice(&scn_in(&empty, &["grep", "needle", "--json"]).stdout).expect("json");
+        assert!(at_head["changeset"].is_string(), "{at_head}");
+        assert_eq!(v["changeset"], at_head["changeset"]);
+        for (pattern, want) in [("(", "bad pattern"), ("x*", "matches an empty line")] {
+            let (code, _, stderr) = out(&empty, &["grep", pattern]);
+            assert_ne!(code, Some(0), "{pattern}");
+            assert!(stderr.contains(want), "{pattern}: {stderr}");
+        }
+    })
+    .await
+    .expect("test");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn annotated_tags_carry_a_message_and_a_tagger() {
     use scion_store::MetaStore;

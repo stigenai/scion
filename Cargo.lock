@@ -3359,6 +3359,7 @@ dependencies = [
  "regex",
  "scion-object",
  "scion-store",
+ "scion-store-blob",
  "scion-store-sql",
  "scion-tree",
  "sha1 0.10.7",

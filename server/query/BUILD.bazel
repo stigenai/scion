@@ -15,6 +15,7 @@ _WORKSPACE_DEPS = [
 ]
 
 _WORKSPACE_DEV_DEPS = [
+    "//server/store-blob:scion_store_blob",
     "//server/store-sql:scion_store_sql",
 ]
 
@@ -42,6 +43,24 @@ rust_test(
 rust_test(
     name = "bench",
     srcs = ["tests/bench.rs"],
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+    ),
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [":scion_query"] + _WORKSPACE_DEPS + _WORKSPACE_DEV_DEPS + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "grep_bench",
+    srcs = ["tests/grep_bench.rs"],
     aliases = aliases(
         normal = True,
         normal_dev = True,

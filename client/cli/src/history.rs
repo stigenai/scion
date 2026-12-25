@@ -5,7 +5,7 @@ use scion_client::{Client, FileChangeInfo, LogItem, ObjectId};
 use scion_wc::{Mode, WorkingCopy};
 use serde::Serialize;
 
-use crate::commands::{Ctx, query_client, split_spec};
+use crate::commands::{Ctx, is_own, query_client, relative_to, split_spec};
 use crate::output::{CliError, Render};
 
 /// Unix 毫秒 + 时区分钟 → `YYYY-MM-DD HH:MM +HHMM`（提交者所在时区的本地时间）。
@@ -135,7 +135,7 @@ impl Render for GrepOut {
 
 /// `scn grep`: searches a commit on the server. In a working copy without a revision it searches
 /// the working tree, as git does: HEAD on the server, with the files changed locally searched here
-/// in their place. In a working copy, paths are relative to the current directory, and with none
+/// in their place. In a sparse checkout it searches only the checked-out files. In a working copy, paths are relative to the current directory, and with none
 /// given it searches the current directory.
 pub async fn grep(
     ctx: &Ctx,
@@ -145,7 +145,7 @@ pub async fn grep(
     names_only: bool,
 ) -> Result<GrepOut, CliError> {
     let (client, default_rev) = query_client(ctx).await?;
-    let worktree = revision.is_none();
+    let no_revision = revision.is_none();
     let revision = ctx.expand_rev(&revision.map_or(default_rev, str::to_owned))?;
     let wc = ctx.working_copy();
     let (paths, cwd) = match &wc {
@@ -161,22 +161,40 @@ pub async fn grep(
         }
         None => (query.paths.clone(), String::new()),
     };
-    let local = match (&wc, worktree) {
-        (Some(w), true) => Some(w.local_changes()?),
-        _ => None,
-    };
-    let mut found = client
-        .grep(
-            &revision,
-            &scion_client::GrepQuery {
-                paths: paths.clone(),
+    // The working copy whose files this searches
+    let worktree = wc.as_ref().filter(|w| no_revision && is_own(ctx, w));
+    let local = worktree.map(|w| w.local_changes()).transpose()?;
+    let held = worktree.map(|w| w.sparse_paths()).transpose()?.flatten();
+    let server_paths = held.as_deref().map_or_else(|| paths.clone(), |h| scoped(&paths, h));
+    // To the server, no paths is the whole tree, so a sparse copy with nothing to search does not ask
+    let mut found = match worktree {
+        Some(w) if held.is_some() && server_paths.is_empty() => scion_client::GrepFound {
+            changeset: w.state().current()?,
+            ..Default::default()
+        },
+        _ => {
+            let query = scion_client::GrepQuery {
+                paths: server_paths,
                 ..query.clone()
-            },
-        )
-        .await?;
+            };
+            client.grep(&revision, &query).await?
+        }
+    };
     // After the server, which refuses a bad pattern first
-    if let Some(changes) = local {
-        overlay(&mut found, &changes, &paths, &local_pattern(&query)?, query.max_matches);
+    if let Some(changes) = &local {
+        overlay(&mut found, changes, &paths, &local_pattern(&query)?, query.max_matches);
+    }
+    if let (Some(held), Some(changes), true) = (&held, &local, found.matches.is_empty() && ctx.chatty) {
+        for path in &paths {
+            if scoped(std::slice::from_ref(path), held).is_empty()
+                && !changes.iter().any(|c| in_path(&c.path, Some(path)))
+            {
+                let path = relative_to(&cwd, path);
+                eprintln!(
+                    "note: no checked-out file at {path}; to search the whole commit: scn grep PATTERN HEAD -- {path}"
+                );
+            }
+        }
     }
     if found.truncated && ctx.chatty {
         eprintln!(
@@ -205,6 +223,26 @@ pub async fn grep(
     })
 }
 
+/// The part of `given` (none: everything) that a sparse checkout with `held` paths holds.
+fn scoped(given: &[String], held: &[String]) -> Vec<String> {
+    if given.is_empty() {
+        return held.to_vec();
+    }
+    let mut out = Vec::new();
+    for g in given {
+        for h in held {
+            if in_path(h, Some(g)) {
+                out.push(h.clone());
+            } else if in_path(g, Some(h)) {
+                out.push(g.clone());
+            }
+        }
+    }
+    out.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+    out.dedup();
+    out
+}
+
 /// The pattern as the server builds it, for searching local files.
 fn local_pattern(query: &scion_client::GrepQuery) -> Result<regex::bytes::Regex, CliError> {
     let source = if query.fixed {
@@ -212,10 +250,17 @@ fn local_pattern(query: &scion_client::GrepQuery) -> Result<regex::bytes::Regex,
     } else {
         query.pattern.clone()
     };
-    regex::bytes::RegexBuilder::new(&source)
+    let pattern = regex::bytes::RegexBuilder::new(&source)
         .case_insensitive(query.ignore_case)
         .build()
-        .map_err(|e| CliError::Usage(format!("bad pattern: {e}")))
+        .map_err(|e| CliError::Usage(format!("bad pattern: {e}")))?;
+    // The server refuses this too, but a sparse copy with nothing to search does not ask it
+    if pattern.is_match(b"") {
+        return Err(CliError::Usage(
+            "bad pattern: the pattern matches an empty line, so every line".into(),
+        ));
+    }
+    Ok(pattern)
 }
 
 /// Puts local changes over the server's matches at HEAD: files changed locally lose their matches
@@ -1164,6 +1209,25 @@ async fn local_diff(ctx: &Ctx, path: Option<&str>, name_only: bool) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_narrows_paths_to_what_is_checked_out() {
+        let s = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let held = s(&["a/b", "c", "top.txt"]);
+        let cases: [(&[&str], &[&str]); 8] = [
+            (&[], &["a/b", "c", "top.txt"]),
+            (&["a"], &["a/b"]),
+            (&["a/b/x"], &["a/b/x"]),
+            (&["a/bc"], &[]),
+            (&["z"], &[]),
+            (&["top.txt"], &["top.txt"]),
+            (&["c", "z", "a", "c"], &["a/b", "c"]),
+            (&["c/d", "c"], &["c", "c/d"]),
+        ];
+        for (given, want) in cases {
+            assert_eq!(scoped(&s(given), &held), s(want), "{given:?}");
+        }
+    }
 
     #[test]
     fn ranges() {

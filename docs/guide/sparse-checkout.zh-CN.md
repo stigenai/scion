@@ -46,6 +46,7 @@ scn sparse disable            # 恢复为全部检出
 
 - **sync / land**：只写入范围内的改动。别人在范围外的改动不会出现在本地，也不影响 sync 和 rebase。
 - **冲突检测**：客户端 rebase 只比较范围内的文件，你的改动也只可能在范围内。
+- **grep**：不给版本时，`scn grep` 只搜索检出的文件。要搜整个提交，用 `scn grep PATTERN HEAD`。
 - **范围外的新文件**：status、commit、land、sync 都会报错，并列出这些文件。
   - 原因：这些路径在服务端可能已有内容，只是没有检出，直接提交会悄悄覆盖。
   - 处理：把文件移到范围内，或用 `scn sparse add` 加入它所在的目录。

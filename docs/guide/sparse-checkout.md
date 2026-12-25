@@ -46,6 +46,7 @@ Every command takes `--json` (`scion.cli.sparse/v1`; `dirs` is null for a full c
 
 - **sync and land:** write only changes in scope. Other people's changes outside it never show up locally and do not affect sync or rebase.
 - **Conflict detection:** the client's rebase compares only files in scope, which is the only place your changes can be.
+- **grep:** without a revision, `scn grep` searches only the checked-out files. To search the whole commit, use `scn grep PATTERN HEAD`.
 - **New files outside the scope:** status, commit, land and sync stop with an error that lists them.
   - Why: the server may already have content at those paths, just not checked out, and committing would silently overwrite it.
   - What to do: move the files into the scope, or add their directory with `scn sparse add`.

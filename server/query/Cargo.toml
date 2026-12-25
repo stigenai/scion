@@ -24,6 +24,7 @@ flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate-flate2"] }
 
 [dev-dependencies]
+scion-store-blob.workspace = true
 scion-store-sql.workspace = true
 tempfile.workspace = true
 bytes.workspace = true
