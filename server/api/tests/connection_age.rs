@@ -2,7 +2,7 @@
 //! finishes, and the hard close stays as the backstop (see `stream_limits.rs`).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use h2::Reason;
 use h2::client::SendRequest;
@@ -32,7 +32,8 @@ async fn start(lifetime: Option<Duration>) -> Server {
             auth,
             warm_record_cache: false,
             max_stream_lifetime: lifetime,
-            max_request_timeout: Some(Duration::from_secs(1)),
+            // A request timeout would end the call that waits for the GOAWAY before it sends its body.
+            max_request_timeout: None,
             ..ServerConfig::default()
         }),
         meta: store.clone(),
@@ -93,37 +94,41 @@ fn counter(reason: &str) -> u64 {
         .map_or(0, |v| v.trim().parse().expect("counter"))
 }
 
-/// Lifetime 1s, hard age 2s. At 0.5s a call works. At 1.3s the client holds a GOAWAY: a new call
-/// is refused on the client with NO_ERROR (a retry-safe signal, not a cut), and the connection
-/// ends cleanly before the hard age.
+/// Waits until the client has the GOAWAY of the server.
+async fn goaway(send: &SendRequest<bytes::Bytes>) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while send.clone().ready().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("GOAWAY");
+}
+
+/// Lifetime 5s, hard age 10s. A call works before the lifetime. After the GOAWAY a new call is
+/// refused on the client with NO_ERROR (a retry-safe signal, not a cut), and the connection
+/// ends cleanly, not by the hard age.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_healthy_connection_gets_goaway_at_the_lifetime() {
-    let s = start(Some(Duration::from_secs(1))).await;
+    let s = start(Some(Duration::from_secs(5))).await;
     let forced = counter("connection_age");
-    let t0 = Instant::now();
     let (mut send, conn) = connect(&s.url).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         check(send.clone(), &s.url).await,
         (200, "0".into()),
         "a call works before the lifetime"
     );
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    goaway(&send).await;
     let err = send
         .send_request(health(&s.url), true)
         .expect_err("refused after the GOAWAY");
     assert!(err.is_go_away(), "{err}");
     assert_eq!(err.reason(), Some(Reason::NO_ERROR), "{err}");
     assert!(!err.is_io(), "{err}");
-    let ended = tokio::time::timeout(Duration::from_secs(2), conn)
+    let ended = tokio::time::timeout(Duration::from_secs(30), conn)
         .await
         .expect("the connection ends");
     assert!(ended.expect("join").is_ok(), "a graceful close");
-    assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "before the hard age: {:?}",
-        t0.elapsed()
-    );
     assert_eq!(
         counter("connection_age"),
         forced,
@@ -134,11 +139,10 @@ async fn a_healthy_connection_gets_goaway_at_the_lifetime() {
 /// A call that starts before the lifetime and sends its body after the GOAWAY finishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_in_flight_at_the_lifetime_finishes() {
-    let s = start(Some(Duration::from_secs(1))).await;
+    let s = start(Some(Duration::from_secs(5))).await;
     let (mut send, _conn) = connect(&s.url).await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
     let (response, mut body) = send.send_request(health(&s.url), false).expect("send");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    goaway(&send).await;
     body.send_data(bytes::Bytes::from_static(EMPTY_FRAME), true)
         .expect("data after the GOAWAY");
     assert_eq!(finish(response).await, (200, "0".into()));
@@ -156,9 +160,9 @@ async fn no_lifetime_sends_no_goaway() {
 /// The server stops in time when a connection has had its GOAWAY already.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_after_a_goaway_returns() {
-    let s = start(Some(Duration::from_secs(1))).await;
-    let (_send, _conn) = connect(&s.url).await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let s = start(Some(Duration::from_secs(5))).await;
+    let (send, _conn) = connect(&s.url).await;
+    goaway(&send).await;
     let _ = s.stop.send(());
     let result = tokio::time::timeout(Duration::from_secs(5), s.done)
         .await
