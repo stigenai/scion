@@ -4,9 +4,10 @@
 //! 未变的行沿用上一版的归属，新增的行归到引入提交。每个版本的结果按 (引入提交, 路径) 存为派生数据，
 //! 下次往回走到已有结果就停止，只计算增量。
 //!
-//! Versions are found along the first-parent chain. At a merge, lines the first parent does not
-//! have but another parent does keep that parent's blame (computed the same way, and cached), as
-//! in git; only lines no parent has go to the merge commit. A file that a commit renamed from
+//! Versions are found along the first-parent chain. A merge that took the exact file of another
+//! parent keeps that parent's blame for the whole file, as in git. At another merge, lines the
+//! first parent does not have but another parent does keep that parent's blame (computed the
+//! same way, and cached); only lines no parent has go to the merge commit. A file that a commit renamed from
 //! another path (a deleted file with the same or similar content, as git finds renames) keeps
 //! the old path's blame there.
 
@@ -26,7 +27,8 @@ pub const BLAME_KIND: &str = "blame";
 /// 2: lines are carried with an exact (LCS) diff where affordable, matching git more closely.
 /// 3: lines a merge brings from another parent keep that parent's blame.
 /// 4: a file renamed from another path keeps that path's blame.
-pub const BLAME_VERSION: u32 = 4;
+/// 5: a merge that took the exact file of another parent keeps that parent's blame.
+pub const BLAME_VERSION: u32 = 5;
 
 /// 某个版本文件的逐行归属。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +520,26 @@ fn from_other_parents<'a>(
     })
 }
 
+/// The blame of the first parent after the first one whose file at `path` is `blob`, the
+/// file of `merge`. git gives the whole file to such a parent. The caller handles the first
+/// parent. Boxed: it recurses into [`blame`].
+fn same_parent<'a>(
+    ctx: &'a mut Ctx<'_>,
+    merge: ObjectId,
+    path: &'a str,
+    blob: ObjectId,
+) -> Boxed<'a, Option<Vec<ObjectId>>> {
+    Box::pin(async move {
+        let parents = ctx.g.get(merge).await?.parents.clone();
+        for p in parents.iter().skip(1) {
+            if ctx.file_at(*p, path).await? == Some(blob) {
+                return Ok(Some(blame_in(ctx, *p, path, blob).await?.lines));
+            }
+        }
+        Ok(None)
+    })
+}
+
 /// A boxed future, for the functions that recurse into [`blame`].
 type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
@@ -775,14 +797,17 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
     let from_cache = base.is_some();
     let mut lines = match base {
         Some(lines) => lines,
-        None => {
-            let mut lines = match renamed(ctx, first_cs, path).await? {
-                Some((old, old_lines)) => carry(&line_ops(&old, &prev), &old_lines, first_cs),
-                None => vec![first_cs; line_count(&prev)],
-            };
-            from_other_parents(ctx, first_cs, path, &prev, &mut lines).await?;
-            lines
-        }
+        None => match same_parent(ctx, first_cs, path, first_blob).await? {
+            Some(lines) => lines,
+            None => {
+                let mut lines = match renamed(ctx, first_cs, path).await? {
+                    Some((old, old_lines)) => carry(&line_ops(&old, &prev), &old_lines, first_cs),
+                    None => vec![first_cs; line_count(&prev)],
+                };
+                from_other_parents(ctx, first_cs, path, &prev, &mut lines).await?;
+                lines
+            }
+        },
     };
     ctx.memo.put(cache_key(&first_cs, path), &lines);
     if !from_cache && total == 1 {
@@ -813,8 +838,20 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
         }
         let (data, ops) = ahead.pop_front().expect("batch");
         batch = (PREFETCH_BYTES / data.len().max(1)).clamp(1, 16);
-        lines = carry(&ops, &lines, introduced_by);
-        from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
+        // A version can have the file of the version before (a change of the mode only): git
+        // gives that file to the first parent
+        let exact = if blob != last.1 {
+            same_parent(ctx, introduced_by, path, blob).await?
+        } else {
+            None
+        };
+        match exact {
+            Some(exact) => lines = exact,
+            None => {
+                lines = carry(&ops, &lines, introduced_by);
+                from_other_parents(ctx, introduced_by, path, &data, &mut lines).await?;
+            }
+        }
         // Only now: until the other parents are applied, the lines credit the merge
         ctx.memo.put(cache_key(&introduced_by, path), &lines);
         if i + 1 == total || i % CHECKPOINT_EVERY == 0 {
