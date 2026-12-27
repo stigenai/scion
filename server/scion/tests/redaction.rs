@@ -61,7 +61,10 @@ fn redaction_urls() {
         }
         let expect = ["--read-endpoint", "http://", "https://"];
         for value in [v.clone(), format!("{v}@cn-beijing")] {
-            assert_eq!(fails_safely(scion().args(server).args(["--read-endpoint", &value]), &expect), 2);
+            assert_eq!(
+                fails_safely(scion().args(server).args(["--read-endpoint", &value]), &expect),
+                2
+            );
         }
         let list = format!("http://cache:7090,{v}");
         assert_eq!(
@@ -116,23 +119,42 @@ fn redaction_cache() {
     let (_cache, fields, log) = start(
         "cache",
         &[
-            "--upstream", &upstream, "--upstream", &second, "--advertise-url", "http://me:1", "--peer", &peer1,
-            "--peer", &peer2,
+            "--upstream",
+            &upstream,
+            "--upstream",
+            &second,
+            "--advertise-url",
+            "http://me:1",
+            "--peer",
+            &peer1,
+            "--peer",
+            &peer2,
         ],
     );
     assert!(fields["addr"].is_string(), "{fields}");
-    assert_eq!((&fields["upstreams"], &fields["peers"]), (&2.into(), &2.into()), "{fields}");
+    assert_eq!(
+        (&fields["upstreams"], &fields["peers"]),
+        (&2.into(), &2.into()),
+        "{fields}"
+    );
     assert!(!log.contains(PRE) && !log.contains(POST), "{log}");
 
     let (_cache, fields, _) = start("cache", &["--upstream", &upstream]);
-    assert_eq!((&fields["upstreams"], &fields["peers"]), (&1.into(), &0.into()), "{fields}");
+    assert_eq!(
+        (&fields["upstreams"], &fields["peers"]),
+        (&1.into(), &0.into()),
+        "{fields}"
+    );
 }
 
 #[test]
 fn redaction_cache_errors() {
     let cache = ["cache", "--listen", "127.0.0.1:0", "--upstream"];
     let unreachable = format!("http://u:{PRE}@{POST}@127.0.0.1:1");
-    fails_safely(scion().args(cache).arg(&unreachable), &["cannot reach any upstream", "upstream 1"]);
+    fails_safely(
+        scion().args(cache).arg(&unreachable),
+        &["cannot reach any upstream", "upstream 1"],
+    );
     let invalid = format!("http://u:{PRE}@{POST}@bad host");
     fails_safely(scion().args(cache).arg(&invalid), &["invalid address"]);
 }

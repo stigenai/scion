@@ -462,7 +462,7 @@ impl CacheNode {
                     Some(peer) => match peer.fetch(repo, ids, ctx).await {
                         // 负责的节点不可达：自己回源
                         Err(e) if is_upstream_failure(&e) => {
-                            tracing::warn!(peer = %p, error = %e, "cache peer unavailable; fetching from upstream");
+                            tracing::warn!(peer = %crate::shown(p), error = %e, "cache peer unavailable; fetching from upstream");
                             self.fetch_upstream(repo, ids, ctx).await
                         }
                         r => r,

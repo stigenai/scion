@@ -97,9 +97,18 @@ pub enum CacheError {
     Transport(#[from] tonic::transport::Error),
 }
 
+/// A node URL as logs and errors show it. A URL that can hold a credential is not shown.
+pub(crate) fn shown(url: &str) -> &str {
+    if url.contains(['@', '?', '#']) {
+        "(address hidden)"
+    } else {
+        url
+    }
+}
+
 fn channel(url: &str) -> Result<Channel, CacheError> {
     Ok(Endpoint::from_shared(url.to_owned())
-        .map_err(|e| CacheError::Config(format!("invalid address {url:?}: {e}")))?
+        .map_err(|e| CacheError::Config(format!("invalid address of an upstream or peer: {e}")))?
         .connect_timeout(Duration::from_secs(2))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_while_idle(true)
@@ -110,7 +119,7 @@ fn channel(url: &str) -> Result<Channel, CacheError> {
 /// 从任一上游取 ServerInfo（限额等）。全部不可达时报错。
 async fn upstream_info(channels: &[(String, Channel)]) -> Result<v1::ServerInfo, CacheError> {
     let mut last = String::from("no upstream configured");
-    for (url, ch) in channels {
+    for (n, (_, ch)) in (1..).zip(channels) {
         let req = GetServerInfoRequest {
             client_name: "scion-cache".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
@@ -121,9 +130,9 @@ async fn upstream_info(channels: &[(String, Channel)]) -> Result<v1::ServerInfo,
                 if let Some(info) = r.into_inner().info {
                     return Ok(info);
                 }
-                last = format!("{url}: empty server info");
+                last = format!("upstream {n}: empty server info");
             }
-            Err(e) => last = format!("{url}: {}", e.message()),
+            Err(e) => last = format!("upstream {n}: {}", e.message()),
         }
     }
     Err(CacheError::Upstream(last))
@@ -143,7 +152,7 @@ pub async fn build(config: &CacheConfig) -> Result<(Arc<CacheNode>, v1::ServerIn
     let max_batch = info.limits.map(|l| l.max_batch_objects as usize).unwrap_or(1000).max(1);
     let upstreams: Vec<Arc<dyn Upstream>> = channels
         .iter()
-        .map(|(url, ch)| Arc::new(GrpcUpstream::new(url.clone(), ch.clone(), max_batch)) as Arc<dyn Upstream>)
+        .map(|(url, ch)| Arc::new(GrpcUpstream::new(shown(url).to_owned(), ch.clone(), max_batch)) as Arc<dyn Upstream>)
         .collect();
     let me = config
         .advertise_url
@@ -166,7 +175,7 @@ pub async fn build(config: &CacheConfig) -> Result<(Arc<CacheNode>, v1::ServerIn
         if Some(n) != me.as_ref() {
             peers.insert(
                 n.clone(),
-                Arc::new(GrpcUpstream::new(n.clone(), channel(n)?, max_batch).forwarded()),
+                Arc::new(GrpcUpstream::new(shown(n).to_owned(), channel(n)?, max_batch).forwarded()),
             );
         }
     }
@@ -336,4 +345,15 @@ pub async fn serve_node(
     }
     node.close().await;
     result.map_err(CacheError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redaction_shown() {
+        for url in ["http://u:zq@h:1", "http://h:1?token=zq", "http://h:1#zq"] {
+            assert_eq!(super::shown(url), "(address hidden)");
+        }
+        assert_eq!(super::shown("http://cache:7090"), "http://cache:7090");
+    }
 }

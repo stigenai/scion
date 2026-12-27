@@ -239,7 +239,7 @@ struct ServerArgs {
     max_request_timeout: std::time::Duration,
     /// Read endpoint to recommend to clients (a `scion cache` address), optionally with a region: URL or URL@REGION.
     /// Repeatable; clients pick where to read objects from.
-    #[arg(long = "read-endpoint", value_name = "URL[@REGION]", value_parser = parse_read_endpoint,
+    #[arg(long = "read-endpoint", value_name = "URL[@REGION]", value_parser = ReadEndpointParser,
         env = "SCION_READ_ENDPOINTS", value_delimiter = ',')]
     read_endpoints: Vec<scion_api::ReadEndpoint>,
     /// How often WatchRefs polls the metadata store (the most a land on another node waits to reach subscribers), such as 500ms or 2s.
@@ -354,7 +354,7 @@ impl EventArgs {
                     timeout: std::time::Duration::from_secs(10),
                 })
             }
-            Some(url) => anyhow::bail!("--event-webhook must be an http:// or https:// URL, got {url:?}"),
+            Some(_) => anyhow::bail!("--event-webhook must be an http:// or https:// URL"),
             None => None,
         };
         let nats = self.event_nats.as_ref().map(|url| scion_api::events::NatsConfig {
@@ -378,7 +378,7 @@ impl EventArgs {
                     fail_open: self.pre_land_fail_open,
                 }))
             }
-            Some(url) => anyhow::bail!("--pre-land-webhook must be an http:// or https:// URL, got {url:?}"),
+            Some(_) => anyhow::bail!("--pre-land-webhook must be an http:// or https:// URL"),
             None => Ok(None),
         }
     }
@@ -500,13 +500,33 @@ fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
     }
 }
 
+/// Parses `--read-endpoint`. A plain function does not do: clap quotes the value that it rejects.
+#[derive(Clone)]
+struct ReadEndpointParser;
+
+impl clap::builder::TypedValueParser for ReadEndpointParser {
+    type Value = scion_api::ReadEndpoint;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        parse_read_endpoint(value.to_str().unwrap_or_default()).map_err(|e| {
+            cmd.clone()
+                .error(clap::error::ErrorKind::ValueValidation, format!("--read-endpoint: {e}"))
+        })
+    }
+}
+
 fn parse_read_endpoint(s: &str) -> Result<scion_api::ReadEndpoint, String> {
     let (url, region) = match s.rsplit_once('@') {
         Some((u, r)) => (u.trim(), r.trim()),
         None => (s.trim(), ""),
     };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!("read endpoint must be an http:// or https:// URL, got {url:?}"));
+        return Err("read endpoint must be an http:// or https:// URL".to_owned());
     }
     Ok(scion_api::ReadEndpoint {
         url: url.trim_end_matches('/').to_owned(),
@@ -638,7 +658,7 @@ async fn build_app_with_objects(
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
             Some(scion_land::ClusterConfig::new(url.trim_end_matches('/')))
         }
-        Some(url) => anyhow::bail!("--advertise-url must be an http:// or https:// URL, got {url:?}"),
+        Some(_) => anyhow::bail!("--advertise-url must be an http:// or https:// URL"),
         None => None,
     };
     if cluster.is_some() && args.cluster_secret.as_deref().is_none_or(str::is_empty) {
@@ -814,7 +834,8 @@ async fn run_cache(args: CacheArgs) -> anyhow::Result<()> {
     start_metrics(&args.obs).await?;
     let shutdown = shutdown_signal();
     // 集成测试按这一行解析实际监听地址
-    tracing::info!(%addr, upstreams = ?config.upstreams, peers = ?config.peers,
+    // Counts, not URLs: a URL can hold a password.
+    tracing::info!(%addr, upstreams = config.upstreams.len(), peers = config.peers.len(),
         disk = ?config.storage.disk.as_ref().map(|d| d.dir.display().to_string()), "scion cache listening");
     scion_cache::serve_node(listener, node, info, channels, &config, shutdown).await?;
     tracing::info!("scion cache stopped");
