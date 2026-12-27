@@ -172,6 +172,35 @@ mod tests {
         assert_eq!(count(), before + 1);
     }
 
+    /// The client has sent bytes that the server did not read. A close at once resets the
+    /// connection and drops the unsent end of the response.
+    #[tokio::test]
+    async fn shutdown_delivers_the_last_bytes_when_input_is_unread() {
+        const LEN: usize = 512 << 10;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(4096).expect("receive buffer");
+        let mut client = socket
+            .connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("connect");
+        let (io, _) = listener.accept().await.expect("accept");
+        client.write_all(b"unread").await.expect("client write");
+        let server = tokio::spawn(async move {
+            let mut aged = Aged::new(io, None);
+            aged.write_all(&vec![7u8; LEN]).await.expect("response");
+            aged.shutdown().await.expect("shutdown");
+        });
+        let mut got = Vec::new();
+        client
+            .read_to_end(&mut got)
+            .await
+            .expect("a clean end, not a reset");
+        assert_eq!(got.len(), LEN);
+        drop(client);
+        server.await.expect("server");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn no_age_never_expires() {
         let (a, mut b) = tokio::io::duplex(64);
