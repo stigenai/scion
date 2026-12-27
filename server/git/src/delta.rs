@@ -210,6 +210,34 @@ mod tests {
     use super::*;
     use crate::unpack::apply_delta;
 
+    #[test]
+    fn match_lengths_follow_bytes() {
+        let check = |a: &[u8], b: &[u8]| {
+            for (a, b) in [(a, b), (b, a)] {
+                let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+                assert_eq!(common_prefix_len(a, b), prefix);
+                assert_eq!(common_suffix_len(a, b), suffix);
+            }
+        };
+        let bytes = [0; 18];
+        for len in [0, 7, 8, 9, 15, 16, 17] {
+            let a = &bytes[..len];
+            check(a, a);
+            check(a, &bytes[..len + 1]);
+            for index in 0..len {
+                let mut b = bytes;
+                b[index] = 1;
+                check(a, &b[..len]);
+                check(a, &b[..len + 1]);
+            }
+        }
+        let mut mismatch = [0; 17];
+        mismatch[1] = 1;
+        assert_eq!(common_prefix_len(&bytes[..17], &mismatch), 1);
+        assert_eq!(common_suffix_len(&bytes[..17], &mismatch), 15);
+    }
+
     fn roundtrip(base: &[u8], target: &[u8]) -> Option<usize> {
         let d = delta(base, target)?;
         assert_eq!(apply_delta(base, &d, u64::MAX).expect("apply"), target);
