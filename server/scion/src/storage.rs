@@ -33,7 +33,7 @@ pub fn parse_meta(s: &str) -> anyhow::Result<MetaSpec> {
         _ if s.starts_with("sqlite:") || s.starts_with("postgres://") || s.starts_with("postgresql://") => {
             Ok(MetaSpec::Url(s.to_owned()))
         }
-        _ => bail!("unsupported --meta {s:?}; expected mem, sqlite://PATH or postgres://…"),
+        _ => bail!("unsupported --meta value; expected mem, sqlite://PATH or postgres://…"),
     }
 }
 
@@ -186,14 +186,24 @@ pub async fn open_objects(
     Ok((meta_store, blob_store, objects))
 }
 
+/// The part after the password in a PostgreSQL URL, without query and fragment; `None` when unsure.
+fn postgres_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let (head, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    if tail.contains('@') {
+        return None;
+    }
+    head.rsplit_once('@').map(|(_, host)| host)
+}
+
 /// 用于日志：不暴露 URL 中的密码。
 pub fn describe(meta: &MetaSpec, blobs: &BlobSpec) -> String {
     let m = match meta {
         MetaSpec::Mem => "mem".to_owned(),
         MetaSpec::Url(u) if u.starts_with("sqlite:") => u.clone(),
-        MetaSpec::Url(u) => u
-            .split_once('@')
-            .map_or_else(|| "postgres".to_owned(), |(_, host)| format!("postgres://…@{host}")),
+        MetaSpec::Url(u) => {
+            postgres_host(u).map_or_else(|| "postgres".to_owned(), |host| format!("postgres://…@{host}"))
+        }
     };
     let b = match blobs {
         BlobSpec::Mem => "mem".to_owned(),

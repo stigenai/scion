@@ -210,11 +210,13 @@ pub(crate) fn token_from_row(row: TokenRow) -> Result<scion_store::TokenRecord> 
     })
 }
 
-pub(crate) fn redact_url(url: &str) -> String {
+// ponytail: no production caller; only its test uses it. Delete both when the test can go.
+#[cfg(test)]
+fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let Some((userinfo, host)) = rest.split_once('@') else {
+    let Some((userinfo, host)) = rest.rsplit_once('@') else {
         return url.to_string();
     };
     match userinfo.split_once(':') {

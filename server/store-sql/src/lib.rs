@@ -39,10 +39,10 @@ impl Backend {
         } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             Ok(Backend::Postgres)
         } else {
-            Err(Error::Backend(format!(
-                "unsupported metastore url {:?}; expected sqlite:… or postgres://…",
-                common::redact_url(url)
-            )))
+            // The URL is not part of the message: it can hold a password.
+            Err(Error::Backend(
+                "unsupported metastore url; expected sqlite:… or postgres://…".into(),
+            ))
         }
     }
 }
@@ -73,7 +73,10 @@ mod tests {
             "u:zqpre@zqpost@h?password=zqquery",
         ] {
             let err = Backend::from_url(url).expect_err("unsupported").to_string();
-            assert!(err.contains("unsupported metastore url") && err.contains("postgres://"), "{err}");
+            assert!(
+                err.contains("unsupported metastore url") && err.contains("postgres://"),
+                "{err}"
+            );
             assert!(!err.contains("zq"), "{err}");
         }
     }
