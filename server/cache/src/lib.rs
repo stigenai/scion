@@ -97,9 +97,11 @@ pub enum CacheError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// A node URL as logs and errors show it. A URL that can hold a credential is not shown.
+/// A node URL as logs and errors show it. A URL that can hold a credential (userinfo, query,
+/// fragment or path) is not shown.
 pub(crate) fn shown(url: &str) -> &str {
-    if url.contains(['@', '?', '#']) {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if url.contains(['@', '?', '#']) || rest.trim_end_matches('/').contains('/') {
         "(address hidden)"
     } else {
         url
@@ -351,9 +353,17 @@ pub async fn serve_node(
 mod tests {
     #[test]
     fn redaction_shown() {
-        for url in ["http://u:zq@h:1", "http://h:1?token=zq", "http://h:1#zq"] {
+        for url in [
+            "http://u:zq@h:1",
+            "http://h:1?token=zq",
+            "http://h:1#zq",
+            "http://h:1/zq",
+            "h:1/zq/",
+        ] {
             assert_eq!(super::shown(url), "(address hidden)");
         }
-        assert_eq!(super::shown("http://cache:7090"), "http://cache:7090");
+        for url in ["http://cache:7090", "http://cache:7090/", "cache:7090"] {
+            assert_eq!(super::shown(url), url);
+        }
     }
 }

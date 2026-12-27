@@ -516,10 +516,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn redaction_upstream_name() {
         let channel = tonic::transport::Endpoint::from_static("http://h:1").connect_lazy();
-        let up = GrpcUpstream::new("http://u:zq@h:1", channel.clone(), 1);
-        assert_eq!(up.name(), "(address hidden)");
-        let up = GrpcUpstream::new("http://cache:7090", channel, 1).forwarded();
-        assert_eq!(up.name(), "http://cache:7090");
+        for url in ["http://u:zq@h:1", "http://cache:7090/token/zqpath"] {
+            let up = GrpcUpstream::new(url, channel.clone(), 1);
+            assert_eq!(up.name(), "(address hidden)");
+            let peer = GrpcUpstream::new(url, channel.clone(), 1).forwarded();
+            assert_eq!(peer.name(), "(address hidden)");
+        }
+        for url in ["http://cache:7090", "http://cache:7090/"] {
+            let up = GrpcUpstream::new(url, channel.clone(), 1);
+            assert_eq!(up.name(), url);
+            let peer = GrpcUpstream::new(url, channel.clone(), 1).forwarded();
+            assert_eq!(peer.name(), url);
+        }
     }
 
     #[test]
