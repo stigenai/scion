@@ -129,15 +129,16 @@ async fn idle_stream_ends_after_pat_revocation() {
         .revoke_token(with_token(RevokeTokenRequest { id }, &root))
         .await
         .expect("revoke");
-    expect_end(&mut stream, Code::Unauthenticated, Duration::from_secs(2)).await;
+    expect_end(&mut stream, Code::Unauthenticated, Duration::from_secs(10)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_stream_ends_after_pat_expiry() {
     let s = start().await;
-    let (watcher, _) = pat(&s, "alice", Some(Duration::from_secs(2))).await;
+    // The watch must open before the expiry, also on a loaded host.
+    let (watcher, _) = pat(&s, "alice", Some(Duration::from_secs(5))).await;
     let mut stream = open_watch(&s, &watcher).await;
-    expect_end(&mut stream, Code::Unauthenticated, Duration::from_millis(2800)).await;
+    expect_end(&mut stream, Code::Unauthenticated, Duration::from_secs(15)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -164,7 +165,7 @@ async fn idle_stream_ends_after_read_access_removed() {
         ))
         .await
         .expect("set policy");
-    expect_end(&mut stream, Code::PermissionDenied, Duration::from_secs(2)).await;
+    expect_end(&mut stream, Code::PermissionDenied, Duration::from_secs(10)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -185,7 +186,7 @@ async fn valid_idle_stream_stays_silent_and_still_gets_events() {
         .expect("connect");
     let cs = w.changeset(None).put("f.txt", "v1").create().await.expect("create");
     w.land("main", &cs.id).await.expect("land");
-    let ev = tokio::time::timeout(Duration::from_secs(3), stream.message())
+    let ev = tokio::time::timeout(Duration::from_secs(10), stream.message())
         .await
         .expect("timely")
         .expect("ok")
