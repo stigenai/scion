@@ -24,7 +24,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut off = 0;
-    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
         if ca != cb {
             return off + ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
         }
@@ -39,7 +39,13 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     let a = &a[a.len() - n..];
     let b = &b[b.len() - n..];
     let mut matched = 0;
-    for (ca, cb) in a.rchunks_exact(8).zip(b.rchunks_exact(8)) {
+    for (ca, cb) in a
+        .as_rchunks::<8>()
+        .1
+        .iter()
+        .rev()
+        .zip(b.as_rchunks::<8>().1.iter().rev())
+    {
         if ca != cb {
             return matched + ca.iter().rev().zip(cb.iter().rev()).take_while(|(x, y)| x == y).count();
         }
