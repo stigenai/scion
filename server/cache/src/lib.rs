@@ -152,7 +152,7 @@ pub async fn build(config: &CacheConfig) -> Result<(Arc<CacheNode>, v1::ServerIn
     let max_batch = info.limits.map(|l| l.max_batch_objects as usize).unwrap_or(1000).max(1);
     let upstreams: Vec<Arc<dyn Upstream>> = channels
         .iter()
-        .map(|(url, ch)| Arc::new(GrpcUpstream::new(shown(url).to_owned(), ch.clone(), max_batch)) as Arc<dyn Upstream>)
+        .map(|(url, ch)| Arc::new(GrpcUpstream::new(url.clone(), ch.clone(), max_batch)) as Arc<dyn Upstream>)
         .collect();
     let me = config
         .advertise_url
@@ -175,7 +175,7 @@ pub async fn build(config: &CacheConfig) -> Result<(Arc<CacheNode>, v1::ServerIn
         if Some(n) != me.as_ref() {
             peers.insert(
                 n.clone(),
-                Arc::new(GrpcUpstream::new(shown(n).to_owned(), channel(n)?, max_batch).forwarded()),
+                Arc::new(GrpcUpstream::new(n.clone(), channel(n)?, max_batch).forwarded()),
             );
         }
     }

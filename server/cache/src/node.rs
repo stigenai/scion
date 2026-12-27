@@ -462,7 +462,7 @@ impl CacheNode {
                     Some(peer) => match peer.fetch(repo, ids, ctx).await {
                         // 负责的节点不可达：自己回源
                         Err(e) if is_upstream_failure(&e) => {
-                            tracing::warn!(peer = %crate::shown(p), error = %e, "cache peer unavailable; fetching from upstream");
+                            tracing::warn!(peer = %peer.name(), error = %e, "cache peer unavailable; fetching from upstream");
                             self.fetch_upstream(repo, ids, ctx).await
                         }
                         r => r,
@@ -540,6 +540,44 @@ mod tests {
 
     async fn single(f: &Arc<Fake>) -> CacheNode {
         CacheNode::new(store().await, Ring::new(Vec::new()), None, HashMap::new(), pool(f))
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn redaction_peer_warning() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let url = "http://u:zq@peer:1";
+        let down = Fake::new("peer-name", &[]).script(vec![Err(Status::unavailable("down"))]);
+        let peers = HashMap::from([(url.to_owned(), Arc::new(down) as Arc<dyn Upstream>)]);
+        let up = Arc::new(Fake::new("l3", &[A]));
+        let node = CacheNode::new(store().await, Ring::new(vec![url.to_owned()]), None, peers, pool(&up));
+        node.get_many("r", &[id(A)], &RequestCtx::default(), false)
+            .await
+            .expect("falls back to the upstream");
+
+        let text = String::from_utf8(log.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            text.contains("cache peer unavailable") && text.contains("peer-name"),
+            "{text}"
+        );
+        assert!(!text.contains("zq"), "{text}");
     }
 
     #[tokio::test]

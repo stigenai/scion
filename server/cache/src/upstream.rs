@@ -104,7 +104,7 @@ pub struct GrpcUpstream {
 impl GrpcUpstream {
     pub fn new(name: impl Into<String>, channel: Channel, max_batch: usize) -> Self {
         Self {
-            name: name.into(),
+            name: crate::shown(&name.into()).to_owned(),
             channel,
             max_batch: max_batch.max(1),
             forwarded: false,
@@ -512,6 +512,15 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
+
+    #[tokio::test]
+    async fn redaction_upstream_name() {
+        let channel = tonic::transport::Endpoint::from_static("http://h:1").connect_lazy();
+        let up = GrpcUpstream::new("http://u:zq@h:1", channel.clone(), 1);
+        assert_eq!(up.name(), "(address hidden)");
+        let up = GrpcUpstream::new("http://cache:7090", channel, 1).forwarded();
+        assert_eq!(up.name(), "http://cache:7090");
+    }
 
     #[test]
     fn request_ctx_forwards_identity_trace_and_deadline() {
