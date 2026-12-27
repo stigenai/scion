@@ -368,7 +368,7 @@ pub async fn changesets_and_refs<S: MetaStore + ?Sized>(s: &S) {
     for (repo, id) in [("cs/b", high), ("cs/a", adjacent)] {
         s.put_changeset(repo, &ChangesetRecord { id, ..root.clone() })
             .await
-            .unwrap();
+            .expect("changeset store");
     }
     assert_eq!(s.changeset_ids_in_range("cs/a", &low, &high).await, Ok(vec![]));
     s.put_changeset(
@@ -379,7 +379,7 @@ pub async fn changesets_and_refs<S: MetaStore + ?Sized>(s: &S) {
         },
     )
     .await
-    .unwrap();
+    .expect("changeset store");
     assert_eq!(s.changeset_ids_in_range("cs/a", &low, &high).await, Ok(vec![low]));
     s.put_changeset(
         "cs/a",
@@ -389,14 +389,14 @@ pub async fn changesets_and_refs<S: MetaStore + ?Sized>(s: &S) {
         },
     )
     .await
-    .unwrap();
-    let mut ids = s.changeset_ids_in_range("cs/a", &low, &high).await.unwrap();
+    .expect("changeset store");
+    let mut ids = s.changeset_ids_in_range("cs/a", &low, &high).await.expect("changeset store");
     ids.sort_unstable();
     assert_eq!(ids, [low, high]);
     s.put_changeset("cs/a", &ChangesetRecord { id: middle, ..root })
         .await
-        .unwrap();
-    let ids = s.changeset_ids_in_range("cs/a", &low, &high).await.unwrap();
+        .expect("changeset store");
+    let ids = s.changeset_ids_in_range("cs/a", &low, &high).await.expect("changeset store");
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
     for id in [low, middle, high] {

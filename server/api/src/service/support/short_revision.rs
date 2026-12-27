@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 use scion_store::{MemStore, RefExpect};
 use tonic::Code;
