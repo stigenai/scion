@@ -138,6 +138,11 @@ fn redaction_cache() {
         "{fields}"
     );
     assert!(!log.contains(PRE) && !log.contains(POST), "{log}");
+    // The first upstream has no marker, so look for each complete URL too.
+    let event = fields.to_string();
+    for url in [&upstream, &second, &peer1, &peer2] {
+        assert!(!event.contains(url.as_str()), "{event}");
+    }
 
     let (_cache, fields, _) = start("cache", &["--upstream", &upstream]);
     assert_eq!(
