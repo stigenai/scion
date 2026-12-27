@@ -1234,6 +1234,87 @@ pub(crate) mod tests {
         assert_eq!(r.blame(b, "f").await.expect("blame").lines, vec![a, b]);
     }
 
+    /// Base repository of the merge credit tests: a, then main, side, side2 and p2, each a
+    /// child of a.
+    async fn forks(indexed: bool) -> (Repo, [ObjectId; 5]) {
+        let mut r = Repo::with_index(indexed).await;
+        let a = r.commit(&[], &[("f", Some("base\n"))]).await;
+        let main = r.commit(&[a], &[("f", Some("base\nx\n"))]).await;
+        let side = r.commit(&[a], &[("f", Some("base\nx\ny\n"))]).await;
+        let side2 = r.commit(&[a], &[("f", Some("base\nx\ny\n"))]).await;
+        let p2 = r.commit(&[a], &[("f", Some("base\nx\n"))]).await;
+        (r, [a, main, side, side2, p2])
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_takes_the_exact_file_of_another_parent_keeps_all_its_blame_merge() {
+        for indexed in [true, false] {
+            let (mut r, [a, main, side, ..]) = forks(indexed).await;
+            let m = r.commit(&[main, side], &[("f", Some("base\nx\ny\n"))]).await;
+            assert_eq!(r.blame(m, "f").await.expect("blame").lines, vec![a, side, side]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_takes_the_exact_file_of_another_parent_keeps_all_its_blame_first_equal() {
+        for indexed in [true, false] {
+            let (mut r, [a, main, side, side2, _]) = forks(indexed).await;
+            let m = r.commit(&[main, side, side2], &[("f", Some("base\nx\ny\n"))]).await;
+            assert_eq!(r.blame(m, "f").await.expect("blame").lines, vec![a, side, side]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_takes_the_exact_file_of_another_parent_keeps_all_its_blame_later_parent() {
+        for indexed in [true, false] {
+            let (mut r, [a, _, side, _, p2]) = forks(indexed).await;
+            let m = r.commit(&[a, p2, side], &[("f", Some("base\nx\ny\n"))]).await;
+            assert_eq!(r.blame(m, "f").await.expect("blame").lines, vec![a, side, side]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exact_parent_wins_over_a_rename() {
+        for indexed in [true, false] {
+            let mut r = Repo::with_index(indexed).await;
+            let a = r.commit(&[], &[("g", Some("g"))]).await;
+            let oa = r.commit(&[a], &[("old", Some("1\n2\n3\n"))]).await;
+            let omain = r.commit(&[oa], &[("g", Some("main"))]).await;
+            let oside = r.commit(&[a], &[("new", Some("1\n2\n3\n"))]).await;
+            let m = r
+                .commit(&[omain, oside], &[("old", None), ("new", Some("1\n2\n3\n"))])
+                .await;
+            assert_eq!(r.blame(m, "new").await.expect("blame").lines, vec![oside; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exact_parent_does_not_change_other_merges() {
+        for indexed in [true, false] {
+            let (mut r, [a, main, side, _, p2]) = forks(indexed).await;
+            // A change of the file mode only lists the file with the content of the first parent
+            let mode = r.commit(&[main, p2], &[("f", Some("base\nx\n"))]).await;
+            assert_eq!(r.blame(mode, "f").await.expect("blame").lines, vec![a, main]);
+            let first = r.commit(&[side, main], &[("f", Some("base\nx\ny\n"))]).await;
+            assert_eq!(r.blame(first, "f").await.expect("blame").lines, vec![a, side, side]);
+            let own = r.commit(&[main, side], &[("f", Some("base\nx\ny\nz\n"))]).await;
+            assert_eq!(r.blame(own, "f").await.expect("blame").lines, vec![a, main, side, own]);
+        }
+    }
+
+    #[tokio::test]
+    async fn results_of_an_older_version_are_not_used() {
+        for indexed in [true, false] {
+            let (mut r, [a, main, side, ..]) = forks(indexed).await;
+            let m = r.commit(&[main, side], &[("f", Some("base\nx\ny\n"))]).await;
+            r.store
+                .put_derived(REPO, BLAME_KIND, 4, &cache_key(&m, "f"), &encode(&[main; 3]))
+                .await
+                .expect("put");
+            assert_eq!(r.blame(m, "f").await.expect("blame").lines, vec![a, side, side]);
+        }
+    }
+
     #[test]
     fn encode_decode_roundtrip() {
         let (x, y) = (ObjectId::of_blob(b"x"), ObjectId::of_blob(b"y"));
