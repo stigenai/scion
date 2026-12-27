@@ -606,7 +606,7 @@ SDK、工作副本、daemon 和 CLI 的完整设计见 [`rust-client-architectur
 > - **PathHistory 索引**：创建提交时记录 delta 中的每个路径（`path_changes` 表），按路径过滤的 log 与 blame 从索引取候选提交，不逐个解码提交对象。
 > - **第一父提交链跳表**：提交记录带 `fp_depth` 与 `fp_jump`（Myers skew-binary 单指针跳表），O(log n) 找到链上任意深度的祖先；`is_ancestor` 先走这条快速路径，blame 用它判断候选是否在链上。
 > - **提交记录缓存**：记录不可变，服务端用 `CachedMeta` 在进程内缓存并在启动时后台预热（10 万条约 0.5 秒）；遍历历史时按代数批量预取，缓存未命中也不会逐条查库。
-> - **blame 缓存**：派生数据只存最终版本和每 32 个版本一个检查点，再次 blame 只算增量；沿第一父提交链追溯，经由合并进来的改动归到合并提交。
+> - **blame 缓存**：派生数据只存最终版本和每 32 个版本一个检查点，再次 blame 只算增量；沿第一父提交链追溯；合并处，若文件与另一父提交的完全相同则沿用该父提交的归属，否则只有另一父提交才有的行沿用该父提交的归属，任何父提交都没有的行归到合并提交。
 > - **blame 缓存查询批量化**：最新版本单独查一次（重复查询的常见情况），其余版本每 64 个一次 `get_derived_many`，避免远端数据库上逐版本往返。
 > - **GitSha 索引**：导入的提交带扩展字段 `git.sha1`，创建提交时写入派生数据 `git-sha1`；`ResolveRevision` 依次按提交 id、ref、git sha 解析，`GetDerived` 可查询 git sha 与代数。
 > - **查询 RPC**：Log、IsAncestor、MergeBase、Diff（服务端流，每批 500 个条目）、Blame、ResolveRevision、Stat、GetDerived，均在 `GetServerInfo` 中以特性声明。
