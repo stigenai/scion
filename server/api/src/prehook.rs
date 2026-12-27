@@ -242,7 +242,7 @@ impl PreLand {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("POST {}: {e}", self.cfg.url))?;
+            .map_err(|e| format!("POST pre-land webhook: {}", e.without_url()))?;
         let status = resp.status().as_u16();
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
         verdict(status, &bytes, truncated)

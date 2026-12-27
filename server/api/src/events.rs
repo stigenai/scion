@@ -249,11 +249,15 @@ impl Sink for WebhookSink {
         if let Some(secret) = &self.secret {
             req = req.header("X-Scion-Signature-256", signature(secret, body));
         }
-        let resp = req.send().await.map_err(|e| format!("POST {}: {e}", self.url))?;
+        // The URL is not part of the message: its path and query can hold a token.
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST webhook: {}", e.without_url()))?;
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(format!("POST {}: HTTP {}", self.url, resp.status()))
+            Err(format!("POST webhook: HTTP {}", resp.status()))
         }
     }
 }
@@ -290,7 +294,7 @@ impl Sink for NatsSink {
         if js.is_none() {
             let client = async_nats::connect(&self.url)
                 .await
-                .map_err(|e| format!("connect {}: {e}", self.url))?;
+                .map_err(|e| format!("connect to NATS: {e}"))?;
             *js = Some(async_nats::jetstream::new(client));
         }
         let Some(ctx) = js.as_ref() else {
