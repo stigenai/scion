@@ -244,7 +244,10 @@ impl PreLand {
             .await
             .map_err(|e| format!("POST pre-land webhook: {}", e.without_url()))?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("read pre-land webhook response: {}", e.without_url()))?;
         verdict(status, &bytes, truncated)
     }
 
@@ -493,10 +496,7 @@ mod tests {
     #[tokio::test]
     async fn redaction_pre_land_body_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!(
-            "http://{}/zqpath?token=zqquery",
-            listener.local_addr().expect("addr")
-        );
+        let url = format!("http://{}/zqpath?token=zqquery", listener.local_addr().expect("addr"));
         // 响应头声明的长度大于实际响应体，随后断开：读响应体失败
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
@@ -509,7 +509,10 @@ mod tests {
         let tip = commit(&store, vec![], "a.txt").await;
         let h = pre(&store, &url, false);
         let err = h.ask(b"{}".to_vec(), false).await.expect_err("short body");
-        assert!(err.contains("read pre-land webhook response") && !err.contains("zq"), "{err}");
+        assert!(
+            err.contains("read pre-land webhook response") && !err.contains("zq"),
+            "{err}"
+        );
         let status = h
             .check(&Principal::anonymous(), "r", "main", tip)
             .await
