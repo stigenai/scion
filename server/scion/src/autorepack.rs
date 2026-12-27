@@ -663,14 +663,20 @@ mod tests {
             full_every: Duration::ZERO,
         };
         spawn(meta, objects, s);
-        // 5ms * (1 + 2 + 4 + 8 + 16) = 155ms covers 5 backed-off failures; wait 350ms to confirm
-        // autorepack stops retrying instead of looping every 5ms.
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while attempts.load(Ordering::SeqCst) < 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("5 attempts");
+        // A loop that does not stop tries again after 5ms * 32 = 160ms.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         server.abort();
-        let n = attempts.load(Ordering::SeqCst);
-        assert!(
-            (1..=5).contains(&n),
-            "autorepack must stop after bounded retries instead of looping forever (got {n} attempts)"
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            5,
+            "autorepack must stop after bounded retries instead of looping forever"
         );
     }
 
