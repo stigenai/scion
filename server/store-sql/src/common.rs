@@ -400,6 +400,11 @@ mod tests {
     }
 
     #[test]
+    fn redaction_redact_url() {
+        assert_eq!(redact_url("postgres://u:pw@zq@h/db"), "postgres://u:***@h/db");
+    }
+
+    #[test]
     fn backend_error_is_short() {
         let e = backend("ctx", sqlx::Error::PoolTimedOut);
         assert_eq!(e, Error::Backend("ctx: connection pool timed out".into()));
