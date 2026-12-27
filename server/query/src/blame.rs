@@ -1339,6 +1339,38 @@ pub(crate) mod tests {
         }
     }
 
+    // In the two tests below, the merge drops a line. So the first parent can credit all lines
+    // without the later parent, and only the exact file check reads that parent.
+
+    #[tokio::test]
+    async fn an_unreadable_later_parent_fails_the_blame() {
+        for indexed in [true, false] {
+            let mut r = Repo::with_index(indexed).await;
+            let a = r.commit(&[], &[("f", Some("base\n"))]).await;
+            let main = r.commit(&[a], &[("f", Some("base\nx\n"))]).await;
+            let p = r.commit(&[a], &[("g", Some("g"))]).await;
+            let m = r.commit(&[main, p], &[("f", Some("base\n"))]).await;
+            let record = r.store.get_changeset(REPO, &p).await.expect("ok").expect("p");
+            r.store.delete(&record.root_tree).await.expect("delete");
+            r.blame(m, "f").await.expect_err("the tree of p is missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_blame_of_an_exact_later_parent_fails_the_blame() {
+        for indexed in [true, false] {
+            let mut r = Repo::with_index(indexed).await;
+            let a = r.commit(&[], &[("f", Some("base\n"))]).await;
+            let main = r.commit(&[a], &[("f", Some("base\nx\n"))]).await;
+            let old = r.commit(&[a], &[("f", Some("old\n"))]).await;
+            let p = r.commit(&[old], &[("f", Some("base\n"))]).await;
+            let m = r.commit(&[main, p], &[("f", Some("base\n"))]).await;
+            r.store.delete(&ObjectId::of_blob(b"old\n")).await.expect("delete");
+            let err = r.blame(m, "f").await.expect_err("a version of p is missing");
+            assert!(matches!(err, QueryError::Corrupt(..)), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn results_of_an_older_version_are_not_used() {
         for indexed in [true, false] {
