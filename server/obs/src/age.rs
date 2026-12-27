@@ -196,11 +196,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_waits_no_longer_than_the_linger_for_a_peer_that_stays() {
-        let (a, _b) = tokio::io::duplex(64);
+        let (a, mut b) = tokio::io::duplex(64);
         let mut aged = Aged::new(a, None);
         let start = tokio::time::Instant::now();
-        aged.shutdown().await.expect("shutdown");
-        assert_eq!(start.elapsed(), LINGER);
+        let mut buf = [0u8; 1];
+        let (shutdown, (read, end_seen)) =
+            tokio::join!(aged.shutdown(), async { (b.read(&mut buf).await, start.elapsed()) });
+        shutdown.expect("shutdown");
+        assert_eq!(read.expect("peer read"), 0);
+        assert_eq!(end_seen, Duration::ZERO, "the write side closes before the wait");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     /// The peer never stops, so this test needs the real clock.
@@ -255,7 +260,8 @@ mod tests {
             .await
             .expect("connect");
         let (io, _) = listener.accept().await.expect("accept");
-        client.write_all(b"unread").await.expect("client write");
+        // More than one read of the discard buffer.
+        client.write_all(&[0u8; 8192]).await.expect("client write");
         let server = tokio::spawn(async move {
             let mut aged = Aged::new(io, None);
             aged.write_all(&vec![7u8; LEN]).await.expect("response");
