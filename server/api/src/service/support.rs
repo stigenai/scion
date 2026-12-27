@@ -151,7 +151,7 @@ async fn resolve_base(meta: &dyn MetaStore, repo: &str, revision: &str) -> Resul
 }
 
 fn changeset_prefix_bounds(revision: &str) -> Option<(ObjectId, ObjectId)> {
-    if !(3..66).contains(&revision.len()) || !revision.starts_with("c1") {
+    if !(12..66).contains(&revision.len()) || !revision.starts_with("c1") {
         return None;
     }
     Some((
