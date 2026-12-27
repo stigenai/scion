@@ -253,6 +253,34 @@ mod tests {
     }
 
     #[test]
+    fn redaction_describe() {
+        for scheme in ["postgres", "postgresql"] {
+            let describe = |rest: &str| {
+                let d = describe(&MetaSpec::Url(format!("{scheme}://{rest}")), &BlobSpec::Mem);
+                assert!(!d.contains("zq"), "{rest}: {d}");
+                d
+            };
+            for password in ["zqpre", "zqpre@zqpost", "zqpre%40zqpost"] {
+                for query in ["", "?password=zqquery", "#zqfragment"] {
+                    assert_eq!(
+                        describe(&format!("u:{password}@db:5432/scion{query}")),
+                        "meta=postgres://…@db:5432/scion blobs=mem"
+                    );
+                }
+            }
+            // Ambiguous: an `@` after the first `?` or `#` can be the end of a password.
+            for rest in [
+                "u:zqpre@zqpost?zqmore@db/scion",
+                "u:zqpre@zqpost#zqmore@db/scion",
+                "db/scion?user=u&password=zqpre@zqpost",
+                "u:zqpre",
+            ] {
+                assert_eq!(describe(rest), "meta=postgres blobs=mem", "{rest}");
+            }
+        }
+    }
+
+    #[test]
     fn parse_meta_cases() {
         assert_eq!(parse_meta("mem").expect("ok"), MetaSpec::Mem);
         assert_eq!(

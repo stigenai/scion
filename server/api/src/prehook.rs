@@ -482,6 +482,14 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn redaction_pre_land_error() {
+        let store = Arc::new(MemStore::new());
+        let down = pre(&store, "http://u:zqpre@127.0.0.1:1/zqpath?token=zqquery", false);
+        let err = down.ask(b"{}".to_vec(), false).await.expect_err("unreachable");
+        assert!(err.contains("POST pre-land webhook") && !err.contains("zq"), "{err}");
+    }
+
     #[test]
     fn verdicts_from_status_and_body() {
         assert_eq!(verdict(204, b"", false), Ok(Verdict::Allow));

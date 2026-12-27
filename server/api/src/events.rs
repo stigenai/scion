@@ -546,6 +546,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redaction_sinks() {
+        let webhook = |url: String| {
+            WebhookSink::new(&WebhookConfig {
+                url,
+                secret: None,
+                timeout: Duration::from_secs(5),
+            })
+            .expect("sink")
+        };
+        let (ok_url, _) = hook_server(vec![500]).await;
+        let status = webhook(format!("{ok_url}/zqpath?token=zqquery"));
+        let down = webhook("http://u:zqpre@127.0.0.1:1/zqpath?token=zqquery".into());
+        let nats = NatsSink::new(&NatsConfig {
+            url: "nats://u:zqpre@zqpost@127.0.0.1:1".into(),
+            subject_prefix: "s".into(),
+        });
+        for (sink, expect) in [
+            (&status as &dyn Sink, "HTTP 500"),
+            (&down, "POST webhook"),
+            (&nats, "connect to NATS"),
+        ] {
+            let err = sink.deliver("ref.created", 1, b"{}").await.expect_err("fails");
+            assert!(err.contains(expect) && !err.contains("zq"), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn delivers_in_order_with_commit_details_and_retries() {
         let store = Arc::new(MemStore::new());
         store.create_repo("r").await.expect("repo");

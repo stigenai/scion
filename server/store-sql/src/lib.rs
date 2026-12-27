@@ -66,6 +66,18 @@ mod tests {
         assert!(!err.to_string().contains("hunter2"));
     }
 
+    #[test]
+    fn redaction_meta() {
+        for url in [
+            "cockroach://u:zqpre@zqpost@h/db?password=zqquery",
+            "u:zqpre@zqpost@h?password=zqquery",
+        ] {
+            let err = Backend::from_url(url).expect_err("unsupported").to_string();
+            assert!(err.contains("unsupported metastore url") && err.contains("postgres://"), "{err}");
+            assert!(!err.contains("zq"), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn connect_dispatches_to_sqlite() {
         let dir = tempfile::tempdir().expect("tempdir");
