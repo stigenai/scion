@@ -490,6 +490,34 @@ mod tests {
         assert!(err.contains("POST pre-land webhook") && !err.contains("zq"), "{err}");
     }
 
+    #[tokio::test]
+    async fn redaction_pre_land_body_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "http://{}/zqpath?token=zqquery",
+            listener.local_addr().expect("addr")
+        );
+        // 响应头声明的长度大于实际响应体，随后断开：读响应体失败
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.read(&mut [0u8; 8192]).await;
+                let _ = s.write_all(b"HTTP/1.1 200 X\r\ncontent-length: 100\r\n\r\nabc").await;
+            }
+        });
+        let store = Arc::new(MemStore::new());
+        store.create_repo("r").await.expect("repo");
+        let tip = commit(&store, vec![], "a.txt").await;
+        let h = pre(&store, &url, false);
+        let err = h.ask(b"{}".to_vec(), false).await.expect_err("short body");
+        assert!(err.contains("read pre-land webhook response") && !err.contains("zq"), "{err}");
+        let status = h
+            .check(&Principal::anonymous(), "r", "main", tip)
+            .await
+            .expect_err("unavailable");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(!status.message().contains("zq"), "{status:?}");
+    }
+
     #[test]
     fn verdicts_from_status_and_body() {
         assert_eq!(verdict(204, b"", false), Ok(Verdict::Allow));
