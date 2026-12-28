@@ -553,4 +553,16 @@ mod tests {
         let s = merge_conflict(&id, &[]);
         assert_eq!(info(&s).2["count"], "0");
     }
+
+    #[test]
+    fn redaction_not_leader() {
+        let s = from_land(scion_land::LandError::NotLeader {
+            leader: "http://u:zqpw@h:1/zqpath".into(),
+        });
+        let (reason, _, md) = info(&s);
+        assert_eq!((s.code(), reason.as_str()), (Code::Unavailable, "LAND_CONTENTION"));
+        assert_eq!(md["leader"], "(address hidden)");
+        let details = format!("{:?}", s.get_error_details().error_info());
+        assert!(!details.contains("zq"), "{details}");
+    }
 }

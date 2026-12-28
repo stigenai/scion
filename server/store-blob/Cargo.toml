@@ -26,6 +26,7 @@ zstd = "0.13"
 scion-store = { workspace = true, features = ["testsuite"] }
 tempfile.workspace = true
 tokio.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
