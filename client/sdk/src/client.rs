@@ -603,14 +603,19 @@ impl Client {
     pub async fn missing_objects(&self, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
         let repo = self.repo()?;
         let batch = self.server_info().limits.max_batch_objects as usize;
-        let mut svc = ObjectServiceClient::new(self.channel.clone());
         let mut missing = Vec::new();
         for chunk in ids.chunks(batch) {
             let req = HasObjectsRequest {
                 repo: repo.clone(),
                 ids: chunk.iter().map(|id| Bytes::copy_from_slice(&id.to_bytes())).collect(),
             };
-            let resp = svc.has_objects(self.request(req)?).await?.into_inner();
+            let resp = crate::ops::repeat(Error::is_connection_lost, || async {
+                Ok(ObjectServiceClient::new(self.channel.clone())
+                    .has_objects(self.request(req.clone())?)
+                    .await?
+                    .into_inner())
+            })
+            .await?;
             for raw in resp.missing_ids {
                 missing.push(
                     ObjectId::from_bytes(&raw)

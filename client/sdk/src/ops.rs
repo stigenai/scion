@@ -135,7 +135,8 @@ pub(crate) fn mode_from(m: i32) -> Result<EntryMode> {
     }
 }
 
-/// 一次合入在可重试错误下的最多尝试次数（同一个 request id）。
+/// The maximum number of attempts for one call on the land path: resolve a ref, find missing
+/// objects, upload, create a changeset, land.
 pub const LAND_ATTEMPTS: u32 = 3;
 
 fn landed_from(resp: &LandResponse) -> Result<Landed> {
@@ -158,6 +159,24 @@ fn landed_from(resp: &LandResponse) -> Result<Landed> {
         landed: list(&resp.landed)?,
         previously_landed: list(&resp.previously_landed)?,
     })
+}
+
+/// Runs `call` at most [`LAND_ATTEMPTS`] times, while `again` accepts the error. The call must be
+/// safe to repeat.
+pub(crate) async fn repeat<T, F>(again: fn(&Error) -> bool, call: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(e) if attempt < LAND_ATTEMPTS && again(&e) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+                attempt += 1;
+            }
+            done => return done,
+        }
+    }
 }
 
 fn request_id() -> String {
@@ -217,8 +236,14 @@ impl Client {
             }
             msgs.extend(upload_messages(&repo, id, data, chunk));
         }
-        let mut svc = WriteServiceClient::new(self.channel.clone());
-        svc.upload_blobs(self.request(tokio_stream::iter(msgs))?).await?;
+        repeat(Error::is_connection_lost, || async {
+            let msgs = tokio_stream::iter(msgs.clone());
+            WriteServiceClient::new(self.channel.clone())
+                .upload_blobs(self.request(msgs)?)
+                .await?;
+            Ok(())
+        })
+        .await?;
         Ok(ids)
     }
 
@@ -251,8 +276,9 @@ impl Client {
 
     /// 用调用方指定的 request id 合入（例如进程重启后用记下的 id 重试，或用 [`Client::land_status`] 查询）。
     ///
-    /// 同一个 request id 最多尝试 [`LAND_ATTEMPTS`] 次：网络中断、超时、写入竞争等可重试错误时原样重试，
-    /// 服务端按 request id 去重，不会重复合入。
+    /// Sends one request id at most [`LAND_ATTEMPTS`] times. It repeats the call after a retryable
+    /// error and after a lost connection. The server removes duplicates by request id, so the
+    /// change does not land twice.
     pub async fn land_with_id(
         &self,
         reference: &str,
@@ -286,23 +312,16 @@ impl Client {
             fast_forward_only,
             dry_run,
         };
-        let mut attempt = 0;
-        let resp = loop {
-            attempt += 1;
-            match LandServiceClient::new(self.channel.clone())
-                .land(self.request(req.clone())?)
-                .await
-            {
-                Ok(r) => break r.into_inner(),
-                Err(s) => {
-                    let e = Error::from(s);
-                    if attempt >= LAND_ATTEMPTS || !e.is_retryable() {
-                        return Err(e);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
-                }
-            }
-        };
+        let resp = repeat(
+            |e| e.is_retryable() || e.is_connection_lost(),
+            || async {
+                Ok(LandServiceClient::new(self.channel.clone())
+                    .land(self.request(req.clone())?)
+                    .await?
+                    .into_inner())
+            },
+        )
+        .await?;
         landed_from(&resp)
     }
 
@@ -329,26 +348,21 @@ impl Client {
             repo: self.repo()?,
             r#ref: reference.to_owned(),
         };
-        match RefServiceClient::new(self.channel.clone())
-            .resolve_ref(self.request(req)?)
-            .await
-        {
-            Ok(r) => {
-                let r = r.into_inner();
-                Ok(Some(RefTip {
-                    changeset: id_from(&r.changeset_id, "changeset id")?,
-                    root_tree: id_from(&r.root_tree, "root tree")?,
-                    version: r.version,
-                }))
-            }
-            Err(s) => {
-                let e = Error::from(s);
-                if e.reason() == Some(v1::ErrorReason::RefNotFound) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            }
+        let found = repeat(Error::is_connection_lost, || async {
+            Ok(RefServiceClient::new(self.channel.clone())
+                .resolve_ref(self.request(req.clone())?)
+                .await?
+                .into_inner())
+        })
+        .await;
+        match found {
+            Ok(r) => Ok(Some(RefTip {
+                changeset: id_from(&r.changeset_id, "changeset id")?,
+                root_tree: id_from(&r.root_tree, "root tree")?,
+                version: r.version,
+            })),
+            Err(e) if e.reason() == Some(v1::ErrorReason::RefNotFound) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -624,10 +638,14 @@ impl ChangesetBuilder<'_> {
             request_id: request_id(),
             changeset: Some(self.spec(&ids)),
         };
-        let resp = WriteServiceClient::new(self.client.channel.clone())
-            .create_changeset(self.client.request(req)?)
-            .await?
-            .into_inner();
+        // All attempts send one spec, so they name one changeset id
+        let resp = repeat(Error::is_connection_lost, || async {
+            Ok(WriteServiceClient::new(self.client.channel.clone())
+                .create_changeset(self.client.request(req.clone())?)
+                .await?
+                .into_inner())
+        })
+        .await?;
         Ok(CreatedChangeset {
             id: id_from(&resp.changeset_id, "changeset id")?,
             root_tree: id_from(&resp.root_tree, "root tree")?,
