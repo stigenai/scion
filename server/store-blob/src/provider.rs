@@ -198,6 +198,9 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
                     let status = routes.iter().find(|(p, _)| *p == path).map_or(403, |(_, s)| *s);
+                    if status == 0 {
+                        return;
+                    }
                     let header = server.map(|s| format!("Server: {s}\r\n")).unwrap_or_default();
                     let resp = format!("HTTP/1.1 {status} X\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n");
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -374,14 +377,16 @@ mod tests {
         let secret = |base: String| format!("{}/zqpath", base.replace("http://", "http://u:zqpw@"));
         let minio = fake_server(&[], Some("MinIO")).await;
         let starting = fake_server(&[("/zqpath/minio/health/ready", 503)], Some("MinIO")).await;
+        let disconnected = fake_server(&[("/zqpath/minio/health/ready", 0)], Some("MinIO")).await;
         let down = "http://u:zqpw@127.0.0.1:1/zqpath?token=zqquery";
-        let rows: [(String, S3Provider, &[&str]); 4] = [
+        let rows: [(String, S3Provider, &[&str]); 5] = [
             (
                 secret(minio),
                 S3Provider::SeaweedFs,
                 &["configured as seaweedfs", "minio", "SCION_S3_ENDPOINT"],
             ),
             (secret(starting), S3Provider::Auto, &["not ready", "503"]),
+            (secret(disconnected), S3Provider::Auto, &["unreachable"]),
             (down.to_owned(), S3Provider::Auto, &["unreachable"]),
             ("zqraw".to_owned(), S3Provider::Auto, &["unreachable"]),
         ];
