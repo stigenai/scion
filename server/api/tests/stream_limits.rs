@@ -169,6 +169,19 @@ async fn watch_resumes_by_version_after_the_lifetime() {
     );
 }
 
+/// The server ends a connection each 100 ms, so many calls race with a close. Each land succeeds,
+/// and none lands twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn lands_succeed_across_connection_lifetimes() {
+    let s = start(Some(Duration::from_millis(100)), None).await;
+    let writer = client(&s, &token(&s, "writer").await).await;
+    for n in 1..=60 {
+        land_change(&writer, n).await;
+    }
+    let tip = writer.resolve_ref("main").await.expect("resolve").expect("main");
+    assert_eq!(tip.version, 60);
+}
+
 /// The raw stream ends with UNAVAILABLE, not with a clean end.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stream_ends_with_unavailable() {

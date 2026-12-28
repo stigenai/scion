@@ -115,7 +115,7 @@ c.fetch_blobs(ids).concurrency(64).for_each(|blob| …).await?;
 ```
 
 ### 4.2 Uniform built-in behavior (strictly per §3.5 of the server document)
-- **Retries:** only for errors the table marks retryable; honoring `RetryInfo`; exponential backoff with full jitter; a cap on the total time.
+- **Retries:** only for errors the table marks retryable (a call on the land path also repeats after a lost connection); honoring `RetryInfo`; exponential backoff with full jitter; a cap on the total time.
 - **Idempotency:** write requests get a `request_id` (UUIDv7) by default. In a working copy, the id goes into the operation log **before** the request is sent, so after a crash the same id finishes the job (see §6).
 - **Uploads:** `HasObjects` in batches (1,000 per batch) → upload only what is missing → small objects through the batch API, large ones in streamed chunks; the concurrency limit is configurable.
 - **Downloads:** `GetObjects` in several streams of 64 ids each; **every object's BLAKE3 is checked on arrival**, and a mismatch is an error and a refetch (no cache layer is trusted).
