@@ -109,7 +109,7 @@ impl LandSvc {
             return Ok(c.clone());
         }
         let channel = Endpoint::from_shared(addr.to_owned())
-            .map_err(|e| Status::internal(format!("invalid peer address {addr:?}: {e}")))?
+            .map_err(|e| Status::internal(format!("invalid peer address: {e}")))?
             .connect_timeout(std::time::Duration::from_secs(2))
             .connect_lazy();
         peers.insert(addr.to_owned(), channel.clone());
@@ -139,7 +139,7 @@ impl LandSvc {
         if let Some(d) = deadline {
             fwd.set_timeout(d.remaining());
         }
-        tracing::debug!(leader, "forwarding land to the ref's leader");
+        tracing::debug!(leader = status::shown(leader), "forwarding land to the ref's leader");
         let resp = LandServiceClient::new(self.peer(leader)?).land(fwd).await?;
         Ok(Response::new(resp.into_inner()))
     }

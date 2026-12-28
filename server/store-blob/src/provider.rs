@@ -132,11 +132,7 @@ pub async fn detect(endpoint: &str, configured: S3Provider) -> Result<Detected> 
 async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Provider) -> Result<Detected> {
     let base = endpoint.trim_end_matches('/');
     // 根路径未鉴权时返回 403，但响应头里已有服务标识
-    let resp = client
-        .get(format!("{base}/"))
-        .send()
-        .await
-        .map_err(|e| unreachable(endpoint, &e))?;
+    let resp = client.get(format!("{base}/")).send().await.map_err(unreachable)?;
     let server = resp
         .headers()
         .get(reqwest::header::SERVER)
@@ -148,7 +144,7 @@ async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Pro
         c if seen == S3Provider::Generic || seen == c => c,
         c => {
             return Err(Error::Backend(format!(
-                "s3 provider is configured as {c} but {endpoint} identifies as {seen} (Server: {}); \
+                "s3 provider is configured as {c} but SCION_S3_ENDPOINT identifies as {seen} (Server: {}); \
                  fix SCION_S3_PROVIDER or SCION_S3_ENDPOINT",
                 server.as_deref().unwrap_or("")
             )));
@@ -159,11 +155,11 @@ async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Pro
             .get(format!("{base}{path}"))
             .send()
             .await
-            .map_err(|e| unreachable(endpoint, &e))?
+            .map_err(unreachable)?
             .status();
         if !status.is_success() {
             return Err(Error::Backend(format!(
-                "{provider} at {endpoint} is not ready ({path} returned {})",
+                "{provider} at SCION_S3_ENDPOINT is not ready ({path} returned {})",
                 status.as_u16()
             )));
         }
@@ -178,9 +174,10 @@ fn http_client() -> Result<reqwest::Client> {
         .map_err(|e| Error::Backend(format!("build http client: {e}")))
 }
 
-fn unreachable(endpoint: &str, e: &reqwest::Error) -> Error {
-    tracing::warn!(error = %e, endpoint, "s3 endpoint unreachable");
-    Error::Backend(format!("s3 endpoint {endpoint} is unreachable"))
+/// The endpoint can hold a credential, so this shows neither it nor the request URL.
+fn unreachable(e: reqwest::Error) -> Error {
+    tracing::warn!(error = %e.without_url(), "s3 endpoint unreachable");
+    Error::Backend("s3 endpoint (SCION_S3_ENDPOINT) is unreachable".into())
 }
 
 #[cfg(test)]
