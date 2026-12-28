@@ -97,9 +97,20 @@ pub enum CacheError {
     Transport(#[from] tonic::transport::Error),
 }
 
+/// A node URL as logs and errors show it. A URL that can hold a credential (userinfo, query,
+/// fragment or path) is not shown.
+pub(crate) fn shown(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if url.contains(['@', '?', '#']) || rest.trim_end_matches('/').contains('/') {
+        "(address hidden)"
+    } else {
+        url
+    }
+}
+
 fn channel(url: &str) -> Result<Channel, CacheError> {
     Ok(Endpoint::from_shared(url.to_owned())
-        .map_err(|e| CacheError::Config(format!("invalid address {url:?}: {e}")))?
+        .map_err(|e| CacheError::Config(format!("invalid address of an upstream or peer: {e}")))?
         .connect_timeout(Duration::from_secs(2))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_while_idle(true)
@@ -110,7 +121,7 @@ fn channel(url: &str) -> Result<Channel, CacheError> {
 /// 从任一上游取 ServerInfo（限额等）。全部不可达时报错。
 async fn upstream_info(channels: &[(String, Channel)]) -> Result<v1::ServerInfo, CacheError> {
     let mut last = String::from("no upstream configured");
-    for (url, ch) in channels {
+    for (n, (_, ch)) in (1..).zip(channels) {
         let req = GetServerInfoRequest {
             client_name: "scion-cache".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
@@ -121,9 +132,9 @@ async fn upstream_info(channels: &[(String, Channel)]) -> Result<v1::ServerInfo,
                 if let Some(info) = r.into_inner().info {
                     return Ok(info);
                 }
-                last = format!("{url}: empty server info");
+                last = format!("upstream {n}: empty server info");
             }
-            Err(e) => last = format!("{url}: {}", e.message()),
+            Err(e) => last = format!("upstream {n}: {}", e.message()),
         }
     }
     Err(CacheError::Upstream(last))
@@ -336,4 +347,23 @@ pub async fn serve_node(
     }
     node.close().await;
     result.map_err(CacheError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redaction_shown() {
+        for url in [
+            "http://u:zq@h:1",
+            "http://h:1?token=zq",
+            "http://h:1#zq",
+            "http://h:1/zq",
+            "h:1/zq/",
+        ] {
+            assert_eq!(super::shown(url), "(address hidden)");
+        }
+        for url in ["http://cache:7090", "http://cache:7090/", "cache:7090"] {
+            assert_eq!(super::shown(url), url);
+        }
+    }
 }

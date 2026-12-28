@@ -3137,6 +3137,7 @@ dependencies = [
  "tonic-health",
  "tonic-types",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

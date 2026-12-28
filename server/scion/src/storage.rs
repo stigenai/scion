@@ -33,7 +33,7 @@ pub fn parse_meta(s: &str) -> anyhow::Result<MetaSpec> {
         _ if s.starts_with("sqlite:") || s.starts_with("postgres://") || s.starts_with("postgresql://") => {
             Ok(MetaSpec::Url(s.to_owned()))
         }
-        _ => bail!("unsupported --meta {s:?}; expected mem, sqlite://PATH or postgres://…"),
+        _ => bail!("unsupported --meta value; expected mem, sqlite://PATH or postgres://…"),
     }
 }
 
@@ -186,14 +186,24 @@ pub async fn open_objects(
     Ok((meta_store, blob_store, objects))
 }
 
+/// The part after the password in a PostgreSQL URL, without query and fragment; `None` when unsure.
+fn postgres_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let (head, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    if tail.contains('@') {
+        return None;
+    }
+    head.rsplit_once('@').map(|(_, host)| host)
+}
+
 /// 用于日志：不暴露 URL 中的密码。
 pub fn describe(meta: &MetaSpec, blobs: &BlobSpec) -> String {
     let m = match meta {
         MetaSpec::Mem => "mem".to_owned(),
         MetaSpec::Url(u) if u.starts_with("sqlite:") => u.clone(),
-        MetaSpec::Url(u) => u
-            .split_once('@')
-            .map_or_else(|| "postgres".to_owned(), |(_, host)| format!("postgres://…@{host}")),
+        MetaSpec::Url(u) => {
+            postgres_host(u).map_or_else(|| "postgres".to_owned(), |host| format!("postgres://…@{host}"))
+        }
     };
     let b = match blobs {
         BlobSpec::Mem => "mem".to_owned(),
@@ -250,6 +260,34 @@ mod tests {
             cfg.session_token.is_none(),
             "local keys must not inherit the AWS session token"
         );
+    }
+
+    #[test]
+    fn redaction_describe() {
+        for scheme in ["postgres", "postgresql"] {
+            let describe = |rest: &str| {
+                let d = describe(&MetaSpec::Url(format!("{scheme}://{rest}")), &BlobSpec::Mem);
+                assert!(!d.contains("zq"), "{rest}: {d}");
+                d
+            };
+            for password in ["zqpre", "zqpre@zqpost", "zqpre%40zqpost"] {
+                for query in ["", "?password=zqquery", "#zqfragment"] {
+                    assert_eq!(
+                        describe(&format!("u:{password}@db:5432/scion{query}")),
+                        "meta=postgres://…@db:5432/scion blobs=mem"
+                    );
+                }
+            }
+            // Ambiguous: an `@` after the first `?` or `#` can be the end of a password.
+            for rest in [
+                "u:zqpre@zqpost?zqmore@db/scion",
+                "u:zqpre@zqpost#zqmore@db/scion",
+                "db/scion?user=u&password=zqpre@zqpost",
+                "u:zqpre",
+            ] {
+                assert_eq!(describe(rest), "meta=postgres blobs=mem", "{rest}");
+            }
+        }
     }
 
     #[test]

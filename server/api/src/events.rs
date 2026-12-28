@@ -249,11 +249,15 @@ impl Sink for WebhookSink {
         if let Some(secret) = &self.secret {
             req = req.header("X-Scion-Signature-256", signature(secret, body));
         }
-        let resp = req.send().await.map_err(|e| format!("POST {}: {e}", self.url))?;
+        // The URL is not part of the message: its path and query can hold a token.
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST webhook: {}", e.without_url()))?;
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(format!("POST {}: HTTP {}", self.url, resp.status()))
+            Err(format!("POST webhook: HTTP {}", resp.status()))
         }
     }
 }
@@ -290,7 +294,7 @@ impl Sink for NatsSink {
         if js.is_none() {
             let client = async_nats::connect(&self.url)
                 .await
-                .map_err(|e| format!("connect {}: {e}", self.url))?;
+                .map_err(|e| format!("connect to NATS: {e}"))?;
             *js = Some(async_nats::jetstream::new(client));
         }
         let Some(ctx) = js.as_ref() else {
@@ -542,6 +546,33 @@ mod tests {
             sink,
             holder: holder.into(),
             poll: Duration::from_millis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn redaction_sinks() {
+        let webhook = |url: String| {
+            WebhookSink::new(&WebhookConfig {
+                url,
+                secret: None,
+                timeout: Duration::from_secs(5),
+            })
+            .expect("sink")
+        };
+        let (ok_url, _) = hook_server(vec![500]).await;
+        let status = webhook(format!("{ok_url}/zqpath?token=zqquery"));
+        let down = webhook("http://u:zqpre@127.0.0.1:1/zqpath?token=zqquery".into());
+        let nats = NatsSink::new(&NatsConfig {
+            url: "nats://u:zqpre@zqpost@127.0.0.1:1".into(),
+            subject_prefix: "s".into(),
+        });
+        for (sink, expect) in [
+            (&status as &dyn Sink, "HTTP 500"),
+            (&down, "POST webhook"),
+            (&nats, "connect to NATS"),
+        ] {
+            let err = sink.deliver("ref.created", 1, b"{}").await.expect_err("fails");
+            assert!(err.contains(expect) && !err.contains("zq"), "{err}");
         }
     }
 

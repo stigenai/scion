@@ -30,6 +30,7 @@ scion-api.workspace = true
 scion-store.workspace = true
 scion-client.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 h2 = "0.4"
 http.workspace = true
 prost.workspace = true
