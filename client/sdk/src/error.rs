@@ -87,6 +87,20 @@ impl Error {
         }
     }
 
+    /// The connection ended under the call (for example at the server's connection lifetime): the
+    /// transport gives CANCELLED, INTERNAL or UNKNOWN with no reason. The server did the call or
+    /// did not, so repeat only a call that is safe to repeat.
+    pub(crate) fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Error::Rpc {
+                code: Code::Unknown | Code::Cancelled | Code::Internal,
+                reason: None,
+                ..
+            }
+        )
+    }
+
     /// MERGE_CONFLICT 错误的详情（服务端 rebase 时与 ref 上的改动冲突）。
     pub fn merge_conflict(&self) -> Option<MergeConflict> {
         let Error::Rpc {
@@ -312,6 +326,9 @@ mod tests {
         assert!(!rpc(Code::NotFound, Some(ErrorReason::ObjectMissing)).is_redacted());
         assert!(rpc(Code::DeadlineExceeded, None).is_retryable());
         assert!(!rpc(Code::InvalidArgument, None).is_retryable());
+        assert!(!rpc(Code::Cancelled, None).is_retryable());
+        assert!(!rpc(Code::Internal, None).is_retryable());
+        assert!(!rpc(Code::Unknown, None).is_retryable());
         assert!(
             Error::Connect {
                 endpoint: "e".into(),

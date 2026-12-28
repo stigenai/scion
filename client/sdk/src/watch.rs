@@ -6,7 +6,6 @@ use std::time::Duration;
 use scion_object::ObjectId;
 use scion_proto::v1::ref_service_client::RefServiceClient;
 use scion_proto::v1::{WatchRefsRequest, WatchRefsResponse};
-use tonic::Code;
 use tonic::codec::Streaming;
 
 use crate::client::Client;
@@ -61,15 +60,7 @@ impl Client {
 
 /// 连接层面的错误（服务端重启、网络中断），重新订阅即可。
 fn reconnectable(e: &Error) -> bool {
-    e.is_retryable()
-        || matches!(
-            e,
-            Error::Rpc {
-                code: Code::Unknown | Code::Cancelled | Code::Internal,
-                reason: None,
-                ..
-            }
-        )
+    e.is_retryable() || e.is_connection_lost()
 }
 
 impl RefWatch {
@@ -171,6 +162,7 @@ mod tests {
     use bytes::Bytes;
     use scion_proto::v1::RefEvent;
     use std::collections::HashMap;
+    use tonic::Code;
 
     fn ev(name: &str, version: u64, root: bool) -> RefEvent {
         RefEvent {
@@ -196,6 +188,7 @@ mod tests {
         assert!(reconnectable(&rpc(Code::Unavailable)));
         assert!(reconnectable(&rpc(Code::Unknown)));
         assert!(reconnectable(&rpc(Code::Internal)));
+        assert!(reconnectable(&rpc(Code::Cancelled)));
         assert!(!reconnectable(&rpc(Code::NotFound)));
         assert!(!reconnectable(&rpc(Code::PermissionDenied)));
     }

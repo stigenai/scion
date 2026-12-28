@@ -64,6 +64,7 @@ rust_test(
     )
     for name in [
         "auth",
+        "connection_lost",
         "e2e",
         "read_endpoints",
         "watch",
