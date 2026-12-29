@@ -260,14 +260,20 @@ async fn diagnostics() {
         ("403 Forbidden", missing.into()),
     ])
     .await;
-    let store = store(endpoint);
-    assert!(!store.bucket_exists().await.unwrap());
+    let missing_bucket = store(endpoint);
+    assert!(!missing_bucket.bucket_exists().await.unwrap());
     assert!(log.take().is_empty());
-    assert!(store.get_loose(&ObjectId::of_blob(b"test")).await.is_err());
+    assert!(missing_bucket.get_loose(&ObjectId::of_blob(b"test")).await.is_err());
     assert_eq!(requests.await.unwrap().len(), 2);
     let text = log.take();
     assert!(text.contains("403") && text.contains("NoSuchBucket"));
     excludes(&text, &[missing]);
+    let (endpoint, requests) = stub(vec![("699 Unknown", DENIED.into())]).await;
+    assert!(store(endpoint).bucket_exists().await.is_err());
+    assert_eq!(requests.await.unwrap().len(), 1);
+    let text = log.take();
+    assert!(text.contains("list bucket") && text.contains("storage request failed"));
+    excludes(&text, &["699", "AccessDenied"]);
     let _ = backend(
         "local check",
         object_store::Error::Generic {

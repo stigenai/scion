@@ -1882,15 +1882,11 @@ fn response_diagnostics(e: &object_store::Error) -> Option<(Option<u16>, Option<
         .strip_prefix("Server returned non-2xx status code: ")?
         .split_once(": ")?;
     let digits = header.get(..3)?;
-    let code = digits.parse::<u16>().ok()?;
-    let status = reqwest::StatusCode::from_u16(code).ok()?;
-    if !digits.bytes().all(|b| b.is_ascii_digit())
-        || !(100..=599).contains(&code)
-        || (header != digits && header != status.to_string())
-    {
+    let status = reqwest::StatusCode::from_bytes(digits.as_bytes()).ok()?;
+    if status.as_u16() > 599 || (header != digits && header != status.to_string()) {
         return None;
     }
-    Some((Some(code), s3_response_code(body)))
+    Some((Some(status.as_u16()), s3_response_code(body)))
 }
 
 fn s3_response_code(body: &str) -> Option<&'static str> {
@@ -1907,17 +1903,19 @@ fn s3_response_code(body: &str) -> Option<&'static str> {
     if code.parent() != Some(root) || codes.next().is_some() {
         return None;
     }
-    let literal = match code.text()? {
-        "AccessDenied" => "AccessDenied",
-        "InvalidRequest" => "InvalidRequest",
-        "NoSuchBucket" => "NoSuchBucket",
-        "NoSuchKey" => "NoSuchKey",
-        "SignatureDoesNotMatch" => "SignatureDoesNotMatch",
-        "SlowDown" => "SlowDown",
-        _ => return None,
-    };
-    let raw = body.get(code.range())?;
-    (raw.strip_prefix("<Code>")?.strip_suffix("</Code>")? == literal).then_some(literal)
+    match body
+        .get(code.range())?
+        .strip_prefix("<Code>")?
+        .strip_suffix("</Code>")?
+    {
+        "AccessDenied" => Some("AccessDenied"),
+        "InvalidRequest" => Some("InvalidRequest"),
+        "NoSuchBucket" => Some("NoSuchBucket"),
+        "NoSuchKey" => Some("NoSuchKey"),
+        "SignatureDoesNotMatch" => Some("SignatureDoesNotMatch"),
+        "SlowDown" => Some("SlowDown"),
+        _ => None,
+    }
 }
 
 /// 错误摘要：只保留类别，不含 URL、密钥等细节。
