@@ -11,6 +11,8 @@ pub mod remote;
 pub mod token;
 
 #[cfg(test)]
+mod redaction;
+#[cfg(test)]
 mod revalidation_windows;
 
 #[cfg(any(test, feature = "testing"))]
