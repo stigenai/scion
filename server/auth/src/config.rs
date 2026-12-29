@@ -487,9 +487,25 @@ fn client_auth(
     }
 }
 
+/// The toml error quotes the source line and can name the value, so only the position of its span
+/// is safe to show: the file holds secrets.
+fn syntax_error(text: &str, span: Option<std::ops::Range<usize>>) -> ConfigError {
+    let at = match span.and_then(|s| text.get(..s.start)) {
+        Some(before) => {
+            let line = before.matches('\n').count() + 1;
+            let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+            format!("line {line}, column {column}")
+        }
+        None => "an unknown position".to_owned(),
+    };
+    ConfigError::Syntax(format!(
+        "syntax or type error at {at}; the content is not shown because it can hold a secret"
+    ))
+}
+
 impl AuthConfig {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+        let raw: RawConfig = toml::from_str(text).map_err(|e| syntax_error(text, e.span()))?;
         let mut issuers = Vec::with_capacity(raw.issuer.len());
         for i in raw.issuer {
             let hs = Secret::from_parts(i.hs256_secret, i.hs256_secret_env, i.hs256_secret_file);
@@ -768,6 +784,22 @@ cache_ttl = "10s"
                     "invalid auth config: syntax or type error at {at}; the content is not shown because it can hold a secret"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn syntax_error_position() {
+        let shown = |span| syntax_error("a\né zqsentinel", span).to_string();
+        let at = |at: &str| {
+            format!(
+                "invalid auth config: syntax or type error at {at}; the content is not shown because it can hold a secret"
+            )
+        };
+        assert_eq!(shown(Some(0..1)), at("line 1, column 1"));
+        assert_eq!(shown(Some(5..6)), at("line 2, column 3"));
+        // No span, a start after the end, and a start in the middle of "é".
+        for span in [None, Some(99..100), Some(3..4)] {
+            assert_eq!(shown(span), at("an unknown position"));
         }
     }
 
