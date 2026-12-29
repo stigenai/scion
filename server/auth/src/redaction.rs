@@ -1,4 +1,5 @@
-//! A configured URL can hold a credential in its userinfo, path or query. No auth error and no log line shows it.
+//! A configured URL can hold a credential in its userinfo, path or query.
+//! An error or log line from a request to such a URL does not show it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
