@@ -134,6 +134,7 @@ async fn request_failures() {
         ("403 Forbidden", DENIED.into()),
     ])
     .await;
+    let endpoint = endpoint.replacen("http://", "http://userstub:passstub@", 1);
     let store = store(endpoint.clone());
     let log = Log::default();
     let _guard = capture(&log);
@@ -153,7 +154,7 @@ async fn request_failures() {
     assert!(requests[3].starts_with("DELETE /pathstub/testbucket/multipart?uploadId=testid"));
     let text = log.take();
     assert_eq!(text.lines().count(), 3);
-    excludes(&text, &["pathstub", "messagestub"]);
+    excludes(&text, &["userstub", "passstub", "pathstub", "messagestub"]);
     for (line, (label, category)) in text.lines().zip([
         ("get object", "permission denied"),
         ("list bucket", "storage request failed"),
@@ -168,7 +169,18 @@ async fn request_failures() {
         (list, "list bucket: storage request failed"),
     ] {
         assert!(matches!(&error, Error::Backend(message) if message == expected));
-        excludes(&format!("{error} {error:?}"), &["pathstub", "messagestub", DENIED]);
+        excludes(
+            &format!("{error} {error:?}"),
+            &[
+                &endpoint,
+                "127.0.0.1",
+                "userstub",
+                "passstub",
+                "pathstub",
+                "messagestub",
+                DENIED,
+            ],
+        );
     }
     excludes(
         &text,
@@ -205,12 +217,17 @@ async fn diagnostics() {
             None,
         ),
         ("<Error><Message>http://hoststub/AccessDenied</Message></Error>", None),
+        ("<Other><Code>AccessDenied</Code></Other>", None),
+        ("<Error><Code><![CDATA[AccessDenied]]></Code></Error>", None),
         ("<!DOCTYPE Error><Error><Code>AccessDenied</Code></Error>", None),
     ];
     let log = Log::default();
     let _guard = capture(&log);
     for (body, code) in cases.into_iter().map(|(body, code)| (body.to_owned(), code)).chain([(
-        format!("<Error><Code>AccessDenied{}</Code></Error>", "x".repeat(8192)),
+        format!(
+            "<Error><Code>AccessDenied</Code><Message>{}</Message></Error>",
+            "x".repeat(8192)
+        ),
         None,
     )]) {
         let (endpoint, requests) = stub(vec![("400 Bad Request", body)]).await;
@@ -255,10 +272,13 @@ async fn diagnostics() {
         "local check",
         object_store::Error::Generic {
             store: "test",
-            source: std::io::Error::other("http://hoststub/403/AccessDenied").into(),
+            source: std::io::Error::other("http://userstub:passstub@hoststub/403/AccessDenied?q=querystub").into(),
         },
     );
     let text = log.take();
     assert!(text.contains("local check") && text.contains("storage request failed"));
-    excludes(&text, &["hoststub", "403", "AccessDenied"]);
+    excludes(
+        &text,
+        &["userstub", "passstub", "hoststub", "querystub", "403", "AccessDenied"],
+    );
 }
