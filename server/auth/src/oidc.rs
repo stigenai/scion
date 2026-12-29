@@ -87,10 +87,10 @@ impl Oidc {
                     .send()
                     .await
                     .and_then(reqwest::Response::error_for_status)
-                    .map_err(|e| VerifyError::Unavailable(format!("OIDC discovery: {e}")))?
+                    .map_err(|e| VerifyError::Unavailable(format!("OIDC discovery: {}", e.without_url())))?
                     .json()
                     .await
-                    .map_err(|e| VerifyError::Unavailable(format!("OIDC discovery document: {e}")))?;
+                    .map_err(|e| VerifyError::Unavailable(format!("OIDC discovery document: {}", e.without_url())))?;
                 let device = d.device_authorization_endpoint.ok_or_else(|| {
                     VerifyError::Unavailable("the identity provider does not support the device flow".into())
                 })?;
@@ -136,10 +136,10 @@ impl Oidc {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| VerifyError::Unavailable(format!("device authorization: {e}")))?
+            .map_err(|e| VerifyError::Unavailable(format!("device authorization: {}", e.without_url())))?
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("device authorization response: {e}")))
+            .map_err(|e| VerifyError::Unavailable(format!("device authorization response: {}", e.without_url())))
     }
 
     pub async fn poll(&self, device_code: &str) -> Result<DevicePoll, VerifyError> {
@@ -153,12 +153,12 @@ impl Oidc {
             .form(&form)
             .send()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("token endpoint: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("token endpoint: {}", e.without_url())))?;
         let ok = resp.status().is_success();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("token endpoint response: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("token endpoint response: {}", e.without_url())))?;
         if !ok {
             return Ok(match body.get("error").and_then(Value::as_str) {
                 Some("authorization_pending") => DevicePoll::Pending,

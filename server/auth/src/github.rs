@@ -74,10 +74,10 @@ impl GitHub {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub device code: {e}")))?
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub device code: {}", e.without_url())))?
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub device code response: {e}")))
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub device code response: {}", e.without_url())))
     }
 
     pub async fn poll(&self, device_code: &str) -> Result<DevicePoll, VerifyError> {
@@ -93,10 +93,10 @@ impl GitHub {
             ])
             .send()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub access token: {e}")))?
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub access token: {}", e.without_url())))?
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub access token response: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub access token response: {}", e.without_url())))?;
         // GitHub answers 200 with an error field while the user has not finished
         if let Some(e) = body.get("error").and_then(Value::as_str) {
             return Ok(match e {
@@ -128,14 +128,14 @@ impl GitHub {
             .header("user-agent", USER_AGENT)
             .send()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub /user: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub /user: {}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(VerifyError::Invalid(format!("GitHub /user: HTTP {}", resp.status())));
         }
         let user: Value = resp
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("GitHub /user response: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("GitHub /user response: {}", e.without_url())))?;
         user.get("login")
             .and_then(Value::as_str)
             .filter(|l| !l.is_empty())
@@ -298,11 +298,14 @@ impl TeamsState {
                 .header("user-agent", USER_AGENT)
                 .send()
                 .await
-                .map_err(|e| format!("GitHub {path}: {e}"))?;
+                .map_err(|e| format!("GitHub {path}: {}", e.without_url()))?;
             if !resp.status().is_success() {
                 return Err(format!("GitHub {path}: HTTP {}", resp.status()));
             }
-            let items: Vec<Value> = resp.json().await.map_err(|e| format!("GitHub {path}: {e}"))?;
+            let items: Vec<Value> = resp
+                .json()
+                .await
+                .map_err(|e| format!("GitHub {path}: {}", e.without_url()))?;
             let last = items.len() < PAGE;
             out.extend(items);
             if last {
