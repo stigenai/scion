@@ -29,6 +29,7 @@ struct Counting {
     batch_calls: AtomicUsize,
     bad_object: Option<ObjectId>,
     fail_batch: bool,
+    fail_tree_batch: bool,
 }
 
 impl Counting {
@@ -43,6 +44,7 @@ impl Counting {
             batch_calls: AtomicUsize::new(0),
             bad_object: None,
             fail_batch: false,
+            fail_tree_batch: false,
         }
     }
 
@@ -72,6 +74,9 @@ impl BlobStore for Counting {
         if self.hidden.contains(id) {
             return Ok(None);
         }
+        if self.bad_object == Some(*id) {
+            return Ok(Some(Bytes::new()));
+        }
         self.inner.get(id).await
     }
 
@@ -82,6 +87,9 @@ impl BlobStore for Counting {
         }
         if ids.iter().any(|id| id.kind() == scion_object::ObjectKind::Tree) {
             self.tree_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_tree_batch {
+                return Err(scion_store::Error::Backend("test tree fault".into()));
+            }
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -154,6 +162,56 @@ async fn side_history() -> (Repo, [ObjectId; 5]) {
 
 async fn root_of(store: &MemStore, cs: ObjectId) -> ObjectId {
     store.get_changeset(REPO, &cs).await.expect("ok").expect("cs").root_tree
+}
+
+#[tokio::test]
+async fn prefetch_files_matches_single_reads() {
+    let mut r = Repo::new().await;
+    let file = r.commit(&[], &[("d", Some("file"))]).await;
+    let dir = r.commit(&[], &[("d/f", Some("nested"))]).await;
+    let ids = [file, dir];
+    let store = Arc::new(r.store);
+    let nested = ObjectId::of_blob(b"nested");
+    for (path, fail, bad) in [
+        ("d/f", true, false),
+        ("d/f", false, true),
+        ("d/f", false, false),
+        ("d", false, false),
+    ] {
+        let mut blobs = Counting::new(store.clone());
+        blobs.fail_tree_batch = fail;
+        blobs.bad_object = if bad { Some(root_of(&store, file).await) } else { None };
+        let mut batch = Ctx::new(&*store, &blobs, REPO, Graph::new(&*store, REPO), 1, MEMO_BYTES);
+        batch.prefetch_files(&ids, path).await;
+        for id in ids {
+            let want_entry = if fail || (bad && id == file) {
+                None
+            } else if path == "d/f" {
+                Some((id == dir).then_some(nested))
+            } else {
+                Some((id == file).then_some(ObjectId::of_blob(b"file")))
+            };
+            assert_eq!(
+                batch.files.get(path).and_then(|entries| entries.get(&id)).copied(),
+                want_entry
+            );
+
+            let mut single = Ctx::new(&*store, &blobs, REPO, Graph::new(&*store, REPO), 1, MEMO_BYTES);
+            let actual = batch.file_at(id, path).await;
+            let expected = single.file_at(id, path).await;
+            if bad && id == file {
+                assert!(matches!(
+                    actual,
+                    Err(QueryError::Tree(scion_tree::TreeError::BadTree(..)))
+                ));
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            } else {
+                let want = want_entry.flatten().or_else(|| (fail && id == dir).then_some(nested));
+                assert_eq!(actual.expect("batch result"), want);
+                assert_eq!(expected.expect("single result"), want);
+            }
+        }
+    }
 }
 
 #[tokio::test]
