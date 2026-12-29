@@ -829,8 +829,13 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
             }
             ctx.prefetch_files(&others, path).await;
             let mut got = Vec::with_capacity(ids.len());
-            for (id, bytes) in ids.iter().zip(blobs.get_many(&ids).await?) {
-                got.push(bytes.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
+            let mut raw = blobs.get_many(&ids).await?.into_iter();
+            for id in &ids {
+                got.push(
+                    raw.next()
+                        .flatten()
+                        .ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?,
+                );
             }
             // ponytail: blocks the runtime thread for one batch, as carry did; use spawn_blocking if other requests become slow
             let ops = batch_ops(&prev, &got);

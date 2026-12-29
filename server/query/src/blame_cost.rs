@@ -23,6 +23,11 @@ struct Counting {
     tree_calls: AtomicUsize,
     /// Objects that this store does not have, whatever the inner store holds.
     hidden: Vec<ObjectId>,
+    short_blobs_after: Option<usize>,
+    short_changesets: bool,
+    batch_calls: AtomicUsize,
+    bad_object: Option<ObjectId>,
+    fail_batch: bool,
 }
 
 impl Counting {
@@ -32,6 +37,11 @@ impl Counting {
             reads: Mutex::default(),
             tree_calls: AtomicUsize::new(0),
             hidden: Vec::new(),
+            short_blobs_after: None,
+            short_changesets: false,
+            batch_calls: AtomicUsize::new(0),
+            bad_object: None,
+            fail_batch: false,
         }
     }
 
@@ -65,6 +75,10 @@ impl BlobStore for Counting {
     }
 
     async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_batch {
+            return Err(scion_store::Error::Backend("test fault".into()));
+        }
         if ids.iter().any(|id| id.kind() == scion_object::ObjectKind::Tree) {
             self.tree_calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -73,9 +87,17 @@ impl BlobStore for Counting {
             self.count(id);
             out.push(if self.hidden.contains(id) {
                 None
+            } else if self.bad_object == Some(*id) {
+                Some(Bytes::new())
             } else {
                 self.inner.get(id).await?
             });
+        }
+        if (self.short_blobs_after.is_some_and(|n| ids.len() > n)
+            && ids.iter().all(|id| id.kind() == scion_object::ObjectKind::Blob))
+            || (self.short_changesets && ids.iter().all(|id| id.kind() == scion_object::ObjectKind::Changeset))
+        {
+            out.pop();
         }
         Ok(out)
     }
@@ -131,6 +153,60 @@ async fn side_history() -> (Repo, [ObjectId; 5]) {
 
 async fn root_of(store: &MemStore, cs: ObjectId) -> ObjectId {
     store.get_changeset(REPO, &cs).await.expect("ok").expect("cs").root_tree
+}
+
+#[tokio::test]
+async fn blame_short_get_many_is_corrupt() {
+    for (after, missing) in [(0, "1\n2\n"), (1, "1\n2\n3\n4\n")] {
+        let (r, [_, _, _, tip, _]) = side_history().await;
+        let store = Arc::new(r.store);
+        let mut blobs = Counting::new(store.clone());
+        blobs.short_blobs_after = Some(after);
+        let id = ObjectId::of_blob(missing.as_bytes());
+        assert!(matches!(
+            blame(&*store, &blobs, REPO, tip, "f").await,
+            Err(QueryError::Corrupt(actual, _)) if actual == id
+        ));
+    }
+}
+
+#[tokio::test]
+async fn load_changesets_checks_each_requested_id() {
+    let (r, [a, b, _, _, _]) = side_history().await;
+    let store = Arc::new(r.store);
+    let mut blobs = Counting::new(store.clone());
+    let actual = crate::load_changesets(&blobs, &[b, a]).await.expect("changesets");
+    assert_eq!(
+        actual.iter().map(scion_object::Changeset::id).collect::<Vec<_>>(),
+        [b, a]
+    );
+    assert_eq!(blobs.batch_calls.load(Ordering::Relaxed), 1);
+    assert!(crate::load_changesets(&blobs, &[]).await.expect("empty").is_empty());
+    assert_eq!(blobs.batch_calls.load(Ordering::Relaxed), 1);
+
+    blobs.hidden.push(a);
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
+    blobs.hidden.clear();
+    blobs.bad_object = Some(a);
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
+    blobs.bad_object = None;
+    blobs.fail_batch = true;
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Store(_))
+    ));
+    blobs.fail_batch = false;
+    blobs.short_changesets = true;
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
 }
 
 #[tokio::test]
