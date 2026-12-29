@@ -2236,6 +2236,9 @@ impl BlobStore for ObjectBlobStore {
 }
 
 #[cfg(test)]
+mod redaction;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use scion_store::testsuite;
