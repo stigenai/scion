@@ -436,14 +436,18 @@ const DIFF_WORKERS: usize = 3;
 /// The ops need only the two contents, so the pairs of a batch run on up to [`DIFF_WORKERS`]
 /// threads. A small batch runs on the current thread.
 fn batch_ops(prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(DIFF_WORKERS);
+    batch_ops_on(workers, prev, next)
+}
+
+fn batch_ops_on(workers: usize, prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let pair = |i: usize| line_ops(if i == 0 { prev } else { &next[i - 1] }, &next[i]);
     let total: usize = next.iter().map(Bytes::len).sum();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(DIFF_WORKERS)
-        .min(next.len());
+    let workers = workers.min(next.len());
     if workers < 2 || total < 256 << 10 {
         return (0..next.len()).map(pair).collect();
     }

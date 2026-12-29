@@ -546,10 +546,14 @@ fn lines(seed: u64, count: usize, alphabet: u64, ending: &str) -> Vec<u8> {
 
 #[test]
 fn batch_ops_match_line_ops() {
-    let big: Vec<Bytes> = (0..20).map(|i| Bytes::from(lines(i, 2500, 400, "\n"))).collect();
+    let big: Vec<Bytes> = (0..22).map(|i| Bytes::from(lines(i, 1500, 400, "\n"))).collect();
     assert!(big.iter().map(Bytes::len).sum::<usize>() > 256 << 10);
     let small: Vec<Bytes> = (0..6).map(|i| Bytes::from(lines(i, 30, 10, "\n"))).collect();
-    for (prev, next) in [(Bytes::from_static(b"x\n"), big), (Bytes::new(), small)] {
+    for (prev, next) in [
+        (Bytes::from_static(b"x\n"), big),
+        (Bytes::new(), small),
+        (Bytes::new(), Vec::new()),
+    ] {
         let mut old = prev.clone();
         let mut serial = Vec::new();
         for n in &next {
@@ -557,6 +561,9 @@ fn batch_ops_match_line_ops() {
             old = n.clone();
         }
         assert_eq!(super::batch_ops(&prev, &next), serial);
+        for workers in [1, 3] {
+            assert_eq!(super::batch_ops_on(workers, &prev, &next), serial);
+        }
     }
     assert!(super::batch_ops(&Bytes::new(), &[]).is_empty());
 }
