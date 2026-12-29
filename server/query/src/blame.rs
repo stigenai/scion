@@ -401,7 +401,8 @@ fn tokens(d: &[u8]) -> Vec<&[u8]> {
 /// So a middle part that [`diff_algorithm`] sends to the LCS, or of at most 100,000 cells, goes
 /// straight to the LCS on the tokens: this skips the hash of all lines. [`diff_algorithm`]
 /// counts lines divided at `\n` only. Next to a lone `\r` it can count more or fewer cells than
-/// the short path does. The tests found no input where the ops differ. Myers goes the long way:
+/// the short path does. The `line_ops_match_text_diff_on_any_bytes` proptest checks both.
+/// Myers goes the long way:
 /// its heuristics depend on the integer that each line gets.
 fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
     const SHORT_CELLS: usize = 100_000;

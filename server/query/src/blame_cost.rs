@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use proptest::prelude::*;
 use scion_object::ObjectId;
 use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, PathChange, RedactedBlobs, Redaction};
 
@@ -535,6 +536,51 @@ fn tokens_match_similar() {
             "{:?}",
             String::from_utf8_lossy(case)
         );
+    }
+}
+
+fn diff_input() -> impl Strategy<Value = Vec<u8>> {
+    const PIECES: &[&[u8]] = &[
+        b"\n",
+        b"\r\n",
+        b"\r",
+        b"a",
+        b"b",
+        b"\xff",
+        b"\xe2\x80",
+        "\u{2028}".as_bytes(),
+        "\u{85}".as_bytes(),
+    ];
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..200),
+        proptest::collection::vec(proptest::sample::select(PIECES), 0..300).prop_map(|pieces| pieces.concat()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn tokens_match_similar_on_any_bytes(input in diff_input()) {
+        use similar::DiffableStr;
+        prop_assert_eq!(super::tokens(&input), input.tokenize_lines());
+    }
+
+    #[test]
+    fn line_ops_match_text_diff_on_any_bytes(old in diff_input(), new in diff_input()) {
+        let mut edited = old.clone();
+        if !edited.is_empty() {
+            let middle = edited.len() / 2;
+            edited.splice(middle..middle + 1, [b'\r', b'\n', 0xff]);
+        }
+        for next in [&new, &edited] {
+            let expected = similar::TextDiff::configure()
+                .algorithm(super::diff_algorithm(&old, next))
+                .diff_lines(old.as_slice(), next.as_slice())
+                .ops()
+                .to_vec();
+            prop_assert_eq!(super::line_ops(&old, next), expected);
+        }
     }
 }
 
