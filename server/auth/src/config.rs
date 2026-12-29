@@ -711,6 +711,66 @@ cache_ttl = "10s"
         ));
     }
 
+    const SENTINEL: &str = "zqsentinel";
+
+    fn assert_holds_no_sentinel(e: &ConfigError, row: &str) {
+        for shown in [format!("{e}"), format!("{e:?}"), format!("{e:#?}")] {
+            assert!(!shown.contains(SENTINEL), "{row}: {shown}");
+        }
+        assert!(std::error::Error::source(e).is_none(), "{row}");
+    }
+
+    #[test]
+    fn syntax_errors_hold_no_config_text() {
+        let issuer = "# one\n# two\n[[issuer]]\nissuer = \"x\"\n";
+        let introspection = "# one\n# two\n[introspection]\nurl = \"u\"\n";
+        let mut rows = Vec::new();
+        for (table, key, value) in [
+            (issuer, "hs256_secret", "zqsentinel"),
+            (introspection, "bearer", "zqsentinel"),
+            (issuer, "jwks_url", "http://h/zqsentinel"),
+        ] {
+            rows.push((format!("{table}{key}t = \"{value}\""), 5));
+            rows.push((format!("{table}{key} = [\"{value}\"]"), 5));
+            rows.push((format!("{table}{key} = \"{value}"), 5));
+        }
+        rows.extend([
+            ("# one\n# two\nintrospection = \"zqsentinel\"".to_owned(), 3),
+            ("# one\n# two\n[token]\nttl = \"zqsentinel\"".to_owned(), 4),
+            ("# one\n# two\nzqsentinel = 1".to_owned(), 3),
+            (
+                format!("{introspection}bearer = \"zqsentinel\"\nbearer = \"zqsentinel\""),
+                6,
+            ),
+            (format!("{introspection}client_secret = [\"zqsentinel\"]"), 5),
+        ]);
+        for (text, line) in rows {
+            let e = AuthConfig::parse(&text).expect_err(&text);
+            assert!(matches!(e, ConfigError::Syntax(_)), "{text}: {e:?}");
+            assert_holds_no_sentinel(&e, &text);
+            assert!(
+                e.to_string().contains(&format!("at line {line}, column ")),
+                "{text}: {e}"
+            );
+        }
+        // Full text. The column counts characters, and a CR before the LF does not move the position.
+        for (text, at) in [
+            ("# one\n# two\nintrospection = \"zqsentinel\"", "line 3, column 17"),
+            (
+                "# one\r\n# two\r\nintrospection = \"zqsentinel\"\r\n",
+                "line 3, column 17",
+            ),
+            ("# one\n[token]\nissuer = \"é\" zqsentinel", "line 3, column 14"),
+        ] {
+            assert_eq!(
+                AuthConfig::parse(text).expect_err(text).to_string(),
+                format!(
+                    "invalid auth config: syntax or type error at {at}; the content is not shown because it can hold a secret"
+                )
+            );
+        }
+    }
+
     #[test]
     fn durations() {
         assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
