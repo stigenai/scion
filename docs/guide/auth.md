@@ -183,6 +183,8 @@ groups_claim = "groups"
 
 Every secret can be given as `*_env` (an environment variable) or `*_file` (a file) instead of in the configuration file.
 
+If the server cannot parse `auth.toml`, the error does not show content from the file, because the file can hold secrets. A syntax or type error gives the line and column. Other parse errors give the key and, in a list, its position (such as `issuer #2`).
+
 ### The external authorization callback
 
 The server calls the callback when neither the ACL nor the token's own grants allow a request. Requests and responses follow OPA's REST data API:

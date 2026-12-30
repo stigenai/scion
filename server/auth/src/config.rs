@@ -376,9 +376,9 @@ fn webhook_config(name: String, r: RawWebhook, context: &str) -> Result<WebhookC
     let fail_open = match r.on_error.as_deref() {
         None | Some("closed") => false,
         Some("open") => true,
-        Some(other) => {
+        Some(_) => {
             return Err(ConfigError::Invalid(format!(
-                "{context}.on_error must be closed or open, got {other:?}"
+                "{context}.on_error must be closed or open"
             )));
         }
     };
@@ -396,8 +396,9 @@ fn webhook_config(name: String, r: RawWebhook, context: &str) -> Result<WebhookC
 
 fn authorization(raw: RawAuthorization, legacy: bool) -> Result<AuthorizationConfig, ConfigError> {
     let mut webhooks: Vec<WebhookConfig> = Vec::with_capacity(raw.webhook.len());
-    for w in raw.webhook {
-        let context = format!("authorization.webhook {:?}", w.name);
+    for (n, w) in raw.webhook.into_iter().enumerate() {
+        // The position, not the name: an error must not show a value from the file.
+        let context = format!("authorization.webhook #{}", n + 1);
         if w.name.is_empty() || w.name == "webhook" && legacy || webhooks.iter().any(|x| x.name == w.name) {
             return Err(ConfigError::Invalid(format!(
                 "{context}: the name must be unique and not empty"
@@ -406,9 +407,9 @@ fn authorization(raw: RawAuthorization, legacy: bool) -> Result<AuthorizationCon
         let denies = match w.decides.as_deref() {
             None | Some("allow-only") => false,
             Some("allow-deny") => true,
-            Some(other) => {
+            Some(_) => {
                 return Err(ConfigError::Invalid(format!(
-                    "{context}.decides must be allow-only or allow-deny, got {other:?}"
+                    "{context}.decides must be allow-only or allow-deny"
                 )));
             }
         };
@@ -423,7 +424,7 @@ fn authorization(raw: RawAuthorization, legacy: bool) -> Result<AuthorizationCon
         None => None,
         Some(names) => {
             let mut chain = Vec::with_capacity(names.len());
-            for n in &names {
+            for (i, n) in names.iter().enumerate() {
                 let entry = match n.as_str() {
                     "policy" => ChainEntry::Policy,
                     "grants" => ChainEntry::Grants,
@@ -434,23 +435,25 @@ fn authorization(raw: RawAuthorization, legacy: bool) -> Result<AuthorizationCon
                         Some(name) if webhooks.iter().any(|x| x.name == name) => ChainEntry::Webhook(name.into()),
                         _ => {
                             return Err(ConfigError::Invalid(format!(
-                                "authorization.chain: unknown decider {n:?} (policy, grants, orgs, personal, webhook:NAME)"
+                                "authorization.chain entry #{}: unknown decider (policy, grants, orgs, personal, webhook:NAME)",
+                                i + 1
                             )));
                         }
                     },
                 };
                 if chain.contains(&entry) {
                     return Err(ConfigError::Invalid(format!(
-                        "authorization.chain: {n:?} appears twice"
+                        "authorization.chain entry #{}: the decider appears twice",
+                        i + 1
                     )));
                 }
                 chain.push(entry);
             }
-            for w in &webhooks {
+            for (n, w) in webhooks.iter().enumerate() {
                 if !chain.contains(&ChainEntry::Webhook(w.name.clone())) {
                     return Err(ConfigError::Invalid(format!(
-                        "authorization.webhook {:?} is not in authorization.chain",
-                        w.name
+                        "authorization.webhook #{} is not in authorization.chain",
+                        n + 1
                     )));
                 }
             }
@@ -487,19 +490,35 @@ fn client_auth(
     }
 }
 
+/// The toml error quotes the source line and can name the value, so only the position of its span
+/// is safe to show: the file holds secrets.
+fn syntax_error(text: &str, span: Option<std::ops::Range<usize>>) -> ConfigError {
+    let at = match span.and_then(|s| text.get(..s.start)) {
+        Some(before) => {
+            let line = before.matches('\n').count() + 1;
+            let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+            format!("line {line}, column {column}")
+        }
+        None => "an unknown position".to_owned(),
+    };
+    ConfigError::Syntax(format!(
+        "syntax or type error at {at}; the content is not shown because it can hold a secret"
+    ))
+}
+
 impl AuthConfig {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+        let raw: RawConfig = toml::from_str(text).map_err(|e| syntax_error(text, e.span()))?;
         let mut issuers = Vec::with_capacity(raw.issuer.len());
-        for i in raw.issuer {
+        for (n, i) in raw.issuer.into_iter().enumerate() {
             let hs = Secret::from_parts(i.hs256_secret, i.hs256_secret_env, i.hs256_secret_file);
             let key = match (i.jwks_url, hs) {
                 (Some(url), None) => IssuerKey::Jwks(url),
                 (None, Some(s)) => IssuerKey::Hs256(s),
                 _ => {
                     return Err(ConfigError::Invalid(format!(
-                        "issuer {:?}: set exactly one of jwks_url or hs256_secret[_env|_file]",
-                        i.issuer
+                        "issuer #{}: set exactly one of jwks_url or hs256_secret[_env|_file]",
+                        n + 1
                     )));
                 }
             };
@@ -709,6 +728,136 @@ cache_ttl = "10s"
             AuthConfig::parse("[github]\nclient_id = \"a\"\nsecret = \"x\""),
             Err(ConfigError::Syntax(_))
         ));
+    }
+
+    const SENTINEL: &str = "zqsentinel";
+
+    fn assert_holds_no_sentinel(e: &ConfigError, row: &str) {
+        for shown in [format!("{e}"), format!("{e:?}"), format!("{e:#?}")] {
+            assert!(!shown.contains(SENTINEL), "{row}: {shown}");
+        }
+        assert!(std::error::Error::source(e).is_none(), "{row}");
+    }
+
+    #[test]
+    fn syntax_errors_hold_no_config_text() {
+        let issuer = "# one\n# two\n[[issuer]]\nissuer = \"x\"\n";
+        let introspection = "# one\n# two\n[introspection]\nurl = \"u\"\n";
+        let mut rows = Vec::new();
+        for (table, key, value) in [
+            (issuer, "hs256_secret", "zqsentinel"),
+            (introspection, "bearer", "zqsentinel"),
+            (issuer, "jwks_url", "http://h/zqsentinel"),
+        ] {
+            rows.push((format!("{table}{key}t = \"{value}\""), 5));
+            rows.push((format!("{table}{key} = [\"{value}\"]"), 5));
+            rows.push((format!("{table}{key} = \"{value}"), 5));
+        }
+        rows.extend([
+            ("# one\n# two\nintrospection = \"zqsentinel\"".to_owned(), 3),
+            ("# one\n# two\n[token]\nttl = \"zqsentinel\"".to_owned(), 4),
+            ("# one\n# two\nzqsentinel = 1".to_owned(), 3),
+            (
+                format!("{introspection}bearer = \"zqsentinel\"\nbearer = \"zqsentinel\""),
+                6,
+            ),
+            (format!("{introspection}client_secret = [\"zqsentinel\"]"), 5),
+        ]);
+        for (text, line) in rows {
+            let e = AuthConfig::parse(&text).expect_err(&text);
+            assert!(matches!(e, ConfigError::Syntax(_)), "{text}: {e:?}");
+            assert_holds_no_sentinel(&e, &text);
+            assert!(
+                e.to_string().contains(&format!("at line {line}, column ")),
+                "{text}: {e}"
+            );
+        }
+        // Full text. The column counts characters, and a CR before the LF does not move the position.
+        for (text, at) in [
+            ("# one\n# two\nintrospection = \"zqsentinel\"", "line 3, column 17"),
+            (
+                "# one\r\n# two\r\nintrospection = \"zqsentinel\"\r\n",
+                "line 3, column 17",
+            ),
+            ("# one\n[token]\nissuer = \"é\" zqsentinel", "line 3, column 14"),
+        ] {
+            assert_eq!(
+                AuthConfig::parse(text).expect_err(text).to_string(),
+                format!(
+                    "invalid auth config: syntax or type error at {at}; the content is not shown because it can hold a secret"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_error_position() {
+        let shown = |span| syntax_error("a\né zqsentinel", span).to_string();
+        let at = |at: &str| {
+            format!(
+                "invalid auth config: syntax or type error at {at}; the content is not shown because it can hold a secret"
+            )
+        };
+        assert_eq!(shown(Some(0..1)), at("line 1, column 1"));
+        assert_eq!(shown(Some(5..6)), at("line 2, column 3"));
+        // No span, a start after the end, and a start in the middle of "é".
+        for span in [None, Some(99..100), Some(3..4)] {
+            assert_eq!(shown(span), at("an unknown position"));
+        }
+    }
+
+    #[test]
+    fn invalid_errors_hold_no_config_value() {
+        let hook =
+            |name: &str, extra: &str| format!("[[authorization.webhook]]\nname = \"{name}\"\nurl = \"u\"\n{extra}\n");
+        let chain = |entries: &str| format!("[authorization]\nchain = [{entries}]\n");
+        // Each case puts the fault second where it can, so a position that is not 1-based shows.
+        let two = format!("{}{}", hook("a", ""), hook("zqsentinel", ""));
+        let both = chain("\"webhook:a\", \"webhook:zqsentinel\"");
+        let second = |extra: &str| format!("{both}{}{}", hook("a", ""), hook("zqsentinel", extra));
+        for (text, expected) in [
+            (
+                "[authz_webhook]\nurl = \"u\"\non_error = \"zqsentinel\"".to_owned(),
+                "authz_webhook.on_error must be closed or open",
+            ),
+            (
+                second("on_error = \"zqsentinel\""),
+                "authorization.webhook #2.on_error must be closed or open",
+            ),
+            (
+                second("decides = \"zqsentinel\""),
+                "authorization.webhook #2.decides must be allow-only or allow-deny",
+            ),
+            (
+                chain("\"policy\", \"zqsentinel\""),
+                "authorization.chain entry #2: unknown decider (policy, grants, orgs, personal, webhook:NAME)",
+            ),
+            (
+                format!("{}{}", chain("\"webhook:zqsentinel\", \"webhook:zqsentinel\""), hook("zqsentinel", "")),
+                "authorization.chain entry #2: the decider appears twice",
+            ),
+            (
+                format!("{}{}", hook("zqsentinel", ""), hook("zqsentinel", "")),
+                "authorization.webhook #2: the name must be unique and not empty",
+            ),
+            (
+                format!("{}{two}", chain("\"webhook:a\"")),
+                "authorization.webhook #2 is not in authorization.chain",
+            ),
+            (
+                "[[issuer]]\nissuer = \"x\"\njwks_url = \"u\"\n[[issuer]]\nissuer = \"zqsentinel\"\njwks_url = \"u\"\nhs256_secret = \"s\"".to_owned(),
+                "issuer #2: set exactly one of jwks_url or hs256_secret[_env|_file]",
+            ),
+            (
+                "[[issuer]]\nissuer = \"x\"\njwks_url = \"u\"\n[[issuer]]\nissuer = \"zqsentinel\"".to_owned(),
+                "issuer #2: set exactly one of jwks_url or hs256_secret[_env|_file]",
+            ),
+        ] {
+            let e = AuthConfig::parse(&text).expect_err(&text);
+            assert!(matches!(e, ConfigError::Invalid(_)), "{text}: {e:?}");
+            assert_holds_no_sentinel(&e, &text);
+            assert_eq!(e.to_string(), format!("invalid auth config: {expected}"), "{text}");
+        }
     }
 
     #[test]
