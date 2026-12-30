@@ -69,17 +69,13 @@ impl Jwks {
             .get(&self.url)
             .send()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("fetch {}: {e}", self.url)))?;
+            .map_err(|e| VerifyError::Unavailable(format!("fetch JWKS: {}", e.without_url())))?;
         if !resp.status().is_success() {
-            return Err(VerifyError::Unavailable(format!(
-                "fetch {}: HTTP {}",
-                self.url,
-                resp.status()
-            )));
+            return Err(VerifyError::Unavailable(format!("fetch JWKS: HTTP {}", resp.status())));
         }
         resp.json::<JwkSet>()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("parse JWKS from {}: {e}", self.url)))
+            .map_err(|e| VerifyError::Unavailable(format!("parse JWKS: {}", e.without_url())))
     }
 
     /// 按 kid 取解码密钥。

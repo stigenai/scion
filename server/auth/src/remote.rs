@@ -84,7 +84,7 @@ impl Introspection {
         let resp = req
             .send()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("introspection: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("introspection: {}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(VerifyError::Unavailable(format!(
                 "introspection: HTTP {}",
@@ -94,7 +94,7 @@ impl Introspection {
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| VerifyError::Unavailable(format!("introspection response: {e}")))?;
+            .map_err(|e| VerifyError::Unavailable(format!("introspection response: {}", e.without_url())))?;
         if body.get("active").and_then(Value::as_bool) != Some(true) {
             return Ok(None);
         }
@@ -232,11 +232,14 @@ impl AuthzWebhook {
         let resp = apply_auth(req, &self.config.auth, &*self.lookup)?
             .send()
             .await
-            .map_err(|e| format!("authz webhook: {e}"))?;
+            .map_err(|e| format!("authz webhook: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("authz webhook: HTTP {}", resp.status()));
         }
-        let v: Value = resp.json().await.map_err(|e| format!("authz webhook response: {e}"))?;
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("authz webhook response: {}", e.without_url()))?;
         Ok(match v.get("result") {
             Some(Value::Bool(b)) => *b,
             Some(Value::Object(o)) => o.get("allow").and_then(Value::as_bool).unwrap_or(false),
