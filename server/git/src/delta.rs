@@ -24,7 +24,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut off = 0;
-    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
         if ca != cb {
             return off + ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
         }
@@ -39,7 +39,13 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     let a = &a[a.len() - n..];
     let b = &b[b.len() - n..];
     let mut matched = 0;
-    for (ca, cb) in a.rchunks_exact(8).zip(b.rchunks_exact(8)) {
+    for (ca, cb) in a
+        .as_rchunks::<8>()
+        .1
+        .iter()
+        .rev()
+        .zip(b.as_rchunks::<8>().1.iter().rev())
+    {
         if ca != cb {
             return matched + ca.iter().rev().zip(cb.iter().rev()).take_while(|(x, y)| x == y).count();
         }
@@ -209,6 +215,34 @@ pub fn delta(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::unpack::apply_delta;
+
+    #[test]
+    fn match_lengths_follow_bytes() {
+        let check = |a: &[u8], b: &[u8]| {
+            for (a, b) in [(a, b), (b, a)] {
+                let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+                assert_eq!(common_prefix_len(a, b), prefix);
+                assert_eq!(common_suffix_len(a, b), suffix);
+            }
+        };
+        let bytes = [0; 18];
+        for len in [0, 7, 8, 9, 15, 16, 17] {
+            let a = &bytes[..len];
+            check(a, a);
+            check(a, &bytes[..len + 1]);
+            for index in 0..len {
+                let mut b = bytes;
+                b[index] = 1;
+                check(a, &b[..len]);
+                check(a, &b[..len + 1]);
+            }
+        }
+        let mut mismatch = [0; 17];
+        mismatch[1] = 1;
+        assert_eq!(common_prefix_len(&bytes[..17], &mismatch), 1);
+        assert_eq!(common_suffix_len(&bytes[..17], &mismatch), 15);
+    }
 
     fn roundtrip(base: &[u8], target: &[u8]) -> Option<usize> {
         let d = delta(base, target)?;
