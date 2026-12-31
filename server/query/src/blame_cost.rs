@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use proptest::prelude::*;
 use scion_object::ObjectId;
 use scion_store::{BlobStore, IndexedObject, MemStore, MetaStore, PathChange, RedactedBlobs, Redaction};
 
@@ -23,6 +24,12 @@ struct Counting {
     tree_calls: AtomicUsize,
     /// Objects that this store does not have, whatever the inner store holds.
     hidden: Vec<ObjectId>,
+    short_blobs_after: Option<usize>,
+    short_changesets: bool,
+    batch_calls: AtomicUsize,
+    bad_object: Option<ObjectId>,
+    fail_batch: bool,
+    fail_tree_batch: bool,
 }
 
 impl Counting {
@@ -32,6 +39,12 @@ impl Counting {
             reads: Mutex::default(),
             tree_calls: AtomicUsize::new(0),
             hidden: Vec::new(),
+            short_blobs_after: None,
+            short_changesets: false,
+            batch_calls: AtomicUsize::new(0),
+            bad_object: None,
+            fail_batch: false,
+            fail_tree_batch: false,
         }
     }
 
@@ -61,21 +74,39 @@ impl BlobStore for Counting {
         if self.hidden.contains(id) {
             return Ok(None);
         }
+        if self.bad_object == Some(*id) {
+            return Ok(Some(Bytes::new()));
+        }
         self.inner.get(id).await
     }
 
     async fn get_many(&self, ids: &[ObjectId]) -> scion_store::Result<Vec<Option<Bytes>>> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_batch {
+            return Err(scion_store::Error::Backend("test fault".into()));
+        }
         if ids.iter().any(|id| id.kind() == scion_object::ObjectKind::Tree) {
             self.tree_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_tree_batch {
+                return Err(scion_store::Error::Backend("test tree fault".into()));
+            }
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             self.count(id);
             out.push(if self.hidden.contains(id) {
                 None
+            } else if self.bad_object == Some(*id) {
+                Some(Bytes::new())
             } else {
                 self.inner.get(id).await?
             });
+        }
+        if (self.short_blobs_after.is_some_and(|n| ids.len() > n)
+            && ids.iter().all(|id| id.kind() == scion_object::ObjectKind::Blob))
+            || (self.short_changesets && ids.iter().all(|id| id.kind() == scion_object::ObjectKind::Changeset))
+        {
+            out.pop();
         }
         Ok(out)
     }
@@ -131,6 +162,110 @@ async fn side_history() -> (Repo, [ObjectId; 5]) {
 
 async fn root_of(store: &MemStore, cs: ObjectId) -> ObjectId {
     store.get_changeset(REPO, &cs).await.expect("ok").expect("cs").root_tree
+}
+
+#[tokio::test]
+async fn prefetch_files_matches_single_reads() {
+    let mut r = Repo::new().await;
+    let file = r.commit(&[], &[("d", Some("file"))]).await;
+    let dir = r.commit(&[], &[("d/f", Some("nested"))]).await;
+    let ids = [file, dir];
+    let store = Arc::new(r.store);
+    let nested = ObjectId::of_blob(b"nested");
+    for (path, fail, bad) in [
+        ("d/f", true, false),
+        ("d/f", false, true),
+        ("d/f", false, false),
+        ("d", false, false),
+    ] {
+        let mut blobs = Counting::new(store.clone());
+        blobs.fail_tree_batch = fail;
+        blobs.bad_object = if bad { Some(root_of(&store, file).await) } else { None };
+        let mut batch = Ctx::new(&*store, &blobs, REPO, Graph::new(&*store, REPO), 1, MEMO_BYTES);
+        batch.prefetch_files(&ids, path).await;
+        for id in ids {
+            let want_entry = if fail || (bad && id == file) {
+                None
+            } else if path == "d/f" {
+                Some((id == dir).then_some(nested))
+            } else {
+                Some((id == file).then_some(ObjectId::of_blob(b"file")))
+            };
+            assert_eq!(
+                batch.files.get(path).and_then(|entries| entries.get(&id)).copied(),
+                want_entry
+            );
+
+            let mut single = Ctx::new(&*store, &blobs, REPO, Graph::new(&*store, REPO), 1, MEMO_BYTES);
+            let actual = batch.file_at(id, path).await;
+            let expected = single.file_at(id, path).await;
+            if bad && id == file {
+                assert!(matches!(
+                    actual,
+                    Err(QueryError::Tree(scion_tree::TreeError::BadTree(..)))
+                ));
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            } else {
+                let want = want_entry.flatten().or_else(|| (fail && id == dir).then_some(nested));
+                assert_eq!(actual.expect("batch result"), want);
+                assert_eq!(expected.expect("single result"), want);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn blame_short_get_many_is_corrupt() {
+    for (after, missing) in [(0, "1\n2\n"), (1, "1\n2\n3\n4\n")] {
+        let (r, [_, _, _, tip, _]) = side_history().await;
+        let store = Arc::new(r.store);
+        let mut blobs = Counting::new(store.clone());
+        blobs.short_blobs_after = Some(after);
+        let id = ObjectId::of_blob(missing.as_bytes());
+        assert!(matches!(
+            blame(&*store, &blobs, REPO, tip, "f").await,
+            Err(QueryError::Corrupt(actual, _)) if actual == id
+        ));
+    }
+}
+
+#[tokio::test]
+async fn load_changesets_checks_each_requested_id() {
+    let (r, [a, b, _, _, _]) = side_history().await;
+    let store = Arc::new(r.store);
+    let mut blobs = Counting::new(store.clone());
+    let actual = crate::load_changesets(&blobs, &[b, a]).await.expect("changesets");
+    assert_eq!(
+        actual.iter().map(scion_object::Changeset::id).collect::<Vec<_>>(),
+        [b, a]
+    );
+    assert_eq!(blobs.batch_calls.load(Ordering::Relaxed), 1);
+    assert!(crate::load_changesets(&blobs, &[]).await.expect("empty").is_empty());
+    assert_eq!(blobs.batch_calls.load(Ordering::Relaxed), 1);
+
+    blobs.hidden.push(a);
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
+    blobs.hidden.clear();
+    blobs.bad_object = Some(a);
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
+    blobs.bad_object = None;
+    blobs.fail_batch = true;
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Store(_))
+    ));
+    blobs.fail_batch = false;
+    blobs.short_changesets = true;
+    assert!(matches!(
+        crate::load_changesets(&blobs, &[b, a]).await,
+        Err(QueryError::Corrupt(id, _)) if id == a
+    ));
 }
 
 #[tokio::test]
@@ -411,10 +546,14 @@ fn lines(seed: u64, count: usize, alphabet: u64, ending: &str) -> Vec<u8> {
 
 #[test]
 fn batch_ops_match_line_ops() {
-    let big: Vec<Bytes> = (0..20).map(|i| Bytes::from(lines(i, 2500, 400, "\n"))).collect();
+    let big: Vec<Bytes> = (0..22).map(|i| Bytes::from(lines(i, 1500, 400, "\n"))).collect();
     assert!(big.iter().map(Bytes::len).sum::<usize>() > 256 << 10);
     let small: Vec<Bytes> = (0..6).map(|i| Bytes::from(lines(i, 30, 10, "\n"))).collect();
-    for (prev, next) in [(Bytes::from_static(b"x\n"), big), (Bytes::new(), small)] {
+    for (prev, next) in [
+        (Bytes::from_static(b"x\n"), big),
+        (Bytes::new(), small),
+        (Bytes::new(), Vec::new()),
+    ] {
         let mut old = prev.clone();
         let mut serial = Vec::new();
         for n in &next {
@@ -422,6 +561,9 @@ fn batch_ops_match_line_ops() {
             old = n.clone();
         }
         assert_eq!(super::batch_ops(&prev, &next), serial);
+        for workers in [1, 3] {
+            assert_eq!(super::batch_ops_on(workers, &prev, &next), serial);
+        }
     }
     assert!(super::batch_ops(&Bytes::new(), &[]).is_empty());
 }
@@ -459,6 +601,51 @@ fn tokens_match_similar() {
             "{:?}",
             String::from_utf8_lossy(case)
         );
+    }
+}
+
+fn diff_input() -> impl Strategy<Value = Vec<u8>> {
+    const PIECES: &[&[u8]] = &[
+        b"\n",
+        b"\r\n",
+        b"\r",
+        b"a",
+        b"b",
+        b"\xff",
+        b"\xe2\x80",
+        "\u{2028}".as_bytes(),
+        "\u{85}".as_bytes(),
+    ];
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..200),
+        proptest::collection::vec(proptest::sample::select(PIECES), 0..300).prop_map(|pieces| pieces.concat()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn tokens_match_similar_on_any_bytes(input in diff_input()) {
+        use similar::DiffableStr;
+        prop_assert_eq!(super::tokens(&input), input.tokenize_lines());
+    }
+
+    #[test]
+    fn line_ops_match_text_diff_on_any_bytes(old in diff_input(), new in diff_input()) {
+        let mut edited = old.clone();
+        if !edited.is_empty() {
+            let middle = edited.len() / 2;
+            edited.splice(middle..middle + 1, [b'\r', b'\n', 0xff]);
+        }
+        for next in [&new, &edited] {
+            let expected = similar::TextDiff::configure()
+                .algorithm(super::diff_algorithm(&old, next))
+                .diff_lines(old.as_slice(), next.as_slice())
+                .ops()
+                .to_vec();
+            prop_assert_eq!(super::line_ops(&old, next), expected);
+        }
     }
 }
 

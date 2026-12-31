@@ -957,9 +957,9 @@ mod tests {
             assert_eq!(ObjectId::from_bytes(&c.changeset_id).ok(), Some(ids[i]));
             assert_eq!(c.summary, format!("commit {i}"));
         }
-        // The credited commits come in 2 calls. The one single read is the rename check of the oldest version.
+        // Two batch calls read the credited commits. The root commit has no parent for a rename check.
         assert_eq!(blobs.many.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(blobs.single.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+        assert_eq!(blobs.single.load(std::sync::atomic::Ordering::SeqCst), 0);
         // A new store (the first blame saved its result); one credited commit is missing
         let (store, w) = svc().await;
         for (i, t) in texts.iter().enumerate() {

@@ -3358,6 +3358,7 @@ dependencies = [
  "futures",
  "hex",
  "memchr",
+ "proptest",
  "regex",
  "scion-object",
  "scion-store",

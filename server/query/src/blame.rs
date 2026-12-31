@@ -401,7 +401,8 @@ fn tokens(d: &[u8]) -> Vec<&[u8]> {
 /// So a middle part that [`diff_algorithm`] sends to the LCS, or of at most 100,000 cells, goes
 /// straight to the LCS on the tokens: this skips the hash of all lines. [`diff_algorithm`]
 /// counts lines divided at `\n` only. Next to a lone `\r` it can count more or fewer cells than
-/// the short path does. The tests found no input where the ops differ. Myers goes the long way:
+/// the short path does. The `line_ops_match_text_diff_on_any_bytes` proptest checks both.
+/// Myers goes the long way:
 /// its heuristics depend on the integer that each line gets.
 fn line_ops(old: &[u8], new: &[u8]) -> Vec<similar::DiffOp> {
     const SHORT_CELLS: usize = 100_000;
@@ -435,14 +436,18 @@ const DIFF_WORKERS: usize = 3;
 /// The ops need only the two contents, so the pairs of a batch run on up to [`DIFF_WORKERS`]
 /// threads. A small batch runs on the current thread.
 fn batch_ops(prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(DIFF_WORKERS);
+    batch_ops_on(workers, prev, next)
+}
+
+fn batch_ops_on(workers: usize, prev: &Bytes, next: &[Bytes]) -> Vec<Vec<similar::DiffOp>> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let pair = |i: usize| line_ops(if i == 0 { prev } else { &next[i - 1] }, &next[i]);
     let total: usize = next.iter().map(Bytes::len).sum();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(DIFF_WORKERS)
-        .min(next.len());
+    let workers = workers.min(next.len());
     if workers < 2 || total < 256 << 10 {
         return (0..next.len()).map(pair).collect();
     }
@@ -829,8 +834,13 @@ async fn blame_in(ctx: &mut Ctx<'_>, cs: ObjectId, path: &str, blob: ObjectId) -
             }
             ctx.prefetch_files(&others, path).await;
             let mut got = Vec::with_capacity(ids.len());
-            for (id, bytes) in ids.iter().zip(blobs.get_many(&ids).await?) {
-                got.push(bytes.ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?);
+            let mut raw = blobs.get_many(&ids).await?.into_iter();
+            for id in &ids {
+                got.push(
+                    raw.next()
+                        .flatten()
+                        .ok_or_else(|| QueryError::Corrupt(*id, "file content missing".into()))?,
+                );
             }
             // ponytail: blocks the runtime thread for one batch, as carry did; use spawn_blocking if other requests become slow
             let ops = batch_ops(&prev, &got);

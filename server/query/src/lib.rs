@@ -423,15 +423,19 @@ pub async fn load_changeset(blobs: &dyn BlobStore, id: ObjectId) -> Result<Chang
     Changeset::decode(&bytes).map_err(|e| QueryError::Corrupt(id, e.to_string()))
 }
 
+/// Read changesets in request order with one batch call for nonempty input.
+/// Return `QueryError::Corrupt` for the first missing or invalid changeset.
 pub async fn load_changesets(blobs: &dyn BlobStore, ids: &[ObjectId]) -> Result<Vec<Changeset>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let raw = blobs.get_many(ids).await?;
+    let mut raw = blobs.get_many(ids).await?.into_iter();
     ids.iter()
-        .zip(raw)
-        .map(|(&id, bytes)| {
-            let bytes = bytes.ok_or_else(|| QueryError::Corrupt(id, "object not found".into()))?;
+        .map(|&id| {
+            let bytes = raw
+                .next()
+                .flatten()
+                .ok_or_else(|| QueryError::Corrupt(id, "object not found".into()))?;
             Changeset::decode(&bytes).map_err(|e| QueryError::Corrupt(id, e.to_string()))
         })
         .collect()
