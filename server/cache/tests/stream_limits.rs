@@ -192,21 +192,25 @@ async fn drain(mut s: Streaming<GetObjectsResponse>) -> Result<usize, tonic::Sta
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_stream_ends_with_unavailable_at_its_lifetime() {
     let _g = SERIAL.lock().await;
-    let r = start(Some(Duration::from_secs(2)), None).await;
+    // The hard age is twice the lifetime: a long lifetime leaves a loaded host time to read.
+    let r = start(Some(Duration::from_secs(10)), None).await;
     let before = counter("stream_lifetime");
+    let forced = counter("connection_age");
     let slow = open(&channel(&r).await, &r.eng[0], want(&r.blob, 0))
         .await
         .expect("open");
+    let past_lifetime = tokio::time::Instant::now() + Duration::from_millis(10_500);
     // A fast reader ends cleanly inside the lifetime.
     let fast = open(&channel(&r).await, &r.eng[0], want(&r.blob, 0))
         .await
         .expect("open");
     assert_eq!(drain(fast).await.expect("clean end"), CHUNKS - 1);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep_until(past_lifetime).await;
     let err = drain(slow).await.expect_err("not a clean end");
     assert_eq!(err.code(), Code::Unavailable, "{err}");
-    assert_eq!(err.message(), "stream lifetime of 2s reached; reconnect");
+    assert_eq!(err.message(), "stream lifetime of 10s reached; reconnect");
     assert!(counter("stream_lifetime") > before);
+    assert_eq!(counter("connection_age"), forced, "no forced close");
     for none in [None, Some(Duration::ZERO)] {
         let r = start(none, None).await;
         let slow = open(&channel(&r).await, &r.eng[0], want(&r.blob, 0))
