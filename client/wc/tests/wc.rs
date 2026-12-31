@@ -8,7 +8,8 @@ use scion_client::Client;
 use scion_proto::v1::ErrorReason;
 use scion_store::{MemStore, MetaStore};
 use scion_wc::{
-    ConflictKind, Error, MergeOutcome, PickKind, PickOutcome, Side, Sparse, Status, SyncOutcome, WorkingCopy,
+    ConflictKind, Error, FileStat, MergeOutcome, Mode, PickKind, PickOutcome, Side, Sparse, Status, SyncOutcome,
+    WorkingCopy,
 };
 use tokio::net::TcpListener;
 
@@ -1966,4 +1967,136 @@ async fn files_added_on_both_sides_conflict_with_markers() {
     let tip = c.log("main", None, 1, None).await.expect("log").entries.remove(0);
     let content = c.read_file(&tip.id.to_string(), "new.txt").await.expect("read");
     assert_eq!(&content[..], b"from both\n");
+}
+
+fn sorted_stats(mut stats: Vec<FileStat>) -> Vec<FileStat> {
+    stats.sort_by(|a, b| a.path.cmp(&b.path));
+    stats
+}
+
+/// `uncommit` records size 0 for the old versions (ent-21nde3), so an amend test cannot use them.
+fn without_old_sizes(mut stats: Vec<FileStat>) -> Vec<FileStat> {
+    for stat in &mut stats {
+        stat.old = stat.old.map(|(id, _)| (id, 0));
+    }
+    stats
+}
+
+fn file_stat(path: &str, old: Option<&str>, new: Option<&str>) -> FileStat {
+    FileStat {
+        path: path.to_owned(),
+        old_mode: old.map(|_| Mode::File),
+        new_mode: new.map(|_| Mode::File),
+        old: old.map(|c| (scion_object::ObjectId::of_blob(c.as_bytes()), c.len() as u64)),
+        new_content: new.map(|c| c.as_bytes().to_vec().into()),
+    }
+}
+
+#[tokio::test]
+async fn set_remote_is_saved() {
+    let srv = server().await;
+    let c = client(&srv.url).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("wc");
+    let mut wc = WorkingCopy::clone(&c, &srv.url, "mono", "main", &dir, Sparse::full())
+        .await
+        .expect("clone");
+    wc.set_remote("http://other.invalid", "fork").expect("set");
+    for state in [wc.state(), WorkingCopy::open(&dir).expect("open").state()] {
+        assert_eq!(state.endpoint, "http://other.invalid");
+        assert_eq!(state.repo, "fork");
+    }
+}
+
+#[tokio::test]
+async fn sparse_paths_lists_directories_with_files_and_root_files() {
+    let srv = server().await;
+    let c = client(&srv.url).await;
+    let seed = c
+        .changeset(None)
+        .put("top.txt", "top")
+        .put("a/b/y.txt", "y")
+        .put("a-b/z.txt", "z")
+        .put("c/w.txt", "w")
+        .create()
+        .await
+        .expect("seed");
+    c.land("main", &seed.id).await.expect("land seed");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let full = WorkingCopy::clone(&c, &srv.url, "mono", "main", &tmp.path().join("full"), Sparse::full())
+        .await
+        .expect("full clone");
+    assert_eq!(full.sparse_paths().expect("full"), None);
+
+    // "to" holds no file, although the root file "top.txt" starts with its name
+    let scope = sparse(&["a-b", "a/b", "empty", "to"]);
+    let wc = WorkingCopy::clone(&c, &srv.url, "mono", "main", &tmp.path().join("sparse"), scope)
+        .await
+        .expect("sparse clone");
+    // Path-component order puts "a/b" before "a-b"; byte order does not
+    assert_eq!(
+        wc.sparse_paths().expect("sparse"),
+        Some(vec!["a/b".to_string(), "a-b".to_string(), "top.txt".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn commit_and_amend_with_stat_report_the_changed_files() {
+    let srv = server().await;
+    let c = client(&srv.url).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("wc");
+    let mut wc = WorkingCopy::clone(&c, &srv.url, "mono", "main", &dir, Sparse::full())
+        .await
+        .expect("clone");
+    write(&dir, "edit", "v1");
+    write(&dir, "gone", "gg");
+    wc.commit(&c, "base", None).await.expect("commit").expect("changes");
+    wc.land(&c).await.expect("land");
+    assert!(wc.commit_with_stat(&c, "none", None).await.expect("clean").is_none());
+
+    write(&dir, "edit", "v22");
+    std::fs::remove_file(dir.join("gone")).expect("rm");
+    write(&dir, "new", "n");
+    let (first, stats) = wc
+        .commit_with_stat(&c, "work", Some(("Ada", "ada@example.com")))
+        .await
+        .expect("commit")
+        .expect("changes");
+    assert_eq!(
+        sorted_stats(stats),
+        [
+            file_stat("edit", Some("v1"), Some("v22")),
+            file_stat("gone", Some("gg"), None),
+            file_stat("new", None, Some("n")),
+        ]
+    );
+
+    // The stats of an amended commit compare with its parent, not with the replaced commit
+    write(&dir, "edit", "v333");
+    let (amended, stats) = wc
+        .amend_with_stat(&c, None, None)
+        .await
+        .expect("amend")
+        .expect("changes");
+    assert_ne!(amended.id, first.id);
+    assert_eq!(
+        without_old_sizes(sorted_stats(stats)),
+        without_old_sizes(vec![
+            file_stat("edit", Some("v1"), Some("v333")),
+            file_stat("gone", Some("gg"), None),
+            file_stat("new", None, Some("n")),
+        ])
+    );
+    wc.land(&c).await.expect("land amended");
+    let tip = c.log("main", None, 1, None).await.expect("log").entries.remove(0);
+    assert_eq!((tip.message.as_str(), tip.author.name.as_str()), ("work", "Ada"));
+
+    // Amending away every change drops the pending commit
+    write(&dir, "edit", "tmp");
+    wc.commit(&c, "tmp", None).await.expect("commit").expect("changes");
+    write(&dir, "edit", "v333");
+    assert!(wc.amend_with_stat(&c, None, None).await.expect("amend").is_none());
+    assert!(matches!(wc.land(&c).await, Err(Error::NothingToLand)));
 }
