@@ -132,11 +132,7 @@ pub async fn detect(endpoint: &str, configured: S3Provider) -> Result<Detected> 
 async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Provider) -> Result<Detected> {
     let base = endpoint.trim_end_matches('/');
     // 根路径未鉴权时返回 403，但响应头里已有服务标识
-    let resp = client
-        .get(format!("{base}/"))
-        .send()
-        .await
-        .map_err(|e| unreachable(endpoint, &e))?;
+    let resp = client.get(format!("{base}/")).send().await.map_err(unreachable)?;
     let server = resp
         .headers()
         .get(reqwest::header::SERVER)
@@ -148,7 +144,7 @@ async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Pro
         c if seen == S3Provider::Generic || seen == c => c,
         c => {
             return Err(Error::Backend(format!(
-                "s3 provider is configured as {c} but {endpoint} identifies as {seen} (Server: {}); \
+                "s3 provider is configured as {c} but SCION_S3_ENDPOINT identifies as {seen} (Server: {}); \
                  fix SCION_S3_PROVIDER or SCION_S3_ENDPOINT",
                 server.as_deref().unwrap_or("")
             )));
@@ -159,11 +155,11 @@ async fn detect_with(client: &reqwest::Client, endpoint: &str, configured: S3Pro
             .get(format!("{base}{path}"))
             .send()
             .await
-            .map_err(|e| unreachable(endpoint, &e))?
+            .map_err(unreachable)?
             .status();
         if !status.is_success() {
             return Err(Error::Backend(format!(
-                "{provider} at {endpoint} is not ready ({path} returned {})",
+                "{provider} at SCION_S3_ENDPOINT is not ready ({path} returned {})",
                 status.as_u16()
             )));
         }
@@ -178,9 +174,10 @@ fn http_client() -> Result<reqwest::Client> {
         .map_err(|e| Error::Backend(format!("build http client: {e}")))
 }
 
-fn unreachable(endpoint: &str, e: &reqwest::Error) -> Error {
-    tracing::warn!(error = %e, endpoint, "s3 endpoint unreachable");
-    Error::Backend(format!("s3 endpoint {endpoint} is unreachable"))
+/// The endpoint can hold a credential, so this shows neither it nor the request URL.
+fn unreachable(e: reqwest::Error) -> Error {
+    tracing::warn!(error = %e.without_url(), "s3 endpoint unreachable");
+    Error::Backend("s3 endpoint (SCION_S3_ENDPOINT) is unreachable".into())
 }
 
 #[cfg(test)]
@@ -201,6 +198,9 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
                     let status = routes.iter().find(|(p, _)| *p == path).map_or(403, |(_, s)| *s);
+                    if status == 0 {
+                        return;
+                    }
                     let header = server.map(|s| format!("Server: {s}\r\n")).unwrap_or_default();
                     let resp = format!("HTTP/1.1 {status} X\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n");
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -340,5 +340,68 @@ mod tests {
             .await
             .expect_err("down");
         assert!(matches!(&err, Error::Backend(m) if m.contains("unreachable")));
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log")).into_owned()
+        }
+    }
+
+    /// The endpoint can hold a credential: no error and no log line shows it.
+    #[tokio::test]
+    async fn redaction_s3_endpoint() {
+        // With one live subscriber, a parallel test with none can turn an event off for all threads
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let secret = |base: String| format!("{}/zqpath", base.replace("http://", "http://u:zqpw@"));
+        let minio = fake_server(&[], Some("MinIO")).await;
+        let starting = fake_server(&[("/zqpath/minio/health/ready", 503)], Some("MinIO")).await;
+        let disconnected = fake_server(&[("/zqpath/minio/health/ready", 0)], Some("MinIO")).await;
+        let down = "http://u:zqpw@127.0.0.1:1/zqpath?token=zqquery";
+        let rows: [(String, S3Provider, &[&str]); 5] = [
+            (
+                secret(minio),
+                S3Provider::SeaweedFs,
+                &["configured as seaweedfs", "minio", "SCION_S3_ENDPOINT"],
+            ),
+            (secret(starting), S3Provider::Auto, &["not ready", "503"]),
+            (secret(disconnected), S3Provider::Auto, &["unreachable"]),
+            (down.to_owned(), S3Provider::Auto, &["unreachable"]),
+            ("zqraw".to_owned(), S3Provider::Auto, &["unreachable"]),
+        ];
+        for (endpoint, configured, expected) in rows {
+            log.0.lock().expect("log").clear();
+            let err = detect_with(&direct(), &endpoint, configured).await.expect_err("fails");
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(expected.iter().all(|e| text.contains(e)), "{text}");
+                assert!(!text.contains("zq"), "{text}");
+            }
+            let logged = log.text();
+            if expected.contains(&"unreachable") {
+                assert!(logged.contains("s3 endpoint unreachable"), "{logged}");
+            }
+            assert!(!logged.contains("zq"), "{logged}");
+        }
     }
 }

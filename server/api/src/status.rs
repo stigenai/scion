@@ -213,6 +213,24 @@ pub fn merge_conflict(changeset: &ObjectId, conflicts: &[scion_merge::Conflict])
     )
 }
 
+/// A node URL as logs and errors show it: only a plain `scheme://host[:port]`. All other text can hold a
+/// credential.
+// ponytail: scion-cache has its own, weaker shown(). Move one rule to scion-obs when a third crate needs it.
+pub(crate) fn shown(url: &str) -> &str {
+    let plain = url.parse::<http::Uri>().ok().and_then(|u| {
+        let (scheme, host) = (u.scheme_str()?, u.host()?);
+        Some(match u.port_u16() {
+            Some(p) => format!("{scheme}://{host}:{p}"),
+            None => format!("{scheme}://{host}"),
+        })
+    });
+    if plain.as_deref() == Some(url.trim_end_matches('/')) {
+        url
+    } else {
+        "(address hidden)"
+    }
+}
+
 /// 写路径错误的映射。
 pub fn from_land(err: scion_land::LandError) -> Status {
     use scion_land::LandError as E;
@@ -239,7 +257,7 @@ pub fn from_land(err: scion_land::LandError) -> Status {
             Code::Unavailable,
             ErrorReason::LandContention,
             "the land leader for this ref moved; retry",
-            HashMap::from([("leader".to_string(), leader)]),
+            HashMap::from([("leader".to_string(), shown(&leader).to_owned())]),
         ),
         E::Overloaded => with_reason(
             Code::ResourceExhausted,
@@ -552,5 +570,43 @@ mod tests {
         // 空列表也能生成（防御性）
         let s = merge_conflict(&id, &[]);
         assert_eq!(info(&s).2["count"], "0");
+    }
+
+    #[test]
+    fn redaction_shown() {
+        for url in [
+            "http://10.0.0.5:7080",
+            "http://n2",
+            "https://n2.svc:443/",
+            "http://[::1]:7080",
+        ] {
+            assert_eq!(shown(url), url);
+        }
+        for url in [
+            "http://u:zqpw@h:1",
+            "http://zqtok@h",
+            "http://h/zqpath",
+            "http://h?zq",
+            "http://h/#zq",
+            "http://u:zqpw",
+            "http://h:7080 zq",
+            "h:7080",
+            "zqraw",
+            "",
+        ] {
+            assert_eq!(shown(url), "(address hidden)", "{url}");
+        }
+    }
+
+    #[test]
+    fn redaction_not_leader() {
+        let s = from_land(scion_land::LandError::NotLeader {
+            leader: "http://u:zqpw@h:1/zqpath".into(),
+        });
+        let (reason, _, md) = info(&s);
+        assert_eq!((s.code(), reason.as_str()), (Code::Unavailable, "LAND_CONTENTION"));
+        assert_eq!(md["leader"], "(address hidden)");
+        let details = format!("{:?}", s.get_error_details().error_info());
+        assert!(!details.contains("zq"), "{details}");
     }
 }

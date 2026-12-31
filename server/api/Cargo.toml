@@ -50,6 +50,7 @@ scion-auth = { workspace = true, features = ["testing"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 serde_json.workspace = true
 h2 = "0.4"
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

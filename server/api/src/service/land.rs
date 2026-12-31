@@ -109,7 +109,7 @@ impl LandSvc {
             return Ok(c.clone());
         }
         let channel = Endpoint::from_shared(addr.to_owned())
-            .map_err(|e| Status::internal(format!("invalid peer address {addr:?}: {e}")))?
+            .map_err(|e| Status::internal(format!("invalid peer address: {e}")))?
             .connect_timeout(std::time::Duration::from_secs(2))
             .connect_lazy();
         peers.insert(addr.to_owned(), channel.clone());
@@ -139,7 +139,7 @@ impl LandSvc {
         if let Some(d) = deadline {
             fwd.set_timeout(d.remaining());
         }
-        tracing::debug!(leader, "forwarding land to the ref's leader");
+        tracing::debug!(leader = status::shown(leader), "forwarding land to the ref's leader");
         let resp = LandServiceClient::new(self.peer(leader)?).land(fwd).await?;
         Ok(Response::new(resp.into_inner()))
     }
@@ -553,5 +553,58 @@ mod tests {
             code(land.land(REPO, "main", other, false).await),
             Some(Code::FailedPrecondition)
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The leader URL can hold a credential: neither the log nor the client error shows it.
+    #[tokio::test]
+    async fn redaction_land_forward() {
+        // With one live subscriber, a parallel test with none can turn an event off for all threads
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("scion_api=debug")
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (_store, w) = svc().await;
+        let land = land_svc(&w);
+
+        // (leader, text the log must have, text the status must have)
+        let rows = [
+            ("http://u:zqpw@127.0.0.1:1/zqpath?t=zqquery", "(address hidden)", ""),
+            ("http://u:zqpw@h:1/zq path", "", "invalid peer address"),
+            ("http://127.0.0.1:1", "http://127.0.0.1:1", ""),
+        ];
+        for (leader, logged, message) in rows {
+            log.0.lock().expect("log").clear();
+            let err = land
+                .forward(leader, LandRequest::default(), None, None)
+                .await
+                .expect_err("no leader there");
+            let out = String::from_utf8_lossy(&log.0.lock().expect("log")).into_owned();
+            assert!(out.contains("forwarding land") && out.contains(logged), "{out}");
+            assert!(err.message().contains(message), "{err:?}");
+            if !message.is_empty() {
+                assert_eq!(err.code(), Code::Internal);
+            }
+            for text in [out.as_str(), err.message(), &format!("{err:?}")] {
+                assert!(!text.contains("zq"), "{text}");
+            }
+        }
     }
 }
