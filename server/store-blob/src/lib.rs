@@ -69,7 +69,6 @@ pub struct S3Config {
 impl std::fmt::Debug for S3Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
             .field("bucket", &self.bucket)
             .field("region", &self.region)
             .field("provider", &self.provider)
@@ -274,11 +273,20 @@ enum Packed {
     Damaged,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct S3Target {
     endpoint: Option<String>,
     bucket: String,
     provider: S3Provider,
+}
+
+impl std::fmt::Debug for S3Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Target")
+            .field("bucket", &self.bucket)
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 /// 启动检查识别出的后端。
@@ -1847,14 +1855,67 @@ fn normalize_prefix(p: &str) -> String {
 async fn abort_multipart(upload: &mut dyn object_store::MultipartUpload, path: &Path) {
     match tokio::time::timeout(MULTIPART_ABORT_TIMEOUT, upload.abort()).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!(error = %e, path = %path, "failed to abort multipart upload"),
+        Ok(Err(e)) => {
+            let (status, s3_code) = response_diagnostics(&e).unwrap_or_default();
+            tracing::warn!(error = short(&e), status, s3_code, path = %path, "failed to abort multipart upload");
+        }
         Err(_) => tracing::warn!(path = %path, "timed out aborting multipart upload"),
     }
 }
 
 fn backend(context: &'static str, e: object_store::Error) -> Error {
-    tracing::warn!(error = %e, context, "blobstore error");
+    let (status, s3_code) = response_diagnostics(&e).unwrap_or_default();
+    tracing::warn!(error = short(&e), status, s3_code, context, "blobstore error");
     Error::Backend(format!("{context}: {}", short(&e)))
+}
+
+fn response_diagnostics(e: &object_store::Error) -> Option<(Option<u16>, Option<&'static str>)> {
+    use std::error::Error as _;
+
+    let mut cause = e.source()?.source()?;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    // ponytail: object_store 0.14 keeps RequestError private. Use typed metadata when it becomes public.
+    let text = cause.to_string();
+    let (header, body) = text
+        .strip_prefix("Server returned non-2xx status code: ")?
+        .split_once(": ")?;
+    let digits = header.get(..3)?;
+    let status = reqwest::StatusCode::from_bytes(digits.as_bytes()).ok()?;
+    if status.as_u16() > 599 || (header != digits && header != status.to_string()) {
+        return None;
+    }
+    Some((Some(status.as_u16()), s3_response_code(body)))
+}
+
+fn s3_response_code(body: &str) -> Option<&'static str> {
+    if body.len() > 8192 {
+        return None;
+    }
+    let doc = roxmltree::Document::parse(body).ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name("Error") {
+        return None;
+    }
+    let mut codes = root.descendants().filter(|node| node.has_tag_name("Code"));
+    let code = codes.next()?;
+    if code.parent() != Some(root) || codes.next().is_some() {
+        return None;
+    }
+    match body
+        .get(code.range())?
+        .strip_prefix("<Code>")?
+        .strip_suffix("</Code>")?
+    {
+        "AccessDenied" => Some("AccessDenied"),
+        "InvalidRequest" => Some("InvalidRequest"),
+        "NoSuchBucket" => Some("NoSuchBucket"),
+        "NoSuchKey" => Some("NoSuchKey"),
+        "SignatureDoesNotMatch" => Some("SignatureDoesNotMatch"),
+        "SlowDown" => Some("SlowDown"),
+        _ => None,
+    }
 }
 
 /// 错误摘要：只保留类别，不含 URL、密钥等细节。
@@ -2234,6 +2295,9 @@ impl BlobStore for ObjectBlobStore {
         }
     }
 }
+
+#[cfg(test)]
+mod redaction;
 
 #[cfg(test)]
 mod tests {

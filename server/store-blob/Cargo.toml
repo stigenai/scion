@@ -15,6 +15,7 @@ hex.workspace = true
 moka.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
+roxmltree = "0.21"
 scion-flight.workspace = true
 scion-object.workspace = true
 scion-store.workspace = true
@@ -26,6 +27,7 @@ zstd = "0.13"
 scion-store = { workspace = true, features = ["testsuite"] }
 tempfile.workspace = true
 tokio.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
